@@ -41,6 +41,7 @@ beforeEach(() => {
     saveTerminal: vi.fn(),
     closeTerminal: vi.fn(),
     closingSessionIds: new Set(),
+    pendingLifecycleActions: new Map(),
     removeApplication: vi.fn(),
   };
   vi.mocked(useSessionRegistry).mockReturnValue(registry);

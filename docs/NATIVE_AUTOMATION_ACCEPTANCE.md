@@ -5,23 +5,23 @@
 
 ## 重复运行
 
-首次准备依赖后，在仓库根目录构建独立验收二进制：
+首次准备依赖后，在仓库根目录构建独立验收二进制（命令在 PowerShell 7 `pwsh` 中运行）：
 
-```powershell
+```pwsh
 npm ci
 $env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'src-tauri\target\issue-57'
 npm run tauri -- build --debug --no-bundle --features acceptance
 ```
 
-在正常登录的 Windows 用户环境运行（Codex 中需要对这个具体测试命令使用沙箱外执行）：
+在正常登录的 Windows 用户环境中，以 PowerShell 7 (`pwsh`) 启动真实验收，不使用 Windows PowerShell 5.1：
 
-```powershell
+```pwsh
 npm run test:native
 ```
 
 也可显式传入验收二进制：
 
-```powershell
+```pwsh
 npm run test:native -- C:\path\to\acceptance\local-console-hub.exe
 ```
 
@@ -30,6 +30,12 @@ npm run test:native -- C:\path\to\acceptance\local-console-hub.exe
 配置、日志、元数据与 WebView2 profile，核对配置报告的实际路径后才启动测试会话。
 CDP 只使用环回地址和临时端口；结束时停止自己启动的会话、终止自己的应用进程树，
 并核对应用与会话 PID 已退出。证据保留在 `.scratch/native-acceptance/run-*/`，不自动删除。
+
+## 当前新增的应用编辑回归（未实测）
+
+`scripts/native-acceptance.mjs` 已加入 H09/H10 应用编辑场景：用真实添加表单创建隔离应用并运行原命令；停止后在真实编辑表单中修改命令，分别验证取消不改配置、保存保留应用 id 且不改动另一条配置；再运行新命令并完全重启 Hub，核对配置仍保留且新命令仍可运行。场景使用验收目录内生成的批处理文件，不启动真实秋叶/ComfyUI。
+
+这段脚本改动本身不是运行证据：当前尚未在真实 Windows 桌面执行该场景，不能标记为通过，也不属于下方 2026-09-30 的历史验收结果。先按上方步骤构建启用 `acceptance` 的验收二进制，再在已登录的 Windows 桌面环境用 PowerShell 7 执行 `npm run test:native`；需要用其他二进制时按上方示例传入路径。完成后应查看本次运行目录中的 `report.json` 与截图，记录实际结果和失败项。
 
 ## 2026-09-30 实际结果
 

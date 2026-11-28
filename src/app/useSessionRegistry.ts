@@ -23,6 +23,7 @@ import {
 import { FIXTURE_SESSIONS } from "../state/fixtures";
 import type { SessionView } from "../state/session-view";
 import type { BackendConnection } from "../state/backend-connection";
+import { trackSessionRequest, type SessionLifecycleAction } from "../state/session-requests";
 import {
   watchSessionRegistry,
   type SessionRegistryController,
@@ -137,6 +138,8 @@ export interface SessionRegistry {
   /** Stop and remove a temporary terminal; retain it if stopping fails. */
   closeTerminal(sessionId: string): Promise<void>;
   closingSessionIds: ReadonlySet<string>;
+  /** Lifecycle requests still waiting for their own backend answers. */
+  pendingLifecycleActions: ReadonlyMap<string, SessionLifecycleAction>;
   removeApplication(sessionId: string): Promise<FormSaveOutcome>;
 }
 
@@ -182,6 +185,10 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
   }, []);
   const closing = useRef(new Set<string>());
   const [closingSessionIds, setClosingSessionIds] = useState<ReadonlySet<string>>(new Set());
+  const lifecycleRequests = useRef(new Map<string, SessionLifecycleAction>());
+  const [pendingLifecycleActions, setPendingLifecycleActions] = useState<
+    ReadonlyMap<string, SessionLifecycleAction>
+  >(new Map());
   /**
    * The running watch, for the two commands whose answers the event stream may
    * not have delivered yet (`createTerminal`, `closeTerminal`).
@@ -262,6 +269,20 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       // two "open" actions return no state, so they share this path and its
       // error handling instead of growing another one.
       invoke(command, { sessionId }).catch((cause) => reportError(sessionErrorMessage(cause)));
+    },
+    [reportError],
+  );
+
+  const runLifecycle = useCallback(
+    (command: string, action: SessionLifecycleAction, sessionId: string) => {
+      if (closing.current.has(sessionId)) return;
+      void trackSessionRequest(
+        lifecycleRequests.current,
+        sessionId,
+        action,
+        setPendingLifecycleActions,
+        () => invoke(command, { sessionId }),
+      ).catch((cause: unknown) => reportError(sessionErrorMessage(cause)));
     },
     [reportError],
   );
@@ -388,7 +409,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
 
   const closeTerminal = useCallback(
     async (sessionId: string) => {
-      if (closing.current.has(sessionId)) return;
+      if (closing.current.has(sessionId) || lifecycleRequests.current.has(sessionId)) return;
       closing.current.add(sessionId);
       setClosingSessionIds(new Set(closing.current));
       // The backend confirms the owned tree has ended before removal. A failed
@@ -445,16 +466,26 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
    */
   const activate = useCallback(
     async (sessionId: string): Promise<ActivationOutcomeDto | null> => {
-      try {
-        const raw = await invoke<unknown>("activate_session", { sessionId });
-        if (!isActivationOutcomeDto(raw)) {
-          throw new Error("activate_session 返回了无法识别的载荷");
-        }
-        return raw;
-      } catch (cause) {
-        reportError(sessionErrorMessage(cause));
-        return null;
-      }
+      if (closing.current.has(sessionId)) return null;
+      const outcome = await trackSessionRequest(
+        lifecycleRequests.current,
+        sessionId,
+        "start",
+        setPendingLifecycleActions,
+        async () => {
+          try {
+            const raw = await invoke<unknown>("activate_session", { sessionId });
+            if (!isActivationOutcomeDto(raw)) {
+              throw new Error("activate_session 返回了无法识别的载荷");
+            }
+            return raw;
+          } catch (cause) {
+            reportError(sessionErrorMessage(cause));
+            return null;
+          }
+        },
+      );
+      return outcome ?? null;
     },
     [reportError],
   );
@@ -471,16 +502,26 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       sessionId: string,
       resolution: OpenResolutionDto,
     ): Promise<ActivationOutcomeDto | null> => {
-      try {
-        const raw = await invoke<unknown>("resolve_session_open", { sessionId, resolution });
-        if (!isActivationOutcomeDto(raw)) {
-          throw new Error("resolve_session_open 返回了无法识别的载荷");
-        }
-        return raw;
-      } catch (cause) {
-        reportError(sessionErrorMessage(cause));
-        return null;
-      }
+      if (closing.current.has(sessionId)) return null;
+      const outcome = await trackSessionRequest(
+        lifecycleRequests.current,
+        sessionId,
+        "start",
+        setPendingLifecycleActions,
+        async () => {
+          try {
+            const raw = await invoke<unknown>("resolve_session_open", { sessionId, resolution });
+            if (!isActivationOutcomeDto(raw)) {
+              throw new Error("resolve_session_open 返回了无法识别的载荷");
+            }
+            return raw;
+          } catch (cause) {
+            reportError(sessionErrorMessage(cause));
+            return null;
+          }
+        },
+      );
+      return outcome ?? null;
     },
     [reportError],
   );
@@ -501,9 +542,9 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       // the two entries cannot disagree about what "open" means.
       activate,
       resolveOpen,
-      stop: (sessionId) => run("stop_session", sessionId),
-      restart: (sessionId) => run("restart_session", sessionId),
-      forceStop: (sessionId) => run("force_stop_session", sessionId),
+      stop: (sessionId) => runLifecycle("stop_session", "stop", sessionId),
+      restart: (sessionId) => runLifecycle("restart_session", "restart", sessionId),
+      forceStop: (sessionId) => runLifecycle("force_stop_session", "force-stop", sessionId),
       openUrl: (sessionId) => run("open_session_url", sessionId),
       openDirectory: (sessionId) => run("open_session_cwd", sessionId),
       createTerminal,
@@ -512,6 +553,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       saveTerminal,
       closeTerminal,
       closingSessionIds,
+      pendingLifecycleActions,
       removeApplication,
     }),
     [
@@ -525,6 +567,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       configReport,
       configReportError,
       run,
+      runLifecycle,
       activate,
       resolveOpen,
       createTerminal,
@@ -533,6 +576,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       saveTerminal,
       closeTerminal,
       closingSessionIds,
+      pendingLifecycleActions,
       removeApplication,
     ],
   );

@@ -10,10 +10,10 @@ import type { TerminalBackend } from "../state/terminal-attach";
  * answers it. Keeping the adapter this small is the point — everything worth
  * deciding about an attachment is on one side or the other of it.
  *
- * `subscribe` has to return its unlisten synchronously while Tauri's `listen`
- * resolves asynchronously, so the two orderings are both handled: a view that
- * detaches before the listener is registered unsubscribes the moment it
- * arrives.
+ * `subscribe` resolves its unlisten only after Tauri's asynchronous `listen`
+ * has registered the event handler. The attachment protocol waits for that
+ * promise before calling `attach_terminal`, so output cannot slip between the
+ * replay boundary and listener readiness.
  */
 export const tauriTerminalBackend: TerminalBackend = {
   attach: (sessionId) => invoke("attach_terminal", { sessionId }),
@@ -26,21 +26,8 @@ export const tauriTerminalBackend: TerminalBackend = {
     await invoke("terminal_resize", { sessionId, cols, rows });
   },
 
-  subscribe: (_sessionId, receive) => {
-    let unlisten: (() => void) | null = null;
-    let closed = false;
-    void listen<unknown>("terminal-output", (event) => {
+  subscribe: (_sessionId, receive) =>
+    listen<unknown>("terminal-output", (event) => {
       receive(event.payload);
-    }).then((registered) => {
-      if (closed) {
-        registered();
-      } else {
-        unlisten = registered;
-      }
-    });
-    return () => {
-      closed = true;
-      unlisten?.();
-    };
-  },
+    }),
 };

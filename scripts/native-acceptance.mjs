@@ -997,6 +997,124 @@ async function verifyExistingFlows() {
         return { sessionId: config.id, pid: before.pid };
       },
     );
+    let editedApplication;
+    await check(
+      "H09/H10: stopped application edit saves by identity and runs the new command",
+      async () => {
+        const originalBatch = join(daily.root, "application-before-edit.bat");
+        const editedBatch = join(daily.root, "application-after-edit.bat");
+        const originalCommand = `"${originalBatch}"`;
+        const editedCommand = `"${editedBatch}"`;
+        await writeFile(
+          originalBatch,
+          "@echo off\r\necho LCH_EDIT_ORIGINAL_73\r\nping -n 120 127.0.0.1 > NUL\r\n",
+        );
+        await writeFile(
+          editedBatch,
+          "@echo off\r\necho LCH_EDIT_SAVED_73\r\nping -n 120 127.0.0.1 > NUL\r\n",
+        );
+
+        await page.getByRole("button", { name: "添加应用", exact: true }).click();
+        let dialog = page.getByRole("dialog");
+        await dialog.getByLabel(/名称/).fill("Editable Application");
+        await dialog.getByLabel(/工作目录/).fill(daily.root);
+        await dialog.getByLabel(/启动命令/).fill(originalCommand);
+        await dialog.getByRole("radio", { name: "Hub 内显示", exact: true }).click();
+        await dialog.getByRole("button", { name: "保存应用", exact: true }).click();
+        await dialog.waitFor({ state: "hidden" });
+
+        let configs = await ipc(page, "list_session_configs");
+        let edited = configs.find((config) => config.name === "Editable Application");
+        const siblingBefore = configs.find((config) => config.name === "Daily Internal App");
+        assert.ok(edited, "The real add form did not save the application");
+        assert.ok(siblingBefore, "The existing saved application was not present");
+        assert.equal(edited.command, originalCommand);
+        const applicationId = edited.id;
+
+        await select(page, edited.name);
+        await start(page);
+        const originalOutput = await until(
+          () => terminalText(page, applicationId),
+          (text) => text.includes("LCH_EDIT_ORIGINAL_73"),
+          "The original real application command did not execute",
+        );
+        assert.ok(originalOutput.includes("LCH_EDIT_ORIGINAL_73"));
+        const originalRun = await ipc(page, "get_session", { sessionId: applicationId });
+        assert.ok(originalRun.pid);
+        await page
+          .locator(".session-header")
+          .getByRole("button", { name: "停止", exact: true })
+          .click();
+        await until(
+          () => ipc(page, "get_session", { sessionId: applicationId }),
+          (runtime) => ["stopped", "exited"].includes(runtime.status) && !isAlive(originalRun.pid),
+          "Application must be stopped before editing",
+        );
+
+        const beforeCancel = await readFile(daily.configPath, "utf8");
+        await page
+          .locator(".session-header")
+          .getByRole("button", { name: "编辑", exact: true })
+          .click();
+        dialog = page.getByRole("dialog");
+        await dialog.getByRole("heading", { name: "编辑应用", exact: true }).waitFor();
+        assert.equal(await dialog.getByLabel(/启动命令/).inputValue(), originalCommand);
+        await dialog.getByLabel(/启动命令/).fill(editedCommand);
+        await dialog.getByRole("button", { name: "取消", exact: true }).click();
+        await dialog.waitFor({ state: "hidden" });
+        assert.equal(await readFile(daily.configPath, "utf8"), beforeCancel);
+        assert.deepEqual(
+          (await ipc(page, "list_session_configs")).find((config) => config.id === applicationId),
+          edited,
+          "Cancel must leave the saved application unchanged",
+        );
+
+        await page
+          .locator(".session-header")
+          .getByRole("button", { name: "编辑", exact: true })
+          .click();
+        dialog = page.getByRole("dialog");
+        assert.equal(await dialog.getByLabel(/启动命令/).inputValue(), originalCommand);
+        await dialog.getByLabel(/启动命令/).fill(editedCommand);
+        await dialog.getByRole("button", { name: "保存修改", exact: true }).click();
+        await dialog.waitFor({ state: "hidden" });
+
+        configs = await ipc(page, "list_session_configs");
+        edited = configs.find((config) => config.id === applicationId);
+        assert.equal(edited.command, editedCommand);
+        assert.deepEqual(
+          configs.find((config) => config.id === siblingBefore.id),
+          siblingBefore,
+          "Editing one application must not change another saved entry",
+        );
+        const savedConfig = await readFile(daily.configPath, "utf8");
+        assert.notEqual(savedConfig, beforeCancel);
+
+        const beforeEditedRun = await terminalText(page, applicationId);
+        const originalOutputCount = beforeEditedRun.split("LCH_EDIT_ORIGINAL_73").length - 1;
+        assert.equal(originalOutputCount, 1);
+        assert.equal(beforeEditedRun.split("LCH_EDIT_SAVED_73").length - 1, 0);
+        await start(page);
+        const output = await until(
+          () => terminalText(page, applicationId),
+          (text) => text.split("LCH_EDIT_SAVED_73").length - 1 === 1,
+          "The saved edit's new real command did not execute",
+        );
+        assert.equal(output.split("LCH_EDIT_ORIGINAL_73").length - 1, originalOutputCount);
+        assert.equal(output.split("LCH_EDIT_SAVED_73").length - 1, 1);
+        await screenshot(page, "daily-application-edit-saved");
+
+        editedApplication = { id: applicationId, command: editedCommand, sibling: siblingBefore };
+        return {
+          applicationId,
+          commandChanged: true,
+          cancelPreservedConfig: true,
+          newCommandExecuted: true,
+          siblingId: siblingBefore.id,
+          siblingPreserved: true,
+        };
+      },
+    );
     await check(
       "H09: read-only config refuses real form save without changing file or registry",
       async () => {
@@ -1165,12 +1283,30 @@ async function verifyExistingFlows() {
         assert.deepEqual(restored.map((config) => config.name).sort(), [
           "Daily Internal App",
           "Daily Saved Shell",
+          "Editable Application",
         ]);
         assert.ok(restored.every((config) => !config.temporary));
         assert.ok(!restored.some((config) => config.id === unsavedId));
         const restoredShell = restored.find((config) => config.id === active.id);
         assert.equal(restoredShell.shell, active.shell);
         assert.equal(restoredShell.cwd, active.cwd);
+        const restoredApplication = restored.find((config) => config.id === editedApplication.id);
+        assert.equal(restoredApplication.name, "Editable Application");
+        assert.equal(restoredApplication.command, editedApplication.command);
+        assert.deepEqual(
+          restored.find((config) => config.id === editedApplication.sibling.id),
+          editedApplication.sibling,
+          "The other saved entry must remain unchanged after Hub restart",
+        );
+        await select(page, restoredApplication.name);
+        await start(page);
+        const restoredOutput = await until(
+          () => terminalText(page, editedApplication.id),
+          (text) => text.includes("LCH_EDIT_SAVED_73"),
+          "The edited command did not remain active after Hub restart",
+        );
+        assert.doesNotMatch(restoredOutput, /LCH_EDIT_ORIGINAL_73/);
+        await screenshot(page, "daily-application-edit-restored");
         await select(page, "Daily Saved Shell");
         await start(page);
         await until(

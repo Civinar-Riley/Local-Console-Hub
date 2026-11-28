@@ -30,6 +30,7 @@ use win as backend;
 
 mod attribute;
 
+pub(crate) use attribute::attribute_with;
 pub use attribute::{attribute, AttributedRecord, Attribution, SessionProcess, EXTERNAL_LABEL};
 
 /// Words a later view shows for [`Readable::Unavailable`].

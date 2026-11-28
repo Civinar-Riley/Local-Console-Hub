@@ -10,6 +10,7 @@
 //! started. The window asks with it before `activate_session`. Cancel never
 //! reaches `activate`.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,7 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::listen::{
-    attribute, Attribution, CollectError, ListenAddress, ListenRecord, Protocol, Readable,
+    attribute_with, Attribution, CollectError, ListenAddress, ListenRecord, Protocol, Readable,
     SessionProcess,
 };
 use crate::session::core::SessionCore;
@@ -70,15 +71,11 @@ fn listeners_from(core: &SessionCore) -> ListenerListDto {
     match crate::listen::collect() {
         Ok(records) => {
             let sessions = core.listening_processes();
-            let attributed = attribute(&records, &sessions);
             ListenerListDto {
                 checked_at_ms: Some(unix_millis(SystemTime::now())),
                 in_progress: false,
                 failure: None,
-                rows: attributed
-                    .into_iter()
-                    .map(|row| row_dto(row.record, row.attribution))
-                    .collect(),
+                rows: rows_for_response(&records, &sessions, crate::process::creation_time_of),
             }
         }
         Err(error) => failed_attempt(&error),
@@ -94,16 +91,53 @@ fn failed_attempt(error: &CollectError) -> ListenerListDto {
     }
 }
 
+#[cfg(test)]
 fn row_dto(record: ListenRecord, attribution: Attribution) -> ListenerRowDto {
+    let created_at = known(record.pid.clone()).and_then(crate::process::creation_time_of);
+    row_dto_with_created_at(record, attribution, created_at)
+}
+
+fn rows_for_response<F>(
+    records: &[ListenRecord],
+    sessions: &[SessionProcess],
+    mut creation_time_of: F,
+) -> Vec<ListenerRowDto>
+where
+    F: FnMut(u32) -> Option<u64>,
+{
+    let mut creation_times = HashMap::new();
+    let attributed = {
+        let mut cached_creation_time_of = |pid| {
+            *creation_times
+                .entry(pid)
+                .or_insert_with(|| creation_time_of(pid))
+        };
+        attribute_with(records, sessions, &mut cached_creation_time_of)
+    };
+
+    attributed
+        .into_iter()
+        .map(|row| {
+            let created_at = match &row.record.pid {
+                Readable::Known(pid) => creation_times.get(pid).copied().flatten(),
+                Readable::Unavailable => None,
+            };
+            row_dto_with_created_at(row.record, row.attribution, created_at)
+        })
+        .collect()
+}
+
+fn row_dto_with_created_at(
+    record: ListenRecord,
+    attribution: Attribution,
+    created_at: Option<u64>,
+) -> ListenerRowDto {
     let (kind, session_id) = match attribution {
         Attribution::Session(id) => ("session", Some(id)),
         Attribution::External => ("external", None),
         Attribution::Unavailable => ("unavailable", None),
     };
     let pid = known(record.pid);
-    let created_at = pid
-        .and_then(crate::process::creation_time_of)
-        .map(|ticks| ticks.to_string());
     ListenerRowDto {
         protocol: match record.protocol {
             Protocol::Tcp => "TCP".to_owned(),
@@ -116,7 +150,7 @@ fn row_dto(record: ListenRecord, attribution: Attribution) -> ListenerRowDto {
         program_path: known(record.program_path).map(|path| path.to_string_lossy().into_owned()),
         attribution: kind,
         session_id,
-        created_at,
+        created_at: created_at.map(|ticks| ticks.to_string()),
     }
 }
 
@@ -219,6 +253,25 @@ fn decide_occupancy(
     sessions: &[SessionProcess],
     starting_id: &str,
 ) -> PortOccupancyDto {
+    decide_occupancy_with(
+        port,
+        collected,
+        sessions,
+        starting_id,
+        crate::process::creation_time_of,
+    )
+}
+
+fn decide_occupancy_with<F>(
+    port: u16,
+    collected: Result<Vec<ListenRecord>, CollectError>,
+    sessions: &[SessionProcess],
+    starting_id: &str,
+    creation_time_of: F,
+) -> PortOccupancyDto
+where
+    F: FnMut(u32) -> Option<u64>,
+{
     let owners: Vec<SessionProcess> = sessions
         .iter()
         .filter(|session| session.id != starting_id)
@@ -232,11 +285,11 @@ fn decide_occupancy(
             rows: Vec::new(),
         },
         Ok(records) => {
-            let rows = attribute(&records, &owners)
+            let records: Vec<ListenRecord> = records
                 .into_iter()
-                .filter(|row| row.record.port == port)
-                .map(|row| row_dto(row.record, row.attribution))
-                .collect::<Vec<_>>();
+                .filter(|record| record.port == port)
+                .collect();
+            let rows = rows_for_response(&records, &owners, creation_time_of);
             PortOccupancyDto {
                 prompt: !rows.is_empty(),
                 port: Some(port),
@@ -415,6 +468,183 @@ mod tests {
             process_name: name,
             program_path: Readable::Unavailable,
         }
+    }
+
+    #[test]
+    fn response_rows_read_a_shared_pid_creation_time_once() {
+        use std::collections::HashMap;
+
+        let records = vec![
+            listener(
+                Protocol::Tcp,
+                80,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Readable::Known(41),
+                Readable::Known("server.exe".to_owned()),
+            ),
+            listener(
+                Protocol::Udp,
+                81,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                Readable::Known(41),
+                Readable::Known("server.exe".to_owned()),
+            ),
+        ];
+        let session = SessionProcess {
+            id: "server".to_owned(),
+            identity: ProcessIdentity::for_test(41, 1041),
+            tree: Some(Vec::new()),
+        };
+        let mut calls = HashMap::new();
+
+        let rows = rows_for_response(&records, &[session], |pid| {
+            *calls.entry(pid).or_insert(0) += 1;
+            Some(1041)
+        });
+
+        assert_eq!(calls.get(&41), Some(&1));
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.created_at.as_deref(), Some("1041"));
+            assert_eq!(row.attribution, "session");
+            assert_eq!(row.session_id.as_deref(), Some("server"));
+        }
+    }
+
+    #[test]
+    fn response_rows_read_different_pids_independently() {
+        use std::collections::HashMap;
+
+        let records = [
+            listener(
+                Protocol::Tcp,
+                80,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Readable::Known(41),
+                Readable::Known("one.exe".to_owned()),
+            ),
+            listener(
+                Protocol::Tcp,
+                81,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Readable::Known(42),
+                Readable::Known("two.exe".to_owned()),
+            ),
+        ];
+        let mut calls = HashMap::new();
+
+        let rows = rows_for_response(&records, &[], |pid| {
+            *calls.entry(pid).or_insert(0) += 1;
+            Some(u64::from(pid) * 10)
+        });
+
+        assert_eq!(calls.get(&41), Some(&1));
+        assert_eq!(calls.get(&42), Some(&1));
+        assert_eq!(rows[0].created_at.as_deref(), Some("410"));
+        assert_eq!(rows[1].created_at.as_deref(), Some("420"));
+    }
+
+    #[test]
+    fn response_rows_cache_an_unreadable_creation_time() {
+        use std::collections::HashMap;
+
+        let records = [
+            listener(
+                Protocol::Tcp,
+                80,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Readable::Known(41),
+                Readable::Known("unknown.exe".to_owned()),
+            ),
+            listener(
+                Protocol::Udp,
+                81,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                Readable::Known(41),
+                Readable::Known("unknown.exe".to_owned()),
+            ),
+        ];
+        let mut calls = HashMap::new();
+
+        let rows = rows_for_response(&records, &[], |pid| {
+            *calls.entry(pid).or_insert(0) += 1;
+            None
+        });
+
+        assert_eq!(calls.get(&41), Some(&1));
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(row.created_at.is_none());
+            assert_eq!(row.attribution, "unavailable");
+        }
+    }
+
+    #[test]
+    fn each_response_reads_a_fresh_creation_time_snapshot() {
+        let record = listener(
+            Protocol::Tcp,
+            80,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Readable::Known(41),
+            Readable::Known("server.exe".to_owned()),
+        );
+        let mut calls = 0;
+        let read_response = |calls: &mut usize| {
+            rows_for_response(std::slice::from_ref(&record), &[], |_| {
+                *calls += 1;
+                Some(*calls as u64)
+            })
+        };
+
+        let first = read_response(&mut calls);
+        let second = read_response(&mut calls);
+
+        assert_eq!(calls, 2);
+        assert_eq!(first[0].created_at.as_deref(), Some("1"));
+        assert_eq!(second[0].created_at.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn occupancy_response_uses_one_creation_time_read_for_its_rows() {
+        use std::collections::HashMap;
+
+        let records = vec![
+            listener(
+                Protocol::Tcp,
+                8080,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Readable::Known(41),
+                Readable::Known("server.exe".to_owned()),
+            ),
+            listener(
+                Protocol::Udp,
+                8080,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                Readable::Known(41),
+                Readable::Known("server.exe".to_owned()),
+            ),
+            listener(
+                Protocol::Tcp,
+                9090,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Readable::Known(42),
+                Readable::Known("other.exe".to_owned()),
+            ),
+        ];
+        let mut calls = HashMap::new();
+
+        let response = decide_occupancy_with(8080, Ok(records), &[], "next", |pid| {
+            *calls.entry(pid).or_insert(0) += 1;
+            Some(1000 + u64::from(pid))
+        });
+
+        assert!(response.prompt);
+        assert_eq!(response.rows.len(), 2);
+        assert_eq!(calls.get(&41), Some(&1));
+        assert!(
+            !calls.contains_key(&42),
+            "non-occupying rows are not queried"
+        );
     }
 
     #[test]

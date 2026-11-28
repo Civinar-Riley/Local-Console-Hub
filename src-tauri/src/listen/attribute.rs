@@ -105,22 +105,45 @@ pub struct AttributedRecord {
 ///
 /// The result has one entry per input row, in the same order.
 pub fn attribute(records: &[ListenRecord], sessions: &[SessionProcess]) -> Vec<AttributedRecord> {
+    attribute_with(records, sessions, creation_time_of)
+}
+
+/// Attribute each row using the supplied creation-time reading.
+///
+/// The query is called for each listener pid and each session identity checked.
+/// Callers may cache the result for one response so a pid is read once across
+/// attribution and later DTO construction.
+pub(crate) fn attribute_with<F>(
+    records: &[ListenRecord],
+    sessions: &[SessionProcess],
+    mut creation_time_of: F,
+) -> Vec<AttributedRecord>
+where
+    F: FnMut(u32) -> Option<u64>,
+{
     records
         .iter()
         .map(|record| AttributedRecord {
             record: record.clone(),
-            attribution: attribute_one(record, sessions),
+            attribution: attribute_one(record, sessions, &mut creation_time_of),
         })
         .collect()
 }
 
-fn attribute_one(record: &ListenRecord, sessions: &[SessionProcess]) -> Attribution {
+fn attribute_one<F>(
+    record: &ListenRecord,
+    sessions: &[SessionProcess],
+    creation_time_of: &mut F,
+) -> Attribution
+where
+    F: FnMut(u32) -> Option<u64>,
+{
     let Some(pid) = record.pid.as_ref().copied() else {
         return Attribution::Unavailable;
     };
     // A pid without a creation time is not a confirmed process. Membership in
-    // a tree is not enough to guess a session, and it is not enough to call
-    // the row external.
+    // a tree is not enough to guess a session, and it is not enough to call the
+    // row external.
     let Some(created) = creation_time_of(pid) else {
         return Attribution::Unavailable;
     };
@@ -134,7 +157,7 @@ fn attribute_one(record: &ListenRecord, sessions: &[SessionProcess]) -> Attribut
         // The tree was collected for a process. If that process is no longer
         // the one the session holds, the list does not describe the session —
         // including the case where Windows has handed the pid to someone else.
-        if !session.identity.matches() {
+        if creation_time_of(session.identity.pid()) != Some(session.identity.created_at()) {
             continue;
         }
 

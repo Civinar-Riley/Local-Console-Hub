@@ -61,10 +61,10 @@ function fakeBackend(overrides: Partial<TerminalBackend> = {}) {
     },
     subscribe: (_sessionId, handler) => {
       receive = handler;
-      return () => {
+      return Promise.resolve(() => {
         unsubscribed += 1;
         receive = null;
-      };
+      });
     },
     ...overrides,
   };
@@ -122,6 +122,97 @@ describe("terminal attachment", () => {
 
     expect(view.events).toEqual(["attach", "data"]);
     expect(view.rendered).toEqual(["PS> ", "hello"]);
+    session.close();
+  });
+
+  it("waits for delayed listener registration and keeps output continuous across replay", async () => {
+    let finishRegistration!: () => void;
+    const registration = new Promise<void>((resolve) => {
+      finishRegistration = resolve;
+    });
+    const listener: { receive: ((payload: unknown) => void) | null } = { receive: null };
+    const fake = fakeBackend({
+      subscribe: (_sessionId, handler) =>
+        registration.then(() => {
+          listener.receive = handler;
+          return () => {
+            listener.receive = null;
+          };
+        }),
+    });
+    const attach = vi.spyOn(fake.backend, "attach");
+    const view = recorder();
+    const session = openTerminalSession("term", fake.backend, view.handlers);
+
+    expect(attach).not.toHaveBeenCalled();
+    finishRegistration();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(attach).toHaveBeenCalledOnce();
+
+    // Output after listener readiness but before replay resolves is joined to
+    // the snapshot, then subsequent output continues through the same listener.
+    listener.receive?.(batch({ start: 4, end: 9 }));
+    fake.resolveAttachment();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(view.events).toEqual(["attach", "data"]);
+    expect(view.rendered).toEqual(["PS> ", "hello"]);
+
+    listener.receive?.(
+      batch({
+        start: 9,
+        end: 15,
+        data: encodeBase64(new TextEncoder().encode(" world")),
+      }),
+    );
+    expect(view.events).toEqual(["attach", "data", "data"]);
+    expect(view.rendered).toEqual(["PS> ", "hello", " world"]);
+
+    session.close();
+    expect(listener.receive).toBeNull();
+  });
+
+  it("unlistens a delayed subscription after close and ignores its late callback", async () => {
+    let finishRegistration!: (unlisten: () => void) => void;
+    const registration = new Promise<() => void>((resolve) => {
+      finishRegistration = resolve;
+    });
+    const listener: { receive: ((payload: unknown) => void) | null } = { receive: null };
+    const unlisten = vi.fn();
+    const fake = fakeBackend({
+      subscribe: (_sessionId, handler) => {
+        listener.receive = handler;
+        return registration;
+      },
+    });
+    const attach = vi.spyOn(fake.backend, "attach");
+    const view = recorder();
+    const session = openTerminalSession("term", fake.backend, view.handlers);
+
+    session.close();
+    finishRegistration(unlisten);
+    await Promise.resolve();
+    await Promise.resolve();
+    listener.receive?.(batch());
+
+    expect(unlisten).toHaveBeenCalledOnce();
+    expect(attach).not.toHaveBeenCalled();
+    expect(view.events).toEqual([]);
+  });
+
+  it("reports subscription failures without attaching", async () => {
+    const fake = fakeBackend({
+      subscribe: () => Promise.reject(new Error("listener unavailable")),
+    });
+    const attach = vi.spyOn(fake.backend, "attach");
+    const view = recorder();
+    const session = openTerminalSession("term", fake.backend, view.handlers);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(attach).not.toHaveBeenCalled();
+    expect(view.events).toEqual(["error:listener unavailable"]);
     session.close();
   });
 
@@ -199,10 +290,9 @@ describe("terminal attachment", () => {
       operation: "attach_terminal",
       message: "no session is registered as `term`",
     });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(view.events).toEqual(["error:no session is registered as `term`"]);
+    await vi.waitFor(() => {
+      expect(view.events).toEqual(["error:no session is registered as `term`"]);
+    });
     session.send("ls\r");
     expect(fake.written).toEqual([]);
     session.close();

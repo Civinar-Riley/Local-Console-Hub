@@ -3306,7 +3306,8 @@ impl SessionCore {
         // exited with output still in flight has not finished producing it, and
         // closing its log now would file a file that is missing exactly the
         // lines a user opens it for.
-        if let Some(drain) = lock(handle).pump_drain.take() {
+        let drain = lock(handle).pump_drain.take();
+        if let Some(drain) = drain {
             drain.wait();
         }
 
@@ -4155,6 +4156,59 @@ mod tests {
         config.command = Some(command.to_owned());
         core.register(config).expect("registration succeeds");
         (core, sink)
+    }
+
+    /// A pump can still be handing over the final bytes when the run exits.
+    /// It must be able to take the session lock before finalization closes the log.
+    #[test]
+    fn finalizing_a_run_releases_the_session_lock_while_pipes_drain() {
+        let dir = crate::logging::test_support::TempDir::new();
+        let path = dir.join("tail.log");
+        let (core, _sink) = core_with("svc");
+        let handle = core.handle("svc").expect("registered session");
+        let (done, receiver) = std::sync::mpsc::channel();
+        let generation = {
+            let mut state = lock(&handle);
+            state.log = Some(Arc::new(RunLogHandle::new(RunLog::start(
+                crate::logging::Persistence::Capture { path: path.clone() },
+                DEFAULT_LOG_LIMITS,
+            ))));
+            state.pump_drain = Some(PumpDrain {
+                done: receiver,
+                expected: 1,
+            });
+            state.generation
+        };
+        let pump_core = core.clone();
+        let pump_handle = Arc::clone(&handle);
+        let pump = std::thread::spawn(move || {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Ok(state) = pump_handle.try_lock() {
+                    if state.pump_drain.is_none() {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "finalization never took the drain"
+                );
+                std::thread::yield_now();
+            }
+            pump_core.take_output_batch("svc", generation, Stream::Stdout, b"last output\n");
+            done.send(())
+                .expect("finalization still waits for the pump");
+        });
+
+        core.finalize_run("svc", &handle, RunEnding::OnItsOwn);
+        pump.join()
+            .expect("the last output was accepted before closing");
+
+        let text = std::fs::read_to_string(path).expect("finished log is readable");
+        assert!(
+            text.contains("last output"),
+            "the drained output is missing: {text}"
+        );
     }
 
     /// The plan a run of `config` would get, resolved against no writable

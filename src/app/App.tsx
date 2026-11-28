@@ -774,6 +774,7 @@ export default function App() {
                   now={now}
                   onAction={onSessionAction}
                   closing={registry.closingSessionIds.has(selected.config.id)}
+                  pendingAction={registry.pendingLifecycleActions.get(selected.config.id) ?? null}
                 />
                 <ConfigDiagnostics
                   report={registry.configReport}

@@ -12,6 +12,7 @@ import {
 import type { SessionConfigDto } from "../../types/config";
 import type { SessionRuntimeDto } from "../../types/runtime";
 import type { SessionAction } from "../../state/actions";
+import type { SessionLifecycleAction } from "../../state/session-requests";
 import {
   availableActions,
   headerCallout,
@@ -31,6 +32,7 @@ export interface SessionHeaderProps {
   /** What the control was asked for; the caller decides what it means. */
   onAction: (action: SessionAction) => void;
   closing: boolean;
+  pendingAction: SessionLifecycleAction | null;
 }
 
 /** Selected-session header: identity, state, close impact, metadata, actions. */
@@ -42,6 +44,7 @@ export default function SessionHeader({
   now,
   onAction,
   closing,
+  pendingAction,
 }: SessionHeaderProps) {
   const actions = availableActions(config, runtime);
   const callout = headerCallout(config, runtime);
@@ -71,38 +74,50 @@ export default function SessionHeader({
             <button
               type="button"
               className="btn btn--primary btn--sm"
-              disabled={closing || actions.stopDisabled}
+              disabled={closing || pendingAction !== null || actions.stopDisabled}
               onClick={() => onAction("start")}
             >
               <Play size={14} />
-              启动
+              {pendingAction === "start"
+                ? "正在启动…"
+                : pendingAction === "stop"
+                  ? "正在停止…"
+                  : "启动"}
             </button>
           ) : actions.stop ? (
             <button
               type="button"
               className="btn btn--secondary btn--sm"
-              disabled={closing || actions.stopDisabled}
+              disabled={closing || pendingAction !== null || actions.stopDisabled}
               onClick={() => onAction("stop")}
             >
               <Square size={14} />
-              停止
+              {pendingAction === "start"
+                ? "正在启动…"
+                : pendingAction === "stop"
+                  ? "正在停止…"
+                  : "停止"}
             </button>
           ) : (
             <button
               type="button"
               className="btn btn--primary btn--sm"
-              disabled={closing || actions.stopDisabled}
+              disabled={closing || pendingAction !== null || actions.stopDisabled}
               title="唤起应用的窗口"
               onClick={() => onAction("start")}
             >
               <AppWindow size={14} />
-              打开
+              {pendingAction === "start"
+                ? "正在打开…"
+                : pendingAction === "stop"
+                  ? "正在停止…"
+                  : "打开"}
             </button>
           )}
           <button
             type="button"
             className="btn btn--secondary btn--sm"
-            disabled={closing || !actions.restart}
+            disabled={closing || pendingAction !== null || !actions.restart}
             title={
               actions.associated
                 ? "这个实例是在 Hub 之外启动的；Hub 没有启动它，也不会重启或结束它"
@@ -115,7 +130,7 @@ export default function SessionHeader({
             onClick={() => onAction("restart")}
           >
             <RotateCw size={14} />
-            重启
+            {pendingAction === "restart" ? "正在重启…" : "重启"}
           </button>
           {actions.openUrl !== undefined && (
             <button
@@ -143,7 +158,7 @@ export default function SessionHeader({
             <button
               type="button"
               className="btn btn--ghost btn--sm"
-              disabled={closing}
+              disabled={closing || pendingAction !== null}
               title="编辑这个应用的启动配置"
               onClick={() => onAction("edit-application")}
             >
@@ -154,7 +169,12 @@ export default function SessionHeader({
           <button
             type="button"
             className="btn btn--ghost btn--sm session-header__remove"
-            disabled={closing || actions.stopDisabled || runtime.status === "starting"}
+            disabled={
+              closing ||
+              pendingAction !== null ||
+              actions.stopDisabled ||
+              runtime.status === "starting"
+            }
             title={
               config.temporary
                 ? "结束这个临时终端并从列表移除"

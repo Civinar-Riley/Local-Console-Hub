@@ -48,10 +48,11 @@ export interface TerminalBackend {
   /** The view's size in cells (`terminal_resize`). */
   resize(sessionId: string, cols: number, rows: number): Promise<void>;
   /**
-   * Subscribe to live output. Must deliver every batch published after this
-   * call, and must be unsubscribed by the returned function.
+   * Subscribe to live output. Resolves only after the listener is ready; must
+   * deliver every batch published after that point, and must be unsubscribed by
+   * the returned function.
    */
-  subscribe(sessionId: string, receive: (payload: unknown) => void): () => void;
+  subscribe(sessionId: string, receive: (payload: unknown) => void): Promise<() => void>;
 }
 
 /** What the view does with what it is given. */
@@ -90,6 +91,7 @@ export function openTerminalSession(
   backend: TerminalBackend,
   handlers: TerminalSessionHandlers,
 ): TerminalSession {
+  let unsubscribe: (() => void) | null = null;
   let position: TerminalStreamState | null = null;
   let closed = false;
   /** Batches that arrived before the attachment resolved. */
@@ -119,23 +121,35 @@ export function openTerminalSession(
     }
   };
 
-  // Subscription first — see the module note.
-  const unsubscribe = backend.subscribe(sessionId, deliver);
-
-  void backend
-    .attach(sessionId)
-    .then((payload) => {
+  // The backend resolves only after its listener is registered. Attach cannot
+  // start earlier: any output after the attachment's replay boundary must have
+  // an active listener to deliver it.
+  let subscription: Promise<() => void>;
+  try {
+    subscription = backend.subscribe(sessionId, deliver);
+  } catch (cause) {
+    subscription = Promise.reject(cause);
+  }
+  void subscription
+    .then((stopListening) => {
       if (closed) {
+        stopListening();
         return;
       }
-      if (!isTerminalAttachmentDto(payload)) {
-        throw new Error(`attach_terminal 返回了无法识别的载荷：${sessionId}`);
-      }
-      position = streamFromAttachment(payload);
-      handlers.onAttach(payload);
-      for (const batch of held.splice(0)) {
-        deliver(batch);
-      }
+      unsubscribe = stopListening;
+      return backend.attach(sessionId).then((payload) => {
+        if (closed) {
+          return;
+        }
+        if (!isTerminalAttachmentDto(payload)) {
+          throw new Error(`attach_terminal 返回了无法识别的载荷：${sessionId}`);
+        }
+        position = streamFromAttachment(payload);
+        handlers.onAttach(payload);
+        for (const batch of held.splice(0)) {
+          deliver(batch);
+        }
+      });
     })
     .catch((cause: unknown) => {
       if (!closed) {
@@ -187,7 +201,8 @@ export function openTerminalSession(
         clearTimeout(settling);
         settling = null;
       }
-      unsubscribe();
+      unsubscribe?.();
+      unsubscribe = null;
     },
   };
 }
