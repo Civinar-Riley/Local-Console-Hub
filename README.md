@@ -71,7 +71,7 @@
 
 **安装步骤**
 
-1. 从 [GitHub Releases](https://github.com/Civinar-Riley/Local-Console-Hub/releases) 下载 `Local.Console.Hub_0.3.1_x64-setup.exe`（当前用户安装）或 `Local.Console.Hub_0.3.1_x64_en-US.msi`（所有用户安装，需要管理员权限）。两个包是同一版本，选一个即可。
+1. 从 [GitHub Releases](https://github.com/Civinar-Riley/Local-Console-Hub/releases) 下载 `Local.Console.Hub_0.3.2_x64-setup.exe`（当前用户安装）或 `Local.Console.Hub_0.3.2_x64_en-US.msi`（所有用户安装，需要管理员权限）。两个包是同一版本，选一个即可。
 2. 已装旧版先通过托盘菜单 **退出**，再安装；只关闭主窗口会继续在后台运行。
 3. 建议先备份配置与日志目录（见配置一览）。
 4. 安装后从开始菜单打开 **Local Console Hub**。
@@ -178,6 +178,7 @@ A：不会。Hub 只管理自己创建或用户明确选择管理的会话，不
 
 | 日期 | 版本 | 更新内容 |
 | :--- | :--- | :--- |
+| 2026-11-28 | v0.3.2 | 修复终端输出衔接、会话重复操作与退出收尾阻塞，统一端口归属读数 |
 | 2026-11-14 | v0.3.1 | 第三轮排查修复：32 位程序显示建议、托盘菜单竞态、外部 .bat 实例识别等 |
 | 2026-11-10 | v0.3.0 | 已添加的应用可以编辑；停止等命令移出主线程，窗口不再冻结 |
 | 2026-10-06 | v0.2.1 | 修复服务重启并简化终端操作 |

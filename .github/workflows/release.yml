@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (must match the app version, e.g. v0.3.0)"
+        description: "Release tag (must match the app version, e.g. v0.3.2)"
         required: true
-        default: "v0.3.0"
+        default: "v0.3.2"
   push:
     tags: ["v*"]
 
@@ -49,6 +49,8 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -57,12 +59,65 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Frontend typecheck and tests
+      - name: Frontend typecheck
+        shell: pwsh
+        run: npm run check
+
+      - name: Frontend unit tests
+        shell: pwsh
+        run: npm test
+
+      - name: Lint frontend
+        shell: pwsh
+        run: npm run lint
+
+      - name: Format check
+        shell: pwsh
+        run: npm run format:check
+
+      - name: No committed conflict markers
+        shell: bash
         run: |
-          npm run check
-          npm test
+          # Match CI: 0 = a marker, 1 = no markers, anything else = failed check.
+          status=0
+          git grep -nE '^(<<<<<<< |>>>>>>> |=======$)' || status=$?
+          case "$status" in
+            1) echo "No conflict markers in tracked files." ;;
+            0)
+              echo "::error::A conflict marker is committed. Resolve it before releasing."
+              exit 1
+              ;;
+            *)
+              echo "::error::git grep exited $status; the marker check did not run."
+              exit 1
+              ;;
+          esac
+
+      # generate_context! embeds ../dist, so build the frontend before any cargo command.
+      - name: Build frontend
+        shell: pwsh
+        run: npm run build
+
+      - name: Rust format check
+        run: cargo fmt --all --check
+        working-directory: src-tauri
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: src-tauri
+
+      - name: Rust unit tests
+        timeout-minutes: 10
+        # Native Windows tests share console and desktop state; keep test cases serial.
+        run: cargo test -- --test-threads=1
+        working-directory: src-tauri
+
+      - name: Build backend (debug)
+        run: cargo build
+        working-directory: src-tauri
 
       - name: Build the installers
+        shell: pwsh
         run: npm run tauri build
 
       - name: Checksums
