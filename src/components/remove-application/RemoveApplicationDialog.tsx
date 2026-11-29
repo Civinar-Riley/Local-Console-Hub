@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useDialogFocus } from "../dialog/useDialogFocus";
 import type { FormSaveOutcome, SessionConfigDto } from "../../types/config";
 import "../dialog/dialog.css";
 
@@ -13,15 +14,9 @@ export default function RemoveApplicationDialog({
 }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const cancel = useRef<HTMLButtonElement>(null);
-  const dialog = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const previous = document.activeElement;
-    cancel.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-    };
-  }, []);
+  const dialog = useDialogFocus<HTMLDivElement>(".dialog__foot button", () => {
+    if (!submitting) onClose();
+  });
   const submit = async () => {
     if (submitting) return;
     setSubmitting(true);
@@ -42,26 +37,7 @@ export default function RemoveApplicationDialog({
         aria-modal="true"
         aria-labelledby="remove-application-title"
         aria-describedby="remove-application-description"
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !submitting) onClose();
-          if (event.key === "Tab") {
-            const buttons =
-              dialog.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
-            if (!buttons?.length) {
-              event.preventDefault();
-              return;
-            }
-            const first = buttons[0];
-            const last = buttons[buttons.length - 1];
-            if (event.shiftKey && document.activeElement === first) {
-              event.preventDefault();
-              last.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-              event.preventDefault();
-              first.focus();
-            }
-          }
-        }}
+        tabIndex={-1}
       >
         <header className="dialog__head">
           <h2 className="dialog__title" id="remove-application-title">
@@ -82,7 +58,6 @@ export default function RemoveApplicationDialog({
         )}
         <footer className="dialog__foot">
           <button
-            ref={cancel}
             type="button"
             className="btn btn--secondary btn--sm"
             disabled={submitting}

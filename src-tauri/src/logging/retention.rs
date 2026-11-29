@@ -123,10 +123,10 @@ pub fn cleanup_plan(files: &[LogFile], policy: &RetentionPolicy, now: SystemTime
         let mut kept_bytes = 0u64;
         let mut overdue = false;
         for (index, file) in session_files.iter().enumerate() {
-            // Rule 3 first: the newest entry is kept before either budget is
-            // consulted, and it does not consume the byte budget it would have
-            // been the only member of.
+            // Keep the newest file even when it exceeds the budget on its
+            // own, but count it toward the session's total.
             if index == 0 {
+                kept_bytes = file.bytes;
                 continue;
             }
             if let Some(max_age) = max_age {
@@ -144,11 +144,10 @@ pub fn cleanup_plan(files: &[LogFile], policy: &RetentionPolicy, now: SystemTime
                 doomed.push(file.path.clone());
                 continue;
             }
-            if kept_bytes + file.bytes > policy.max_session_bytes {
-                doomed.push(file.path.clone());
-                continue;
-            }
             kept_bytes += file.bytes;
+            if kept_bytes > policy.max_session_bytes {
+                doomed.push(file.path.clone());
+            }
         }
     }
     doomed
@@ -327,6 +326,33 @@ mod tests {
         ];
 
         assert!(cleanup_plan(&files, &policy(), now()).is_empty());
+    }
+
+    #[test]
+    fn the_newest_file_counts_toward_the_session_budget() {
+        let files = vec![
+            file("svc", "new.log", 800, 0),
+            file("svc", "old.log", 300, 1),
+        ];
+
+        assert_eq!(
+            cleanup_plan(&files, &policy(), now()),
+            vec![PathBuf::from("old.log")]
+        );
+    }
+
+    #[test]
+    fn exceeding_the_budget_removes_older_files_before_newer_ones() {
+        let files = vec![
+            file("svc", "new.log", 400, 0),
+            file("svc", "middle.log", 700, 1),
+            file("svc", "old.log", 100, 2),
+        ];
+
+        assert_eq!(
+            cleanup_plan(&files, &policy(), now()),
+            vec![PathBuf::from("middle.log"), PathBuf::from("old.log")]
+        );
     }
 
     /// §9: retention is per session. A session over its budget must not be able

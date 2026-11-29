@@ -136,7 +136,7 @@ pub fn session_ids(text: &str) -> Vec<String> {
     };
     entries
         .iter()
-        .filter_map(|entry| entry.get("id")?.as_str().map(str::to_owned))
+        .filter_map(|entry| entry.get("id")?.as_str().map(|id| id.trim().to_owned()))
         .collect()
 }
 
@@ -242,7 +242,7 @@ pub fn remove_session_text(text: &str, id: &str) -> Result<String, SaveError> {
     let matches: Vec<_> = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.get("id").and_then(Value::as_str) == Some(id))
+        .filter(|(_, entry)| entry.get("id").and_then(Value::as_str).map(str::trim) == Some(id))
         .map(|(index, _)| index)
         .collect();
     if matches.len() != 1 {
@@ -321,7 +321,7 @@ pub fn update_session_text(
     let matches: Vec<_> = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.get("id").and_then(Value::as_str) == Some(id))
+        .filter(|(_, entry)| entry.get("id").and_then(Value::as_str).map(str::trim) == Some(id))
         .map(|(index, _)| index)
         .collect();
     let index = match matches.as_slice() {
@@ -1210,6 +1210,18 @@ sessions:
         assert_eq!(file.read(), original);
     }
 
+    #[test]
+    fn an_id_with_surrounding_whitespace_still_conflicts_with_a_new_entry() {
+        let original =
+            "sessions:\n  - id: ' app '\n    name: App\n    type: service\n    command: run\n";
+        let file = TempFile::with(original);
+
+        let error = save_session(file.path(), &service("app")).expect_err("the loaded id is taken");
+
+        assert!(matches!(error, SaveError::Unsafe(_)), "{error:?}");
+        assert_eq!(file.read(), original);
+    }
+
     /// The concurrent-edit case: the file moved on between the read the save
     /// was computed from and the write, so nothing is written.
     #[test]
@@ -1305,6 +1317,7 @@ sessions:
         let text = "sessions:\n  - id: a\n    name: A\n    type: service\n    command: run\n  - id: b\n    name: B\n    type: service\n    command: run\n";
 
         assert_eq!(session_ids(text), ["a", "b"]);
+        assert_eq!(session_ids("sessions:\n  - id: ' app '\n"), ["app"]);
         assert!(session_ids("sessions: []\n").is_empty());
         assert!(session_ids("not: yaml: at all").is_empty());
     }
@@ -1329,6 +1342,14 @@ mod removal_tests {
         let text = "# header\r\nsessions: # list\r\n  - id: a\r\n    name: A\r\n  # keep note\r\n  - id: b\r\n    unknown: 'keep this'\r\n";
         let result = remove_session_text(text, "a").unwrap();
         assert_eq!(result, "# header\r\nsessions: # list\r\n  # keep note\r\n  - id: b\r\n    unknown: 'keep this'\r\n");
+    }
+
+    #[test]
+    fn removal_matches_the_id_normalized_by_the_loader() {
+        let result = remove_session_text("sessions:\n  - id: ' app '\n    name: App\n", "app")
+            .expect("the loaded session can be removed");
+
+        assert_eq!(result, "sessions: []\n");
     }
 
     #[test]
@@ -1459,6 +1480,24 @@ sessions:
 
     /// Clearing an optional field means removing it from the file, which is
     /// what makes a blank box in the form an edit rather than a no-op.
+    #[test]
+    fn an_edit_matches_the_id_normalized_by_the_loader() {
+        let text =
+            "sessions:\n  - id: ' app '\n    name: App\n    type: service\n    command: old\n";
+        let updated = update_session_text(text, "app", &entry("app", "Edited"))
+            .expect("the loaded session can be edited");
+        let document: Value = serde_yaml::from_str(&updated).unwrap();
+
+        assert_eq!(
+            sessions(&document)[0].get("id").and_then(Value::as_str),
+            Some("app")
+        );
+        assert_eq!(
+            sessions(&document)[0].get("name").and_then(Value::as_str),
+            Some("Edited")
+        );
+    }
+
     #[test]
     fn a_cleared_field_is_removed() {
         let text = "sessions:\n  - id: app\n    name: App\n    type: service\n    command: old\n    url: 'http://127.0.0.1:8000/'\n    purpose: old purpose\n";

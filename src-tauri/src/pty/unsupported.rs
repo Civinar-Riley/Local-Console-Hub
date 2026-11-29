@@ -38,7 +38,7 @@ impl PtyBackend {
     }
 
     /// Never reached: no terminal exists to write to.
-    pub fn write_input(&self, _bytes: &[u8]) -> io::Result<()> {
+    pub fn enqueue_input(&self, _bytes: &[u8]) -> io::Result<super::PendingInput> {
         Err(io::Error::other(unsupported("writing terminal input")))
     }
 
@@ -50,6 +50,11 @@ impl PtyBackend {
     /// Never reached: no terminal exists to terminate.
     pub fn terminate(&self) -> Result<(), String> {
         Err(unsupported("terminating the terminal"))
+    }
+
+    /// Never reached: no terminal exists to close.
+    pub fn close_input(&self) -> io::Result<()> {
+        Ok(())
     }
 
     /// Never reached: no terminal exists to enumerate.

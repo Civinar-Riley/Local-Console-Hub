@@ -118,7 +118,7 @@ pub fn plan(model: &TrayModel) -> Vec<TrayItem> {
     items.push(TrayItem::Command {
         id: ids::STOP_ALL,
         text: STOP_ALL_LABEL,
-        enabled: model.running > 0,
+        enabled: model.can_stop,
     });
     items.push(TrayItem::Separator);
     items.push(TrayItem::Command {
@@ -189,6 +189,7 @@ mod tests {
             rows,
             running,
             failed,
+            can_stop: running > 0,
         }
     }
 
@@ -270,6 +271,16 @@ mod tests {
         assert_eq!(
             command(&failed, ids::STOP_ALL),
             Some((false, STOP_ALL_LABEL))
+        );
+    }
+
+    #[test]
+    fn stop_all_is_available_after_a_stop_failed_with_a_run_still_held() {
+        let mut failed = model(0, 1);
+        failed.can_stop = true;
+        assert_eq!(
+            command(&plan(&failed), ids::STOP_ALL),
+            Some((true, STOP_ALL_LABEL))
         );
     }
 

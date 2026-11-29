@@ -242,75 +242,116 @@ fn member(reading: Observed, role: MemberRole) -> MemberReading {
     }
 }
 
+struct TimedReading {
+    reading: ConfirmedReading,
+    sampled_at: Instant,
+}
+
+fn timed_read(
+    pid: u32,
+    created_at: u64,
+    read: &mut impl FnMut(u32, u64) -> Option<ConfirmedReading>,
+    clock: &mut impl FnMut() -> Instant,
+) -> Option<TimedReading> {
+    let reading = read(pid, created_at)?;
+    Some(TimedReading {
+        reading,
+        sampled_at: clock(),
+    })
+}
+
 /// Read the session's own process and the tree members that still match.
 ///
 /// The session's own creation time is checked before any tree member is
 /// opened. When it does not match, the result carries no time and no members,
 /// so a sample taken earlier cannot be presented as this check. CPU percent
-/// comes from two samples separated by [`SAMPLE_GAP`]. Memory is the working
-/// set at the later sample.
+/// uses each process's actual interval between reads, including tree-reading
+/// time around [`SAMPLE_GAP`]. Memory is the working set at the later sample.
 pub fn read_session(session: &SessionProcess) -> SessionReading {
+    read_session_with(
+        session,
+        processor_count(),
+        read_once,
+        Instant::now,
+        std::thread::sleep,
+    )
+}
+
+fn read_session_with(
+    session: &SessionProcess,
+    processors: u32,
+    mut read: impl FnMut(u32, u64) -> Option<ConfirmedReading>,
+    mut clock: impl FnMut() -> Instant,
+    wait: impl FnOnce(Duration),
+) -> SessionReading {
     let own_pid = session.identity.pid();
     let own_created = session.identity.created_at();
-    let Some(first_own) = read_once(own_pid, own_created) else {
+    let Some(first_own) = timed_read(own_pid, own_created, &mut read, &mut clock) else {
         return SessionReading::unconfirmed(session.id.clone());
     };
     let mut first = vec![first_own];
-    remember_tree(session, own_pid, own_created, &mut first);
+    remember_tree(session, &mut first, &mut read, &mut clock);
 
-    let started = Instant::now();
-    std::thread::sleep(SAMPLE_GAP);
-    let wall_100ns = started.elapsed().as_nanos() / 100;
+    wait(SAMPLE_GAP);
 
-    let Some(second_own) = read_once(own_pid, own_created) else {
+    let Some(second_own) = timed_read(own_pid, own_created, &mut read, &mut clock) else {
         return SessionReading::unconfirmed(session.id.clone());
     };
     let mut second = vec![second_own];
-    remember_tree(session, own_pid, own_created, &mut second);
+    remember_tree(session, &mut second, &mut read, &mut clock);
 
-    let processors = processor_count();
     describe_session(session, SystemTime::now(), |pid, created| {
         let later = second
             .iter()
-            .find(|reading| reading.pid == pid && reading.created_at == created)?;
+            .find(|sample| sample.reading.pid == pid && sample.reading.created_at == created)?;
         let earlier = first
             .iter()
-            .find(|reading| reading.pid == pid && reading.created_at == created);
+            .find(|sample| sample.reading.pid == pid && sample.reading.created_at == created);
         Some(Observed {
-            pid: later.pid,
-            created_at: later.created_at,
+            pid: later.reading.pid,
+            created_at: later.reading.created_at,
             cpu_percent_hundredths: earlier.and_then(|prior| {
-                match (prior.cpu_time_100ns, later.cpu_time_100ns) {
+                let wall_100ns = later
+                    .sampled_at
+                    .saturating_duration_since(prior.sampled_at)
+                    .as_nanos()
+                    / 100;
+                match (prior.reading.cpu_time_100ns, later.reading.cpu_time_100ns) {
                     (Some(before), Some(after)) => {
                         cpu_percent_hundredths(before, after, wall_100ns, processors)
                     }
                     _ => None,
                 }
             }),
-            memory_bytes: later.memory_bytes,
+            memory_bytes: later.reading.memory_bytes,
         })
     })
 }
 
 fn remember_tree(
     session: &SessionProcess,
-    own_pid: u32,
-    own_created: u64,
-    into: &mut Vec<ConfirmedReading>,
+    into: &mut Vec<TimedReading>,
+    read: &mut impl FnMut(u32, u64) -> Option<ConfirmedReading>,
+    clock: &mut impl FnMut() -> Instant,
 ) {
     let Some(tree) = &session.tree else {
         return;
     };
     for identity in tree {
-        if same_identity(identity, own_pid, own_created) {
+        if same_identity(
+            identity,
+            session.identity.pid(),
+            session.identity.created_at(),
+        ) {
             continue;
         }
-        if into.iter().any(|reading| {
-            reading.pid == identity.pid() && reading.created_at == identity.created_at()
+        if into.iter().any(|sample| {
+            sample.reading.pid == identity.pid()
+                && sample.reading.created_at == identity.created_at()
         }) {
             continue;
         }
-        if let Some(reading) = read_once(identity.pid(), identity.created_at()) {
+        if let Some(reading) = timed_read(identity.pid(), identity.created_at(), read, clock) {
             into.push(reading);
         }
     }
@@ -339,6 +380,42 @@ mod tests {
             id: "session".to_owned(),
             identity: ProcessIdentity::for_test(pid, created_at),
             tree,
+        }
+    }
+
+    #[test]
+    fn cpu_uses_each_process_sample_interval_including_tree_reads() {
+        use std::cell::Cell;
+
+        let elapsed = Cell::new(Duration::ZERO);
+        let start = Instant::now();
+        let mut read_costs = [100, 150, 300, 50].into_iter();
+        let report = read_session_with(
+            &session(4, 9, Some(vec![ProcessIdentity::for_test(5, 8)])),
+            1,
+            |pid, created_at| {
+                // Unequal read costs give the own process a 650 ms interval
+                // and its tree member 550 ms, despite the same 200 ms sleep.
+                elapsed.set(
+                    elapsed.get()
+                        + Duration::from_millis(read_costs.next().expect("four process reads")),
+                );
+                Some(ConfirmedReading {
+                    pid,
+                    created_at,
+                    cpu_time_100ns: Some((elapsed.get().as_nanos() / 100) as u64),
+                    memory_bytes: Some(pid as u64),
+                })
+            },
+            || start + elapsed.get(),
+            |gap| elapsed.set(elapsed.get() + gap),
+        );
+
+        assert_eq!(elapsed.get(), Duration::from_millis(800));
+        assert_eq!(report.members.len(), 2);
+        for member in report.members {
+            assert_eq!(member.cpu_percent_hundredths, Some(10_000));
+            assert_eq!(member.memory_bytes, Some(member.pid as u64));
         }
     }
 

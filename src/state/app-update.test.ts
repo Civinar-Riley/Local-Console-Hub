@@ -94,6 +94,35 @@ describe("application update flow", () => {
     expect(host.download).toHaveBeenCalledOnce();
   });
 
+  it.each(["failed", "downloaded"])(
+    "can replace a %s download with a newly checked release",
+    async (previous) => {
+      const replacement = { ...release, version: "0.4.1" };
+      const check = vi
+        .fn<UpdateHost["check"]>()
+        .mockResolvedValueOnce(release)
+        .mockResolvedValueOnce(replacement);
+      const download = vi.fn<UpdateHost["download"]>().mockResolvedValue(undefined);
+      if (previous === "failed") download.mockRejectedValueOnce("旧附件已撤回");
+      const { updater, host } = setup({ check, download });
+      await updater.check();
+      await updater.download();
+      await updater.check();
+
+      expect(updater.getSnapshot()).toMatchObject({
+        phase: "available",
+        release: replacement,
+        error: null,
+      });
+      await updater.install();
+      expect(host.install).not.toHaveBeenCalled();
+      await updater.download();
+      await updater.install();
+      expect(download).toHaveBeenCalledTimes(2);
+      expect(host.install).toHaveBeenCalledOnce();
+    },
+  );
+
   it("does not report a failed check as already up to date", async () => {
     const { updater } = setup({ check: vi.fn().mockRejectedValue("无法连接更新服务器") });
     await updater.check();

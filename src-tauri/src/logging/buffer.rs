@@ -340,7 +340,7 @@ fn trim_front(chunk: &mut BufferedChunk, drop_bytes: usize, drop_lines: usize) -
     if cut == 0 {
         return (0, 0);
     }
-    let removed_bytes = chunk.bytes.len() - cut;
+    let removed_bytes = cut;
     let removed_lines = chunk
         .bytes
         .iter()
@@ -468,6 +468,28 @@ mod tests {
             "the newest line was dropped: {text}"
         );
         assert!(text.starts_with("three\n"), "too much was kept: {text}");
+    }
+
+    #[test]
+    fn trimming_lines_keeps_byte_accounting_correct_for_later_output() {
+        let mut buffer = TerminalBuffer::new(BufferLimits::new(100, 2));
+
+        buffer.push(Stream::Stdout, b"a\nb\na much longer retained line\n");
+
+        let retained: usize = buffer.chunks().map(BufferedChunk::len_bytes).sum();
+        assert_eq!(buffer.bytes(), retained);
+        assert_eq!(buffer.dropped_bytes(), 2);
+
+        buffer.push(Stream::Stdout, b"next\n");
+
+        let text: String = buffer.chunks().map(BufferedChunk::text).collect();
+        assert_eq!(text, "next\n");
+        assert_eq!(buffer.bytes(), 5);
+        assert_eq!(buffer.lines(), 1);
+        assert_eq!(
+            buffer.dropped_bytes() + buffer.bytes() as u64,
+            (b"a\nb\na much longer retained line\n".len() + b"next\n".len()) as u64
+        );
     }
 
     #[test]

@@ -3,7 +3,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { FIXTURE_SESSIONS } from "../../state/fixtures";
 import type { SessionConfigDto } from "../../types/config";
+import { useDialogFocus, wrapDialogTab } from "../dialog/useDialogFocus";
 import SaveTerminalDialog, { errorField, readableShell } from "./SaveTerminalDialog";
+
+vi.mock("../dialog/useDialogFocus", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../dialog/useDialogFocus")>();
+  return { ...actual, useDialogFocus: vi.fn(actual.useDialogFocus) };
+});
 
 /** The terminal being saved: the fixture's temporary row (#62). */
 function terminal(overrides: Partial<SessionConfigDto> = {}): SessionConfigDto {
@@ -26,6 +32,46 @@ function render(config: SessionConfigDto = terminal()): string {
 }
 
 describe("SaveTerminalDialog", () => {
+  it("uses the focus scope to initialize the name field", () => {
+    const markup = render();
+
+    expect(useDialogFocus).toHaveBeenLastCalledWith("input", expect.any(Function));
+    expect(markup).toContain('tabindex="-1"');
+    expect(markup).not.toMatch(/autofocus/i);
+  });
+
+  it.each([false, true])(
+    "recovers when submitting disables the focused button (reverse: %s)",
+    (shiftKey) => {
+      const name = { focus: vi.fn() };
+      const closeImpact = { focus: vi.fn() };
+      const disabledSubmit = { focus: vi.fn() };
+      const dialog = { focus: vi.fn() };
+      const event = { key: "Tab", shiftKey, defaultPrevented: false, preventDefault: vi.fn() };
+
+      // The current enabled controls are read on every keypress, not saved at mount.
+      wrapDialogTab(event, [name, closeImpact], disabledSubmit, dialog);
+
+      expect(event.preventDefault).toHaveBeenCalledOnce();
+      expect((shiftKey ? closeImpact : name).focus).toHaveBeenCalledOnce();
+      expect(disabledSubmit.focus).not.toHaveBeenCalled();
+      expect(dialog.focus).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "keeps Tab on the dialog if no controls remain enabled (reverse: %s)",
+    (shiftKey) => {
+      const dialog = { focus: vi.fn() };
+      const event = { key: "Tab", shiftKey, defaultPrevented: false, preventDefault: vi.fn() };
+
+      wrapDialogTab(event, [], null, dialog);
+
+      expect(event.preventDefault).toHaveBeenCalledOnce();
+      expect(dialog.focus).toHaveBeenCalledOnce();
+    },
+  );
+
   it("states the launch method it is saving instead of asking for it", () => {
     const markup = render(terminal({ shell: "pwsh", cwd: "D:\\Work\\proj" }));
 

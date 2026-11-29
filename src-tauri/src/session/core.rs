@@ -277,6 +277,8 @@ struct SessionState {
     /// corrected screen is not the same screen. `None` means the view has not
     /// said, and the PTY layer's default applies.
     terminal_size: Option<(u16, u16)>,
+    /// Serialize native resizes without holding the state lock needed by output.
+    terminal_geometry: Arc<Mutex<()>>,
     /// Why logging is not working as configured, kept after the run's log is
     /// closed: a run whose file never appeared has to stay explainable
     /// (`docs/LOGGING.md` §1.4 — the user must never be left thinking output is
@@ -419,26 +421,17 @@ impl Run {
         }
     }
 
-    /// End whatever of this run is still alive after its own process has gone.
-    ///
-    /// The process the Hub watched is not necessarily the whole run: a terminal
-    /// shell can hand a child off and exit, and the session has not ended while
-    /// that child runs (spec #59 decision 13). This is the barrier between the
-    /// two, called once the run's own exit has been observed so nothing of the
-    /// run outlives the ending that reports it.
-    ///
-    /// A supervised service is deliberately left alone. Its exit rules are
-    /// D-007's, a service that ends on its own is reported through its own
-    /// watcher, and widening this to services would change how a service that
-    /// leaves a detached child behind is reported — which is not what the
-    /// terminal's close semantics were asked to settle.
+    /// End whatever remains after the run's own process has exited, before the
+    /// session becomes startable again. A managed service's launcher can leave
+    /// descendants just as a terminal shell can; both must settle their job.
     fn settle_tree(&self) -> Result<(), String> {
         match self {
-            Run::Process(_) => Ok(()),
+            Run::Process(run) => run
+                .force_stop()
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
             Run::Terminal(pty) => pty.end_tree().map_err(|error| error.to_string()),
-            // Nothing to settle: a standalone run reports its own end only once
-            // its tree is empty (`crate::process::independent`), so the barrier
-            // has already been reached by the time an ending is published.
+            // A standalone run observes its whole tree before reporting exit.
             Run::Standalone(_) => Ok(()),
         }
     }
@@ -640,22 +633,45 @@ fn pump_terminal(
     pty: Arc<Pty>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    read_terminal_output(
+        |timeout| pty.read_output(timeout),
+        || pty.output_ended(),
+        &stop,
+        |chunk| core.take_output_batch(&session_id, generation, Stream::Stdout, chunk),
+        |force| core.flush_output(&session_id, generation, force),
+    );
+}
+
+/// A producer ending is not the bounded queue being empty. Once stopped, keep
+/// taking queued and in-flight bytes up to the same drain budget as services.
+fn read_terminal_output(
+    mut read: impl FnMut(std::time::Duration) -> Option<Vec<u8>>,
+    output_ended: impl Fn() -> bool,
+    stop: &std::sync::atomic::AtomicBool,
+    mut take: impl FnMut(&[u8]),
+    mut flush: impl FnMut(bool),
+) {
     use std::sync::atomic::Ordering;
 
+    let mut deadline = None;
     loop {
-        match pty.read_output(PUMP_TICK) {
-            Some(chunk) => core.take_output_batch(&session_id, generation, Stream::Stdout, &chunk),
-            // Nothing arrived: this is the tick that publishes output which has
-            // waited out its batch window.
-            None => core.flush_output(&session_id, generation, false),
+        if stop.load(Ordering::Acquire) && deadline.is_none() {
+            deadline = Some(Instant::now() + DRAIN_TIMEOUT);
         }
-        if stop.load(Ordering::Acquire) || pty.output_ended() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
+        match read(PUMP_TICK) {
+            Some(chunk) => take(&chunk),
+            None => {
+                flush(false);
+                if output_ended() {
+                    break;
+                }
+            }
+        }
     }
-    // The last bytes of a run must not wait for a window that will never be
-    // needed again.
-    core.flush_output(&session_id, generation, true);
+    flush(true);
 }
 
 /// The registry plus everything needed to publish.
@@ -1057,6 +1073,7 @@ impl SessionCore {
                 pump_drain: None,
                 terminal_pump: None,
                 terminal_size: None,
+                terminal_geometry: Arc::new(Mutex::new(())),
                 log_problem: None,
             })),
         );
@@ -1325,15 +1342,10 @@ impl SessionCore {
                 ));
             }
 
-            // `Error -> Starting` is for a session with nothing left alive. A
-            // failed stop can leave an `Error` that still owns its run, and
-            // starting over would replace that handle — terminating the tree it
-            // accounts for while this lock is held. The recovery is the stop
-            // ladder the `Error -> Stopping` row exists for, or a restart,
-            // which performs one. A start must not quietly do either.
-            if from == SessionStatus::Error
-                && state.run.as_ref().is_some_and(Run::holds_live_process)
-            {
+            // A failed stop can leave a run alive even though its status is
+            // Error. No startable status may replace a live ownership handle;
+            // only the stop barrier may settle it first.
+            if state.run.as_ref().is_some_and(Run::holds_live_process) {
                 return Err(SessionError::failed(
                     session_id,
                     "start",
@@ -1341,7 +1353,7 @@ impl SessionCore {
                         "session `{session_id}` still owns a live run its last stop could not \
                          confirm ended; stop or force stop it before starting it again"
                     ),
-                    Some(SessionStatus::Error),
+                    Some(from),
                 ));
             }
 
@@ -1364,6 +1376,10 @@ impl SessionCore {
         // keep the action buttons from lying about what is happening.
         self.publish_state_and_summary(session_id);
 
+        let spawned_terminal_size = match &spec {
+            StartSpec::Terminal(spec) => Some((spec.cols, spec.rows)),
+            _ => None,
+        };
         let spawned = match spec {
             StartSpec::Process(spec) => ManagedProcess::spawn(spec)
                 .map(Spawned::Process)
@@ -1424,7 +1440,9 @@ impl SessionCore {
                     state.runtime.run_id = Some(planned.run_id.clone());
                     state.runtime.started_at = Some(started_at);
                     state.runtime.exit_code = None;
-                    state.runtime.status = SessionStatus::Running;
+                    // Starting owns the session until its output readers and
+                    // initial input are wired below. A stop cannot overtake
+                    // registration of the drain it would need to finish.
                     // The previous run's reading belongs to that run. This run
                     // has not been probed yet, and the first probe (the
                     // watcher's, a moment from now) is what will say anything
@@ -1489,7 +1507,7 @@ impl SessionCore {
                         }
                     };
 
-                    Ok((state.runtime.clone(), started))
+                    Ok(started)
                 }
                 Err(message) => {
                     state.runtime.status = SessionStatus::Error;
@@ -1525,7 +1543,7 @@ impl SessionCore {
         // Published after the session lock is released, so a sink can never
         // deadlock against the operation that produced the event.
         match outcome {
-            Ok((runtime, started)) => {
+            Ok(started) => {
                 // The run's output is wired before anything is published or
                 // watched: a run can exit instantly, and a watcher that got
                 // there first would close the log before the pipes (or the
@@ -1537,10 +1555,34 @@ impl SessionCore {
                         self.start_capturing(session_id, generation, output);
                     }
                     Started::Terminal { pty, initial, .. } => {
-                        self.type_initial_command(session_id, &pty, initial.as_deref());
+                        // A view can resize while spawn is in flight. The pump
+                        // is registered now, so native resize can drain output
+                        // without holding the session lock.
+                        let changed = lock(&handle)
+                            .terminal_size
+                            .is_some_and(|size| Some(size) != spawned_terminal_size);
+                        if changed {
+                            if let Err(error) = self.apply_terminal_size(session_id, &handle) {
+                                lock(&handle).runtime.last_error = Some(SessionErrorInfo {
+                                    operation: error.operation,
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        self.type_initial_command(
+                            session_id,
+                            generation,
+                            initial.as_deref(),
+                            |bytes| pty.enqueue_input(bytes),
+                        );
                     }
                     Started::Standalone { .. } => {}
                 }
+                let runtime = {
+                    let mut state = lock(&handle);
+                    state.runtime.status = SessionStatus::Running;
+                    state.runtime.clone()
+                };
                 self.publish_ending(session_id);
 
                 // Started only after `Running` is on the wire. A run can end very
@@ -1621,21 +1663,52 @@ impl SessionCore {
     /// A failure here is not a failed start: the terminal is up and the user
     /// can type. It is recorded as the session's last error, where it sits next
     /// to a running terminal that plainly did not run the command.
-    fn type_initial_command(&self, session_id: &str, pty: &Pty, command: Option<&str>) {
+    /// Submission happens before Running, so initial input precedes user input.
+    /// Delivery is observed asynchronously: a program that is not reading must
+    /// not keep the session in Starting and make its stop action unavailable.
+    fn type_initial_command(
+        &self,
+        session_id: &str,
+        generation: u64,
+        command: Option<&str>,
+        submit: impl FnOnce(&[u8]) -> Result<crate::pty::PendingInput, crate::pty::PtyError>,
+    ) {
         let Some(command) = command.map(str::trim).filter(|line| !line.is_empty()) else {
             return;
         };
+        let mut line = command.as_bytes().to_vec();
+        line.push(b'\r');
+        match submit(&line) {
+            Ok(pending) => {
+                let core = self.clone();
+                let session_id = session_id.to_owned();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = pending.await {
+                        core.initial_input_failed(&session_id, generation, error);
+                    }
+                });
+            }
+            Err(error) => self.initial_input_failed(session_id, generation, error),
+        }
+    }
+
+    fn initial_input_failed(&self, session_id: &str, generation: u64, error: crate::pty::PtyError) {
         let Some(handle) = self.handle(session_id) else {
             return;
         };
-
-        // Enter is carried as a carriage return, which is the byte a terminal
-        // sends for the Enter key (`crate::pty`).
-        let mut line = command.as_bytes().to_vec();
-        line.push(b'\r');
-
-        if let Err(error) = pty.write(&line) {
-            lock(&handle).runtime.last_error = Some(SessionErrorInfo {
+        {
+            let mut state = lock(&handle);
+            // Stopping cancels input. That cancellation must not become a new
+            // startup error, and an old receipt must never annotate a new run.
+            if state.generation != generation
+                || !matches!(
+                    state.runtime.status,
+                    SessionStatus::Starting | SessionStatus::Running
+                )
+            {
+                return;
+            }
+            state.runtime.last_error = Some(SessionErrorInfo {
                 operation: "start".to_owned(),
                 message: format!(
                     "session `{session_id}` started, but its `initial_command` could not be \
@@ -1643,6 +1716,7 @@ impl SessionCore {
                 ),
             });
         }
+        self.publish_state_and_summary(session_id);
     }
 
     /// Take one batch of a run's output.
@@ -1824,6 +1898,17 @@ impl SessionCore {
             .unwrap_or(false)
     }
 
+    /// Whether this entry still owns a process or any live member of its job.
+    /// Error alone does not mean it is safe to look for an outside instance.
+    pub(crate) fn owns_live_run(&self, session_id: &str) -> bool {
+        self.handle(session_id).is_some_and(|handle| {
+            lock(&handle)
+                .run
+                .as_ref()
+                .is_some_and(Run::holds_live_process)
+        })
+    }
+
     /// Associate an application that was already running outside the Hub
     /// (#67).
     ///
@@ -1871,6 +1956,15 @@ impl SessionCore {
                     OPERATION,
                     from,
                     SessionStatus::Running,
+                ));
+            }
+
+            if state.run.as_ref().is_some_and(Run::holds_live_process) {
+                return Err(SessionError::failed(
+                    session_id,
+                    OPERATION,
+                    "this session still owns a live run; stop or force stop it before associating an outside instance",
+                    Some(from),
                 ));
             }
 
@@ -2199,7 +2293,7 @@ impl SessionCore {
         // is recorded in D-015. What §6 requires of the ordering is unchanged:
         // request gracefully, wait, escalate against the managed tree, and only
         // report a terminal state once the tree is confirmed gone.
-        let run = {
+        let (run, generation) = {
             let mut state = lock(&handle);
 
             let from = state.runtime.status;
@@ -2213,7 +2307,7 @@ impl SessionCore {
             }
 
             state.runtime.status = SessionStatus::Stopping;
-            state.run.clone()
+            (state.run.clone(), state.generation)
         };
         self.publish_state_and_summary(session_id);
 
@@ -2245,6 +2339,15 @@ impl SessionCore {
             None => run.force_stop(),
         };
 
+        // Keep the transition claimed until the readers and record are finished.
+        // In particular, an open arriving while pipes drain must not replace the
+        // resources this ending still owns.
+        let (ending, exit) = match &report {
+            Ok(report) => (RunEnding::Requested, Some(report.exit)),
+            Err(_) => (RunEnding::Failed, None),
+        };
+        self.finalize_run(session_id, &handle, generation, ending, exit);
+
         let outcome = {
             let mut state = lock(&handle);
             match report {
@@ -2257,8 +2360,7 @@ impl SessionCore {
                     state.close_run(ended, report.exit.code);
                     Ok(state.runtime.clone())
                 }
-                Err(error) => {
-                    let message = error.to_string();
+                Err(message) => {
                     state.runtime.status = SessionStatus::Error;
                     state.runtime.last_error = Some(SessionErrorInfo {
                         operation: operation.to_owned(),
@@ -2274,25 +2376,10 @@ impl SessionCore {
             }
         };
 
-        // The run ended, so its record closed with it and has to be announced
-        // alongside the state. A stop that failed left the record open and has
-        // nothing new to say about it.
-        match &outcome {
-            Ok(_) => {
-                // The user asked for this stop and it was carried out. Whatever
-                // exit code the terminated process reported is an answer to
-                // being stopped, not a failure (`RunEnding`).
-                self.finalize_run(session_id, &handle, RunEnding::Requested);
-                self.publish_ending(session_id);
-            }
-            Err(_) => {
-                // The stop could not confirm the tree was gone, so the run may
-                // still be alive — but this session is not waiting on it any
-                // more, and an `on_error` log that never gets written because a
-                // stop failed is the one case where the log matters most.
-                self.finalize_run(session_id, &handle, RunEnding::Failed);
-                self.publish_state_and_summary(session_id);
-            }
+        if outcome.is_ok() {
+            self.publish_ending(session_id);
+        } else {
+            self.publish_state_and_summary(session_id);
         }
         outcome
     }
@@ -2782,6 +2869,19 @@ impl SessionCore {
     /// supervised service in the MVP runs without an attached stdin, and saying
     /// so beats accepting bytes that would go nowhere.
     pub fn terminal_write(&self, session_id: &str, bytes: &[u8]) -> Result<(), SessionError> {
+        self.terminal_write_pending(session_id, bytes)?
+            .wait()
+            .map_err(|error| {
+                SessionError::failed(session_id, "terminal_write", error.to_string(), None)
+            })
+    }
+
+    /// Validate and enqueue input in order, without waiting for the pipe writer.
+    pub fn terminal_write_pending(
+        &self,
+        session_id: &str,
+        bytes: &[u8],
+    ) -> Result<crate::pty::PendingInput, SessionError> {
         const OPERATION: &str = "terminal_write";
         let handle = self
             .handle(session_id)
@@ -2811,7 +2911,7 @@ impl SessionCore {
         };
 
         match input {
-            Input::Pty(pty) => pty.write(bytes).map_err(|error| {
+            Input::Pty(pty) => pty.enqueue_input(bytes).map_err(|error| {
                 SessionError::failed(session_id, OPERATION, error.to_string(), None)
             }),
             Input::Unattached => Err(SessionError::unsupported(
@@ -2872,15 +2972,33 @@ impl SessionCore {
             ));
         }
 
-        let live = {
-            let mut state = lock(&handle);
-            state.terminal_size = Some((cols, rows));
-            state.run.as_ref().and_then(Run::as_terminal).cloned()
-        };
+        lock(&handle).terminal_size = Some((cols, rows));
+        self.apply_terminal_size(session_id, &handle)
+    }
 
-        if let Some(pty) = live {
+    fn apply_terminal_size(
+        &self,
+        session_id: &str,
+        handle: &Arc<Mutex<SessionState>>,
+    ) -> Result<(), SessionError> {
+        let geometry = Arc::clone(&lock(handle).terminal_geometry);
+        let _resize = lock(&geometry);
+        // Take the latest request after serializing. An older caller that was
+        // delayed must not restore an obsolete size over a newer request.
+        let live = {
+            let state = lock(handle);
+            state.terminal_size.and_then(|size| {
+                state
+                    .run
+                    .as_ref()
+                    .and_then(Run::as_terminal)
+                    .filter(|_| state.runtime.pty_attached)
+                    .map(|pty| (Arc::clone(pty), size))
+            })
+        };
+        if let Some((pty, (cols, rows))) = live {
             pty.resize(cols, rows).map_err(|error| {
-                SessionError::failed(session_id, OPERATION, error.to_string(), None)
+                SessionError::failed(session_id, "terminal_resize", error.to_string(), None)
             })?;
         }
         Ok(())
@@ -3301,40 +3419,40 @@ impl SessionCore {
     /// run whose log is never closed is a run whose output is still in a
     /// buffer, and one whose record is never filed is missing from the history
     /// the user will look at next time.
-    fn finalize_run(&self, session_id: &str, handle: &Arc<Mutex<SessionState>>, ending: RunEnding) {
-        // First, with the lock released: let the pipes be read out. A run that
-        // exited with output still in flight has not finished producing it, and
-        // closing its log now would file a file that is missing exactly the
-        // lines a user opens it for.
-        let drain = lock(handle).pump_drain.take();
+    fn finalize_run(
+        &self,
+        session_id: &str,
+        handle: &Arc<Mutex<SessionState>>,
+        generation: u64,
+        ending: RunEnding,
+        exit: Option<ExitStatus>,
+    ) {
+        // The caller owns Stopping until this returns. Take this generation's
+        // readers together before waiting, without holding the session lock.
+        let (drain, pump) = {
+            let mut state = lock(handle);
+            if state.generation != generation {
+                return;
+            }
+            if let Some(exit) = exit {
+                state.end_record(exit.code);
+            }
+            (state.pump_drain.take(), state.terminal_pump.take())
+        };
         if let Some(drain) = drain {
             drain.wait();
         }
-
-        // A terminal's reader is stopped rather than waited for. The console
-        // host outlives the shell it hosted (`crate::pty`), so a reader that
-        // only stopped when its stream ended would keep reading a terminal
-        // that is over until the session's next run replaced it — an invisible
-        // terminal still working, which spec §14 rules out. Stopping it takes
-        // the last of the output with it: the reader flushes before it returns.
-        //
-        // Taken out of the lock before it is waited on, and not joined from
-        // inside a guard: that flush needs this very lock, so waiting on the
-        // thread with it held would wait forever.
-        let pump = lock(handle).terminal_pump.take();
         if let Some(pump) = pump {
             pump.stop_and_wait();
         }
 
-        // Anything taken but not yet published is due: the run is over, so no
-        // batch window will open for these bytes again.
-        {
-            let generation = lock(handle).generation;
-            self.flush_output(session_id, generation, true);
-        }
+        self.flush_output(session_id, generation, true);
 
         let record = {
             let mut state = lock(handle);
+            if state.generation != generation {
+                return;
+            }
 
             if let Some(log) = state.log.take() {
                 let exit_code = state.record.as_ref().and_then(|record| record.exit_code);
@@ -3583,8 +3701,14 @@ impl SessionState {
         // checked (T08 §12).
         self.runtime.health = None;
 
+        self.end_record(code);
+    }
+
+    fn end_record(&mut self, code: Option<u32>) {
         if let Some(record) = self.record.as_mut() {
-            record.ended_at = Some(Timestamp::now());
+            // Finalization records the observed end before draining the pipes;
+            // publishing the final state must keep that same timestamp.
+            record.ended_at.get_or_insert_with(Timestamp::now);
             record.exit_code = code;
         }
     }
@@ -3837,66 +3961,52 @@ fn watch_run(
         }
     }
 
-    // The run's own process ending is not the run ending. A terminal's shell
-    // can hand a child off and exit, and the session must not be presented as
-    // ended while the tree the Hub owns for it is still running (spec #59
-    // decision 13). Settled before the state is closed, so nothing of the run
-    // outlives the ending that reports it.
-    let settled = run.settle_tree();
-
-    let ending = {
+    // Claim this ending before doing any teardown. A requested stop and a
+    // natural exit must not both finalize the same readers or record.
+    {
         let mut state = lock(&handle);
-        // Superseded by a restart, or a stop/report already owns this ending.
         if state.generation != generation || state.runtime.status != SessionStatus::Running {
             return;
         }
-        let code = run.exit_status().and_then(|exit| exit.code);
+        state.runtime.status = SessionStatus::Stopping;
+    }
+    core.publish_state_and_summary(&session_id);
 
-        if let Err(message) = settled {
-            // The shell ended but its tree did not: saying `Exited` here would
-            // be exactly the claim the barrier exists to prevent, so the run is
-            // reported as the failure it was and the reason is carried on the
-            // snapshot (§4 keeps a last structured error for this).
+    let settled = run.settle_tree();
+    let tree_ended = settled.is_ok();
+    let code = run.exit_status().and_then(|exit| exit.code);
+    let (ended, ending, problem) = match settled {
+        Err(message) => (SessionStatus::Error, RunEnding::Failed, Some(message)),
+        Ok(()) => match code {
+            Some(0) | None => (SessionStatus::Exited, RunEnding::OnItsOwn, None),
+            Some(code) => (
+                SessionStatus::Error,
+                RunEnding::Failed,
+                Some(format!("the run ended on its own with exit code {code}")),
+            ),
+        },
+    };
+    // Failed tree cleanup leaves an open run, which may still need force-stop.
+    let exit = tree_ended.then_some(ExitStatus { code });
+    core.finalize_run(&session_id, &handle, generation, ending, exit);
+
+    {
+        let mut state = lock(&handle);
+        if state.generation != generation || state.runtime.status != SessionStatus::Stopping {
+            return;
+        }
+        if let Some(message) = problem {
             state.runtime.last_error = Some(SessionErrorInfo {
                 operation: "run".to_owned(),
                 message,
             });
-            state.close_run(SessionStatus::Error, code);
-            RunEnding::Failed
-        } else {
-            // Spec §5 allows both `Running -> Exited` and `Running -> Error`, so
-            // the two are not interchangeable. A run that ends by itself with a
-            // failing status has failed — saying `Exited` would show a crashed
-            // service as a cleanly stopped one, leave the error count at zero,
-            // and leave §11's "Restart Failed" with nothing to notice. A run
-            // with no code to inspect is not called a failure.
-            let ended = match code {
-                Some(0) | None => SessionStatus::Exited,
-                Some(_) => SessionStatus::Error,
-            };
-            if ended == SessionStatus::Error {
-                state.runtime.last_error = Some(SessionErrorInfo {
-                    operation: "run".to_owned(),
-                    message: format!(
-                        "the run ended on its own with exit code {}",
-                        code.unwrap_or_default()
-                    ),
-                });
-            }
-            state.close_run(ended, code);
-            match ended {
-                SessionStatus::Error => RunEnding::Failed,
-                // `Exited` after nobody asked: a clean exit that was not
-                // requested.
-                _ => RunEnding::OnItsOwn,
-            }
         }
-    };
-
-    // The run's log is closed and its record filed before anything is
-    // published, so a listener that reacts to the ending already has the path
-    // of the file it produced.
-    core.finalize_run(&session_id, &handle, ending);
+        if exit.is_some() {
+            state.close_run(ended, code);
+        } else {
+            state.runtime.status = SessionStatus::Error;
+        }
+    }
     core.publish_ending(&session_id);
 }
 
@@ -3980,22 +4090,45 @@ fn process_spec(
 /// short-lived shell's. Ownership and kill-tree behaviour do not depend on
 /// this choice: the supervisor owns the run's job object either way.
 ///
-/// Double quotes group a run of characters that would otherwise split, which
-/// is what makes a path like `"C:\Program Files\node\node.exe"` usable. There
-/// is no escape handling beyond that: a literal quote inside an argument is
-/// not expressible yet, and is refused rather than silently mis-split.
+/// Double quotes group arguments. Backslashes are literal except before a
+/// quote: pairs produce literal backslashes, and an odd last backslash escapes
+/// the quote. Doubled quotes inside a quoted argument produce a literal quote.
+/// Unclosed grouping is refused rather than running a changed command.
 pub(crate) fn split_command(command: &str) -> Result<(PathBuf, Vec<String>), String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     let mut in_token = false;
+    let mut characters = command.chars().peekable();
 
-    for character in command.chars() {
+    while let Some(character) = characters.next() {
         match character {
-            '"' => {
-                quoted = !quoted;
-                // An empty quoted argument (`""`) is still an argument.
+            '\\' => {
                 in_token = true;
+                let mut count = 1;
+                while characters.peek() == Some(&'\\') {
+                    characters.next();
+                    count += 1;
+                }
+                if characters.peek() == Some(&'"') {
+                    current.extend(std::iter::repeat('\\').take(count / 2));
+                    if count % 2 != 0 {
+                        characters.next();
+                        current.push('"');
+                    }
+                    // An even run leaves the grouping quote for the next turn.
+                } else {
+                    current.extend(std::iter::repeat('\\').take(count));
+                }
+            }
+            '"' => {
+                in_token = true;
+                if quoted && characters.peek() == Some(&'"') {
+                    characters.next();
+                    current.push('"');
+                } else {
+                    quoted = !quoted;
+                }
             }
             c if c.is_whitespace() && !quoted => {
                 if in_token {
@@ -4158,6 +4291,291 @@ mod tests {
         (core, sink)
     }
 
+    #[test]
+    fn initial_input_submission_does_not_wait_for_delivery_and_reports_a_later_failure() {
+        let (core, _) = core_with("svc");
+        let handle = core.handle("svc").unwrap();
+        {
+            let mut state = lock(&handle);
+            state.generation = 1;
+            state.runtime.status = SessionStatus::Starting;
+        }
+        let (pending, delivered) = crate::pty::PendingInput::controlled_for_test();
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        let submitting = core.clone();
+        let worker = std::thread::spawn(move || {
+            submitting.type_initial_command("svc", 1, Some(" first command "), |bytes| {
+                assert_eq!(bytes, b"first command\r");
+                Ok(pending)
+            });
+            let _ = returned_tx.send(());
+        });
+        let returned = returned_rx.recv_timeout(std::time::Duration::from_secs(2));
+        // Always release the receipt, even if a regression blocked submission.
+        // The caller can finish Starting while the write is still pending.
+        lock(&handle).runtime.status = SessionStatus::Running;
+        assert!(core.snapshot("svc").unwrap().last_error.is_none());
+        delivered(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "injected initial input failure",
+        )));
+        worker.join().unwrap();
+        assert!(
+            returned.is_ok(),
+            "Starting must not wait for input delivery"
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let runtime = core.snapshot("svc").unwrap();
+            if let Some(error) = runtime.last_error {
+                assert_eq!(runtime.status, SessionStatus::Running);
+                assert!(error.message.contains("injected initial input failure"));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the failed receipt must be reported"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn stale_or_cancelled_initial_input_does_not_annotate_the_current_run() {
+        let (core, sink) = core_with("svc");
+        let handle = core.handle("svc").unwrap();
+        for (status, receipt_generation) in [
+            (SessionStatus::Running, 1),
+            (SessionStatus::Stopping, 2),
+            (SessionStatus::Exited, 2),
+            (SessionStatus::Error, 2),
+        ] {
+            {
+                let mut state = lock(&handle);
+                state.generation = 2;
+                state.runtime.status = status;
+            }
+            core.initial_input_failed(
+                "svc",
+                receipt_generation,
+                crate::pty::PtyError::Write {
+                    source: std::io::ErrorKind::BrokenPipe.into(),
+                },
+            );
+            assert!(core.snapshot("svc").unwrap().last_error.is_none());
+        }
+        assert!(
+            sink.events().is_empty(),
+            "ignored receipts must publish nothing"
+        );
+    }
+
+    #[test]
+    fn terminal_output_drains_queued_chunks_after_producer_eof() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut queued = std::collections::VecDeque::from([
+            b"first".to_vec(),
+            b"middle".to_vec(),
+            b"last".to_vec(),
+        ]);
+        let mut taken = Vec::new();
+        let mut forced = false;
+        read_terminal_output(
+            |_| queued.pop_front(),
+            || true,
+            &stop,
+            |bytes| taken.extend_from_slice(bytes),
+            |force| forced |= force,
+        );
+        assert_eq!(taken, b"firstmiddlelast");
+        assert!(forced);
+    }
+
+    #[test]
+    fn stopping_terminal_output_keeps_bytes_arriving_after_a_quiet_tick() {
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let ended = std::cell::Cell::new(false);
+        let mut queued = std::collections::VecDeque::from([
+            None,
+            Some(b"late".to_vec()),
+            Some(b"tail".to_vec()),
+        ]);
+        let mut taken = Vec::new();
+        read_terminal_output(
+            |_| match queued.pop_front() {
+                Some(chunk) => chunk,
+                None => {
+                    ended.set(true);
+                    None
+                }
+            },
+            || ended.get(),
+            &stop,
+            |bytes| taken.extend_from_slice(bytes),
+            |_| {},
+        );
+        assert_eq!(taken, b"latetail");
+    }
+
+    #[test]
+    fn a_stale_finalizer_leaves_the_current_generations_resources_alone() {
+        let (core, _) = core_with("svc");
+        let handle = core.handle("svc").unwrap();
+        let (_done, receiver) = std::sync::mpsc::channel();
+        {
+            let mut state = lock(&handle);
+            state.generation = 2;
+            state.runtime.status = SessionStatus::Running;
+            state.pump_drain = Some(PumpDrain {
+                done: receiver,
+                expected: 1,
+            });
+        }
+        core.finalize_run(
+            "svc",
+            &handle,
+            1,
+            RunEnding::Requested,
+            Some(ExitStatus { code: Some(0) }),
+        );
+        let state = lock(&handle);
+        assert!(state.pump_drain.is_some());
+        assert_eq!(state.runtime.status, SessionStatus::Running);
+        assert_eq!(state.generation, 2);
+    }
+
+    #[cfg(windows)]
+    fn hold_finalization(
+        core: &SessionCore,
+        id: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let stop = TerminalPump::stop_flag();
+        let reader_stop = Arc::clone(&stop);
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = entered_tx.send(());
+            let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        lock(&core.handle(id).unwrap()).terminal_pump = Some(TerminalPump::new(stop, reader));
+        (entered, release)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_requested_stop_owns_the_session_until_finalization_finishes() {
+        let (core, _) = core_with_command("svc", LONG_RUNNING);
+        let (entered, release) = hold_finalization(&core, "svc");
+        let started = core.start("svc").unwrap();
+        let stopping = core.clone();
+        let worker = std::thread::spawn(move || stopping.force_stop("svc"));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let during = core.snapshot("svc").unwrap();
+        let reopen = core.activate("svc");
+        let still_owned = core.start("svc");
+        release.send(()).unwrap();
+        let stopped = worker.join().unwrap().unwrap();
+        assert_eq!(during.status, SessionStatus::Stopping);
+        assert_eq!(reopen.unwrap_err().from, Some(SessionStatus::Stopping));
+        assert_eq!(still_owned.unwrap_err().from, Some(SessionStatus::Stopping));
+        assert_eq!(stopped.run_id, started.run_id);
+        let replacement = core.start("svc").unwrap();
+        assert_ne!(replacement.run_id, started.run_id);
+        core.force_stop("svc").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_natural_exit_owns_finalization_without_blocking_other_sessions() {
+        let (core, _) = core_with("svc");
+        let (entered, release) = hold_finalization(&core, "svc");
+        core.start("svc").unwrap();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let during = core.snapshot("svc").unwrap();
+        let reopen = core.activate("svc");
+        let mut other = service("other");
+        other.command = Some(LONG_RUNNING.to_owned());
+        core.register(other).unwrap();
+        let other_started = core.start("other").unwrap();
+        core.force_stop("other").unwrap();
+        release.send(()).unwrap();
+        assert_eq!(during.status, SessionStatus::Stopping);
+        assert_eq!(reopen.unwrap_err().from, Some(SessionStatus::Stopping));
+        assert_eq!(other_started.status, SessionStatus::Running);
+        wait_for_status(
+            &core,
+            "svc",
+            SessionStatus::Exited,
+            std::time::Duration::from_secs(10),
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_service_launcher_exit_settles_its_live_child_before_becoming_exited() {
+        let dir = crate::logging::test_support::TempDir::new();
+        let pid_file = dir.join("child.pid");
+        let release = dir.join("release");
+        let script = dir.join("launcher.ps1");
+        std::fs::write(&script, format!(
+            "\u{feff}$child = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c ping -n 120 127.0.0.1' -PassThru\n\
+             Set-Content -LiteralPath '{}' -Value $child.Id\n\
+             while (!(Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 10 }}\nexit 0\n",
+            pid_file.display().to_string().replace('\'', "''"),
+            release.display().to_string().replace('\'', "''"),
+        )).unwrap();
+        let command = format!(
+            "\"{}\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            windows_powershell().display(),
+            script.display()
+        );
+        let (core, _) = core_with_command("svc", &command);
+        core.start("svc").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the launcher did not publish its child; session: {:?}",
+                core.snapshot("svc")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let handle = core.handle("svc").unwrap();
+        let run = lock(&handle).run.clone().unwrap();
+        let Run::Process(process) = run else {
+            panic!("service must own a process")
+        };
+        let before = process.tree_pids().unwrap();
+        std::fs::write(&release, b"go").unwrap();
+        let ended = wait_for_status(
+            &core,
+            "svc",
+            SessionStatus::Exited,
+            std::time::Duration::from_secs(20),
+        );
+        assert!(
+            before.contains(&pid),
+            "the fixture child must belong to the job"
+        );
+        assert_eq!(ended.exit_code, Some(0));
+        assert!(
+            process.tree_pids().unwrap().is_empty(),
+            "Exited must settle the whole job"
+        );
+    }
+
     /// A pump can still be handing over the final bytes when the run exits.
     /// It must be able to take the session lock before finalization closes the log.
     #[test]
@@ -4200,7 +4618,7 @@ mod tests {
                 .expect("finalization still waits for the pump");
         });
 
-        core.finalize_run("svc", &handle, RunEnding::OnItsOwn);
+        core.finalize_run("svc", &handle, generation, RunEnding::OnItsOwn, None);
         pump.join()
             .expect("the last output was accepted before closing");
 
@@ -5819,6 +6237,63 @@ mod tests {
         assert_eq!(args, vec![""]);
     }
 
+    #[test]
+    fn command_arguments_preserve_escaped_quotes_and_trailing_backslashes() {
+        let cases = [
+            (
+                r#"python -c "print(\"a b\")""#,
+                vec!["-c", r#"print("a b")"#],
+            ),
+            (r#"app.exe "D:\My Dir\\""#, vec![r"D:\My Dir\"]),
+            (r#"app.exe a\\b "a""b""#, vec![r"a\\b", "a\"b"]),
+            (r#"app.exe "say \"hi\"" """#, vec!["say \"hi\"", ""]),
+        ];
+        for (command, expected) in cases {
+            let (_, arguments) = split_command(command).unwrap();
+            assert_eq!(arguments, expected, "{command}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_argument_splitting_matches_windows_for_escaped_quotes() {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn CommandLineToArgvW(line: *const u16, count: *mut i32) -> *mut *mut u16;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        for command in [
+            r#"app.exe -c "print(\"a b\")""#,
+            r#"app.exe "D:\My Dir\\" """#,
+            r#"app.exe "say \"hi\"" a\\b"#,
+        ] {
+            let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+            let mut count = 0;
+            let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut count) };
+            assert!(!argv.is_null());
+            let mut expected = Vec::new();
+            for index in 0..count as usize {
+                let argument = unsafe { *argv.add(index) };
+                let mut length = 0;
+                while unsafe { *argument.add(length) } != 0 {
+                    length += 1;
+                }
+                expected.push(String::from_utf16_lossy(unsafe {
+                    std::slice::from_raw_parts(argument, length)
+                }));
+            }
+            unsafe { LocalFree(argv.cast()) };
+            let (program, args) = split_command(command).unwrap();
+            let actual: Vec<String> = std::iter::once(program.to_string_lossy().into_owned())
+                .chain(args)
+                .collect();
+            assert_eq!(actual, expected, "{command}");
+        }
+    }
+
     /// Refused rather than guessed at: a mis-split command would start the
     /// wrong program, and the user would have no idea why.
     #[test]
@@ -7333,7 +7808,8 @@ mod tests {
             // The transcript, so a failure here says what the shell did
             // instead of only what was expected of it.
             panic!(
-                "the terminal never showed `{marker}`, saw: {:?}",
+                "the terminal never showed `{marker}`, session: {:?}, saw: {:?}",
+                core.snapshot(id),
                 scrollback(core, id)
             );
         }
@@ -7923,6 +8399,38 @@ mod tests {
             );
 
             expect_in_scrollback(&core, "term", "LCH-GEO-120x30");
+            core.stop("term").expect("cleanup");
+        }
+
+        #[test]
+        fn a_resize_during_start_reaches_the_new_terminal() {
+            struct ResizeOnStarting(Mutex<Option<SessionCore>>);
+            impl EventSink for ResizeOnStarting {
+                fn publish(&self, event: SessionEvent) {
+                    if let SessionEvent::StateChanged(change) = event {
+                        if change.runtime.status == SessionStatus::Starting {
+                            let core = lock(&self.0).take().expect("one start notification");
+                            core.terminal_resize(&change.session_id, 120, 30).unwrap();
+                        }
+                    }
+                }
+            }
+            let sink = Arc::new(ResizeOnStarting(Mutex::new(None)));
+            let core = SessionCore::new(sink.clone());
+            core.register(terminal("term")).unwrap();
+            core.terminal_resize("term", 90, 20).unwrap();
+            *lock(&sink.0) = Some(core.clone());
+            core.start("term").expect("start succeeds");
+            expect_in_scrollback(&core, "term", "PS");
+            // ConPTY can discard input during its resize reinitialization.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            send(
+                &core,
+                "term",
+                "Write-Host (\"LCH-DURING-\" + \
+                 \"$($Host.UI.RawUI.WindowSize.Width)x$($Host.UI.RawUI.WindowSize.Height)\")",
+            );
+            expect_in_scrollback(&core, "term", "LCH-DURING-120x30");
             core.stop("term").expect("cleanup");
         }
 
@@ -8832,6 +9340,34 @@ mod tests {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+
+        #[test]
+        fn opening_an_error_with_a_live_owned_run_does_not_reassociate_it() {
+            let (core, _) = core_with_window_entry("comfyui");
+            let started = core.start("comfyui").unwrap();
+            force_status(&core, "comfyui", SessionStatus::Error);
+            let opened = crate::app::activation::open(&core, "comfyui");
+            let after = core.snapshot("comfyui").unwrap();
+            core.force_stop("comfyui").unwrap();
+            assert!(opened.unwrap_err().message.contains("live run"));
+            assert_eq!(after.pid, started.pid);
+            assert!(!after.external);
+            assert_eq!(after.run_id, started.run_id);
+        }
+
+        #[test]
+        fn adopting_cannot_replace_an_error_sessions_live_owned_run() {
+            let (core, _) = core_with_window_entry("comfyui");
+            let outsider = Outsider::start();
+            let started = core.start("comfyui").unwrap();
+            force_status(&core, "comfyui", SessionStatus::Error);
+            let adoption = core.adopt("comfyui", outsider.identity, outsider.open());
+            let after = core.snapshot("comfyui").unwrap();
+            core.force_stop("comfyui").unwrap();
+            assert!(adoption.unwrap_err().message.contains("live run"));
+            assert_eq!(after.pid, started.pid);
+            assert!(!after.external);
         }
 
         /// The core promise: the session reports the application as running,

@@ -66,8 +66,11 @@ function Resolve-Hub {
     # stop (spec #59 decision 17: the daily entry must not lean on a development
     # build).
     $installed = Join-Path $env:LOCALAPPDATA 'Local Console Hub\local-console-hub.exe'
-    if (Test-Path -LiteralPath $installed -PathType Leaf) {
-        return (Get-Item -LiteralPath $installed).FullName
+    $machineInstalled = Join-Path $env:ProgramFiles 'Local Console Hub\local-console-hub.exe'
+    foreach ($candidate in @($installed, $machineInstalled)) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Get-Item -LiteralPath $candidate).FullName
+        }
     }
 
     $repo = Split-Path -Parent $PSScriptRoot
@@ -81,6 +84,7 @@ function Resolve-Hub {
 No Hub executable was found. Install the app, or pass -Hub with the path to
 local-console-hub.exe. Looked for:
   $installed
+  $machineInstalled
   $release
 "@
 }

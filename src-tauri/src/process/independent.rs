@@ -29,7 +29,7 @@
 //! a `Drop` that stopped it would silently turn "leave my application running"
 //! into "close everything when the Hub exits".
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -138,10 +138,10 @@ impl IndependentProcess {
 
         let mut command = Command::new(&spec.program);
         command.args(&spec.args).current_dir(&spec.cwd);
-        // Explicit rather than inherited: the application's console is part of
-        // what `display: window` means, and a GUI build of the Hub has none to
-        // hand down.
-        command.stdin(Stdio::null());
+        // Leave all three streams at their defaults. With no standard handles
+        // in a GUI Hub, Rust omits STARTF_USESTDHANDLES and CREATE_NEW_CONSOLE
+        // initializes real console input/output. An explicit NUL stdin would
+        // instead force that flag and make set /p and pause see EOF.
         let mut child =
             backend::spawn(&mut command, backend::prepare_windowed).map_err(|source| {
                 ProcessError::Spawn {
@@ -449,9 +449,100 @@ mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::Command as StdCommand;
+    use std::process::{Command as StdCommand, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    #[test]
+    #[ignore = "child-process fixture for standalone console input"]
+    fn standalone_stdin_probe_fixture() {
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+        let mut mode = 0;
+        let console = unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) } != 0;
+        let report = std::env::var_os("LCH_INDEPENDENT_STDIN_REPORT").unwrap();
+        std::fs::write(report, if console { "console" } else { "not-console" }).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated GUI-host fixture for standalone console input"]
+    fn gui_host_standalone_stdin_fixture() {
+        use windows_sys::Win32::System::Console::{
+            FreeConsole, GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+            STD_OUTPUT_HANDLE,
+        };
+        // This process is a disposable fixture, not the test runner. Model a
+        // GUI Hub with no console/stdio, then restore captured test output.
+        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        let saved = streams.map(|stream| unsafe { GetStdHandle(stream) });
+        unsafe { FreeConsole() };
+        for stream in streams {
+            assert_ne!(unsafe { SetStdHandle(stream, std::ptr::null_mut()) }, 0);
+        }
+        let spec = ProcessSpec::new(std::env::current_exe().unwrap(), std::env::temp_dir())
+            .with_args(vec![
+                "process::independent::tests::standalone_stdin_probe_fixture".to_owned(),
+                "--exact".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+                "--test-threads=1".to_owned(),
+            ]);
+        let spawned = IndependentProcess::spawn(spec);
+        for (stream, handle) in streams.into_iter().zip(saved) {
+            assert_ne!(unsafe { SetStdHandle(stream, handle) }, 0);
+        }
+        let run = spawned.expect("a GUI Hub can start the standalone console");
+        let report = PathBuf::from(std::env::var_os("LCH_INDEPENDENT_STDIN_REPORT").unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !report.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let result = std::fs::read_to_string(report);
+        run.force_stop().expect("the probe is stopped");
+        assert_eq!(
+            result.unwrap(),
+            "console",
+            "stdin must be console input, not NUL"
+        );
+    }
+
+    #[test]
+    fn a_gui_hub_gives_a_standalone_application_real_console_stdin() {
+        let fixture = FixtureDir::new("stdin");
+        let report = fixture.0.join("stdin-mode.txt");
+        let mut child = StdCommand::new(std::env::current_exe().unwrap())
+            .args([
+                "process::independent::tests::gui_host_standalone_stdin_fixture",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LCH_INDEPENDENT_STDIN_REPORT", &report)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                kill_tree(child.id());
+                panic!("the GUI host fixture did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}; stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(report).unwrap(), "console");
+    }
 
     /// A run that stays alive far longer than any test needs: a shell whose own
     /// child does the waiting, so the run has a tree as well as a process.

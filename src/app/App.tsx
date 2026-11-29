@@ -203,10 +203,10 @@ export default function App() {
    * "Show me this session" — two requests, from two places, doing two things.
    *
    * A click on a tray row (T09 #10) is a request to *look at* a session: it
-   * arrives as a selection and nothing else — no lifecycle command is implied,
-   * no tab is switched, and a session name the workspace cannot resolve falls
-   * back to the derived selection exactly as a stale deep link does. That is
-   * the behaviour the tray shipped with, and this listener keeps it.
+   * arrives as a selection and returns the rail to the sessions workspace — no
+   * lifecycle command is implied and the content tab is preserved. A session
+   * name the workspace cannot resolve falls back to the derived selection
+   * exactly as a stale deep link does.
    *
    * A launch request that made a terminal (#63) asks for more, because the
    * user clicked their own PowerShell entry: the new terminal has to be showing
@@ -231,7 +231,7 @@ export default function App() {
     const subscription = Promise.all([
       listen<unknown>(SESSION_FOCUS_REQUESTED, (event) => {
         if (isSessionFocusRequestedDto(event.payload)) {
-          setSelectedId(event.payload.sessionId);
+          openPortSession(event.payload.sessionId);
         }
       }),
       listen<unknown>(SESSION_OPENED, (event) => {
@@ -253,7 +253,7 @@ export default function App() {
         for (const stop of unlisten) stop();
       });
     };
-  }, [connection.state, showSession]);
+  }, [connection.state, showSession, openPortSession]);
 
   const filtered = useMemo(() => filterSessions(sessions, query), [sessions, query]);
   const groups = useMemo(
@@ -815,7 +815,12 @@ export default function App() {
                   {/* Keyed by session so the Logs tab's own state — the pending
                 retention question above all — belongs to one session. */}
                   {tab === "logs" && (
-                    <LogsPanel key={selected.config.id} session={selected} onNotice={setNotice} />
+                    <LogsPanel
+                      key={selected.config.id}
+                      session={selected}
+                      onNotice={setNotice}
+                      active={railView === "sessions"}
+                    />
                   )}
                   {tab === "details" && (
                     <DetailsPanel

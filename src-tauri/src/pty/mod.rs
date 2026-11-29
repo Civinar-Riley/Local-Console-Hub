@@ -70,6 +70,10 @@ use std::time::{Duration, Instant};
 
 use crate::process::ExitStatus;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod input;
+pub use input::PendingInput;
+
 #[cfg(not(windows))]
 mod unsupported;
 #[cfg(windows)]
@@ -343,6 +347,14 @@ impl Pty {
     /// the console host outlives the shell and would silently accept bytes no
     /// one will ever see, so the Hub says what the platform will not.
     pub fn write(&self, bytes: &[u8]) -> Result<(), PtyError> {
+        self.enqueue_input(bytes)?.wait()
+    }
+
+    /// Submit input in caller order without waiting for the shell to read it.
+    /// The returned receipt reports delivery, including write/close failures.
+    /// Queue capacity includes the active write; full requests are rejected
+    /// atomically, so a paste is never partly queued on a capacity error.
+    pub fn enqueue_input(&self, bytes: &[u8]) -> Result<PendingInput, PtyError> {
         if self.exit_status().is_some() {
             return Err(PtyError::Write {
                 source: std::io::Error::new(
@@ -353,7 +365,7 @@ impl Pty {
         }
         self.shared
             .backend
-            .write_input(bytes)
+            .enqueue_input(bytes)
             .map_err(|source| PtyError::Write { source })
     }
 
@@ -618,6 +630,9 @@ fn watch_exit(shared: &Arc<Shared>) {
             };
             *lock(&shared.exit) = Some(exit);
             shared.exited.notify_all();
+            // The console host can outlive the shell, leaving a blocked input
+            // pipe open. Settle its receipts even when no explicit stop occurs.
+            let _ = shared.backend.close_input();
         });
     // If the watcher could not start, nothing a caller can see is lost:
     // `exit_status` reads the process object itself, and every wait on the
@@ -1118,6 +1133,47 @@ mod tests {
         // console host outliving the shell changes nothing about that (the
         // pseudoconsole is this layer's to close, at drop).
         pty.kill().expect("kill after a natural exit is a no-op");
+    }
+
+    #[test]
+    fn stop_and_drop_settle_backpressured_terminal_input() {
+        for drop_handle in [false, true] {
+            let pty = start();
+            expect_output(&pty, "PS", STARTUP.as_secs());
+            send(
+                &pty,
+                "Write-Host ('LCH-INPUT-' + 'READY'); while ($true) { Write-Host ('X' * 4096) }",
+            );
+            expect_output(&pty, "LCH-INPUT-READY", 20);
+            // Stop consuming output: conhost eventually backs up in output,
+            // and the large paste can no longer drain through its input pipe.
+            let pending = pty.enqueue_input(&vec![b'x'; 1024 * 1024]).unwrap();
+            let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if drop_handle {
+                    drop(pty);
+                } else {
+                    pty.kill().expect("stop cancels input and ends the tree");
+                    assert!(pty.tree_pids().unwrap().is_empty());
+                    assert!(pty.enqueue_input(b"later").is_err());
+                }
+                let _ = ended_tx.send(());
+            });
+            ended_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("stop/drop must not wait for the input paste to drain");
+            let (receipt_tx, receipt_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = receipt_tx.send(pending.wait());
+            });
+            // Conhost may already have accepted the whole paste. Either real
+            // delivery or a cancellation error is valid, but no receipt may
+            // remain stuck after stop/drop. The raw-pipe test pins cancellation
+            // while the writer is observably blocked in Windows I/O.
+            let _ = receipt_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("every input receipt settles after stop/drop");
+        }
     }
 
     #[test]

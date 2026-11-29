@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (must match the app version, e.g. v0.4.0)"
+        description: "Existing release tag (must match the app version, e.g. v0.4.1)"
         required: true
-        default: "v0.4.0"
+        default: "v0.4.1"
   push:
     tags: ["v*"]
 
@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -30,6 +30,8 @@ jobs:
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
       - uses: actions/setup-node@v5
         with:
@@ -192,12 +194,14 @@ jobs:
           set -euo pipefail
           NOTES="docs/RELEASE_NOTES_v${VERSION}.md"
           TITLE="Local Console Hub $RELEASE_TAG"
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            RELEASE_ID=$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=true >/dev/null
+          if DRAFT=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$DRAFT" != "true" ]; then
+              echo "::error::release $RELEASE_TAG is already published; publish a new version instead"
+              exit 1
+            fi
             gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES"
           else
-            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+            gh release create "$RELEASE_TAG" --draft --verify-tag \
               --title "$TITLE" --notes-file "$NOTES"
           fi
 

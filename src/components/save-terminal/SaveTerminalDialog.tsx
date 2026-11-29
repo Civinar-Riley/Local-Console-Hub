@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { X } from "lucide-react";
 import type { FormErrorDto, FormSaveOutcome, SaveTerminalFormDto } from "../../types/config";
 import type { SessionConfigDto } from "../../types/config";
+import { useDialogFocus } from "../dialog/useDialogFocus";
 import "../dialog/dialog.css";
 import "./SaveTerminalDialog.css";
 
@@ -77,16 +78,9 @@ export default function SaveTerminalDialog({ config, onSubmit, onClose }: SaveTe
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<FormErrorDto | null>(null);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      // A save in flight is the one moment the form may not go away: its
-      // refusal is answered on this component, and closing now would drop the
-      // message the user needs (story 31).
-      if (event.key === "Escape" && !submitting) onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, submitting]);
+  const dialog = useDialogFocus<HTMLFormElement>("input", () => {
+    if (!submitting) onClose();
+  });
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -117,6 +111,8 @@ export default function SaveTerminalDialog({ config, onSubmit, onClose }: SaveTe
   return (
     <div className="dialog__backdrop" role="presentation">
       <form
+        ref={dialog}
+        tabIndex={-1}
         className="dialog"
         role="dialog"
         aria-modal="true"
@@ -164,7 +160,6 @@ export default function SaveTerminalDialog({ config, onSubmit, onClose }: SaveTe
             <input
               className="dialog__input"
               value={name}
-              autoFocus
               onChange={(event) => setName(event.target.value)}
               placeholder="项目终端"
             />

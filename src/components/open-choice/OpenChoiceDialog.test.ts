@@ -6,7 +6,13 @@ import {
   type ExternalCandidateDto,
   type OpenChoiceDto,
 } from "../../types/runtime";
+import { useDialogFocus, wrapDialogTab } from "../dialog/useDialogFocus";
 import OpenChoiceDialog from "./OpenChoiceDialog";
+
+vi.mock("../dialog/useDialogFocus", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../dialog/useDialogFocus")>();
+  return { ...actual, useDialogFocus: vi.fn(actual.useDialogFocus) };
+});
 
 /** One instance the Hub found, as the backend describes it. */
 function candidate(overrides: Partial<ExternalCandidateDto> = {}): ExternalCandidateDto {
@@ -34,6 +40,39 @@ function render(choice: OpenChoiceDto): string {
 }
 
 describe("OpenChoiceDialog", () => {
+  it("starts its focus scope on cancel without choosing an instance", () => {
+    const markup = render({ reason: "请选择实例", candidates: [candidate()] });
+
+    expect(useDialogFocus).toHaveBeenLastCalledWith(".dialog__foot button", expect.any(Function));
+    expect(markup).toContain('tabindex="-1"');
+    expect(markup).not.toMatch(/checked=""/);
+    expect(markup).toMatch(/disabled[^>]*>关联选中的实例/);
+  });
+
+  it("wraps before the disabled association action until an instance is selected", () => {
+    const close = { focus: vi.fn() };
+    const cancel = { focus: vi.fn() };
+    const startNew = { focus: vi.fn() };
+    const associate = { focus: vi.fn() };
+    const dialog = { focus: vi.fn() };
+    const event = { key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault: vi.fn() };
+
+    wrapDialogTab(event, [close, cancel, startNew], startNew, dialog);
+    expect(close.focus).toHaveBeenCalledOnce();
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+
+    close.focus.mockClear();
+    event.preventDefault.mockClear();
+    // Selecting an instance enables another action; Tab must now reach it normally.
+    wrapDialogTab(event, [close, cancel, startNew, associate], startNew, dialog);
+    expect(close.focus).not.toHaveBeenCalled();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+
+    wrapDialogTab(event, [close, cancel, startNew, associate], associate, dialog);
+    expect(close.focus).toHaveBeenCalledOnce();
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+  });
+
   it("names the session and says why the Hub is asking", () => {
     const markup = render({
       reason: "有 2 个进程都在运行这条配置指定的程序，Hub 无法确定哪一个才是你要打开的。",

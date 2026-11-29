@@ -104,7 +104,31 @@ pub const OPEN_APPLICATION_FLAG: &str = "--open-app";
 /// The program name is dropped: what a request is about is never the exe.
 pub fn request_from_env() -> Result<Request, String> {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
-    from_command_line(&arguments)
+    resolve_request_directory(from_command_line(&arguments)?)
+}
+
+/// Resolve relative directories in the process that received the command line,
+/// before its cwd is lost at the pipe boundary. Absolute paths keep their
+/// spelling; the Hub still validates that they name a directory.
+fn resolve_request_directory(mut request: Request) -> Result<Request, String> {
+    if let Request::NewTerminal {
+        directory: Some(directory),
+    } = &mut request
+    {
+        let path = std::path::Path::new(directory.trim());
+        if !path.is_absolute() {
+            let absolute = std::fs::canonicalize(path).map_err(|error| {
+                format!("无法解析启动目录 `{directory}`（{error}）。请确认目录存在后重试。")
+            })?;
+            *directory = absolute.into_os_string().into_string().map_err(|path| {
+                format!(
+                    "启动目录 `{}` 不是有效的 Unicode 文本，无法转交给 Hub。",
+                    path.to_string_lossy()
+                )
+            })?;
+        }
+    }
+    Ok(request)
 }
 
 /// The request a command line asks for (`argv[0]` already removed).
@@ -405,6 +429,44 @@ mod tests {
             from_command_line(&command_line(&[NEW_TERMINAL_FLAG])),
             Ok(Request::NewTerminal { directory: None })
         );
+    }
+
+    #[test]
+    fn a_relative_directory_is_resolved_before_it_crosses_the_pipe() {
+        let expected = std::fs::canonicalize(".").expect("the caller's cwd exists");
+        let request = resolve_request_directory(
+            from_command_line(&command_line(&[NEW_TERMINAL_FLAG, DIRECTORY_FLAG, "."]))
+                .expect("a terminal request"),
+        )
+        .expect("resolve the directory in the caller");
+        let frame = encode(&request).expect("the request encodes");
+        let forwarded = decode_request(&frame[..frame.len() - 1]).expect("the Hub decodes it");
+        let Request::NewTerminal {
+            directory: Some(directory),
+        } = forwarded
+        else {
+            panic!("a directory must still be present");
+        };
+        assert!(std::path::Path::new(&directory).is_absolute());
+        assert_eq!(std::path::PathBuf::from(directory), expected);
+    }
+
+    #[test]
+    fn resolving_a_request_keeps_an_absolute_directory_and_an_omitted_one() {
+        let absolute = std::env::current_dir()
+            .expect("the caller's cwd exists")
+            .into_os_string()
+            .into_string()
+            .expect("the test cwd is Unicode");
+        for request in [
+            Request::Open,
+            Request::NewTerminal { directory: None },
+            Request::NewTerminal {
+                directory: Some(absolute),
+            },
+        ] {
+            assert_eq!(resolve_request_directory(request.clone()), Ok(request));
+        }
     }
 
     /// Story 16 and H06 in one assertion: the directory is carried as the one

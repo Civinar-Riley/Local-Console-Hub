@@ -87,7 +87,8 @@ export default function TerminalHost({
   const honouredFocus = useRef(0);
 
   const running = session.runtime.status === "running";
-  const stream = useTerminalStream(live ? session.config.id : null, session.runtime.runId, live, {
+  const runId = session.runtime.runId ?? null;
+  const stream = useTerminalStream(live ? session.config.id : null, runId, live, {
     onAttach: (attachment) => {
       const term = termRef.current;
       if (term === null) {
@@ -101,23 +102,15 @@ export default function TerminalHost({
       for (const chunk of attachment.chunks) {
         term.write(decodeBase64(chunk.data));
       }
-      // And it reports its size, because this is the first time this session
-      // has heard it. The emulator is mounted once and re-attached per
-      // session, so a session selected later would otherwise never be told
-      // how large its view is — it would start at the PTY default while the
-      // view is a different size, and nothing would correct it until the user
-      // resized the window.
+      // Report the new emulator's geometry after replay as well as on layout.
       refitRef.current?.();
     },
     onData: (bytes) => termRef.current?.write(bytes),
   });
 
-  // The handlers xterm installs are set up once per backend, not once per
-  // session: the same emulator re-attaches to whatever session is selected, so
-  // selecting another session cannot leave a listener behind pointing at the
-  // previous one. The ref is how that listener reaches the current stream, and
-  // it is written in an effect rather than during render — a ref written while
-  // rendering is a value React may not have settled.
+  // A session or run gets its own emulator. xterm.reset() leaves pending
+  // writes and parser state intact, so reusing it would mix streams on a switch.
+  // The ref is how an emulator's input listener reaches its current stream.
   const streamRef = useRef(stream);
   useEffect(() => {
     streamRef.current = stream;
@@ -175,7 +168,7 @@ export default function TerminalHost({
       fontFamily: '"IBM Plex Mono", "Cascadia Mono", ui-monospace, Consolas, monospace',
       fontSize: 12.5,
       lineHeight: 1.55,
-      cursorBlink: true,
+      cursorBlink: canTypeRef.current,
       theme: THEME,
       // One pane, two very different byte sources, and only one of them has a
       // line discipline. An interactive terminal is hosted on a ConPTY, which
@@ -229,7 +222,7 @@ export default function TerminalHost({
       term.dispose();
       termRef.current = null;
     };
-  }, [live]);
+  }, [live, session.config.id, runId]);
 
   useEffect(() => {
     const el = previewRef.current;

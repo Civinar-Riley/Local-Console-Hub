@@ -604,6 +604,77 @@ describe("the live session registry's membership", () => {
     watching.stop();
   });
 
+  it.each(["event", "answer"] as const)(
+    "updates effective logging from a saved configuration %s without replacing the run",
+    async (delivery) => {
+      const { watching, reports, receive } = await ready();
+      const configured = reports.at(-1)!.sessions[0];
+      receive({
+        sessionId: configured.config.id,
+        runtime: {
+          ...configured.runtime,
+          status: "stopped",
+          pid: null,
+          ptyAttached: false,
+          health: null,
+        },
+      });
+      const original = reports.at(-1)!.sessions[0];
+      const config = {
+        ...original.config,
+        logging: {
+          mode: "always" as const,
+          source: "external" as const,
+          externalPath: "D:/app/new.log",
+        },
+      };
+      if (delivery === "event") receive({ sessionId: config.id, config });
+      else watching.adopt({ config, runtime: original.runtime });
+
+      const updated = reports.at(-1)!.sessions[0];
+      expect(updated.runtime).toEqual({
+        ...original.runtime,
+        logging: { mode: "always", source: "external", external_path: "D:/app/new.log" },
+      });
+      expect(updated.runs).toBe(original.runs);
+      watching.stop();
+    },
+  );
+
+  it("keeps a saved logging policy newer than a runtime buffered during initialization", async () => {
+    const configured = FIXTURE_SESSIONS[0];
+    const configs = deferred<unknown>();
+    let receive: (payload: unknown) => void = () => {};
+    const reports: SessionRegistrySnapshot[] = [];
+    const watching = watchSessionRegistry(
+      {
+        subscribe: (handler) => {
+          receive = handler;
+          return Promise.resolve(() => {});
+        },
+        listConfigs: () => configs.promise,
+        listSessions: () => Promise.resolve([configured.runtime]),
+        getConfigReport: () => Promise.resolve(CONFIG_REPORT),
+      },
+      (snapshot) => reports.push(snapshot),
+    );
+    await flushPromises();
+    receive(event(configured.config.id, "stopped"));
+    const saved = {
+      ...configured.config,
+      logging: { mode: "off" as const, source: "none" as const },
+    };
+    receive({ sessionId: saved.id, config: saved });
+    configs.resolve([configured.config]);
+    await flushPromises();
+
+    expect(reports.at(-1)!.sessions[0].runtime).toMatchObject({
+      status: "stopped",
+      logging: { mode: "off", source: "none" },
+    });
+    watching.stop();
+  });
+
   it("drops a removed session and ignores the events that arrive late", async () => {
     const { watching, reports, receive } = await ready();
     const created = createdSession();

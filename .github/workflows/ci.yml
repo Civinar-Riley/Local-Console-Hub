@@ -39,6 +39,9 @@ jobs:
       - name: Frontend unit tests
         run: npm test
 
+      - name: Test the update manifest generator
+        run: node --test scripts/create-update-manifest.test.mjs
+
       - name: Lint frontend
         run: npm run lint
 

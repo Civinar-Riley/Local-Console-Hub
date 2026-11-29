@@ -1,9 +1,81 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { listen } from "@tauri-apps/api/event";
+import { FIXTURE_SESSIONS } from "../state/fixtures";
+import { SESSION_FOCUS_REQUESTED } from "../types/tray";
 import App from "./App";
 import { useSessionRegistry, type SessionRegistry } from "./useSessionRegistry";
 import { useMediaQuery } from "./useMediaQuery";
+
+const navigation = vi.hoisted(() => ({
+  capture: false,
+  railView: "ports",
+  tab: "logs",
+  selectedId: null as string | null,
+  effects: [] as Array<() => void | (() => void)>,
+}));
+
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      const result = actual.useState(initial);
+      if (!navigation.capture) return result;
+      if (initial === "sessions") {
+        return [
+          navigation.railView,
+          (next: string) => {
+            navigation.railView = next;
+          },
+        ];
+      }
+      if (initial === "terminal") {
+        return [
+          navigation.tab,
+          (next: string) => {
+            navigation.tab = next;
+          },
+        ];
+      }
+      if (typeof initial === "function" && typeof result[0] === "string") {
+        return [
+          navigation.selectedId ?? result[0],
+          (next: string) => {
+            navigation.selectedId = next;
+          },
+        ];
+      }
+      return result;
+    },
+    useEffect: (effect: () => void | (() => void), deps: readonly unknown[]) => {
+      if (navigation.capture) navigation.effects.push(effect);
+      else actual.useEffect(effect, deps);
+    },
+  };
+});
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+vi.mock("./useAppUpdate", () => ({ useAppUpdate: () => ({}) }));
+vi.mock("../components/logs/LogsPanel", () => ({
+  default: () => createElement("div", { "data-testid": "logs-panel" }),
+}));
+vi.mock("../components/ports/usePortList", () => ({
+  usePortList: () => ({
+    summary: "0 监听",
+    query: "",
+    setQuery: vi.fn(),
+    groups: [],
+    filtered: [],
+    selected: null,
+    select: vi.fn(),
+    empty: null,
+    caption: "尚未检查",
+    inProgress: false,
+    refresh: vi.fn(),
+  }),
+}));
 
 vi.mock("./useBackendPing", () => ({
   useBackendPing: () => ({ state: "connected", version: "0.1.0" }),
@@ -18,6 +90,14 @@ vi.mock("../components/terminal/TerminalHost", () => ({
 
 let registry: SessionRegistry;
 beforeEach(() => {
+  navigation.capture = false;
+  navigation.railView = "ports";
+  navigation.tab = "logs";
+  navigation.selectedId = null;
+  navigation.effects = [];
+  vi.mocked(listen)
+    .mockReset()
+    .mockResolvedValue(() => {});
   registry = {
     sessions: [],
     source: "backend",
@@ -48,9 +128,49 @@ beforeEach(() => {
   vi.mocked(useMediaQuery).mockReturnValue(false);
 });
 
+afterEach(() => {
+  navigation.capture = false;
+  vi.unstubAllGlobals();
+});
+
 function render() {
   return renderToStaticMarkup(createElement(App));
 }
+
+describe("tray session navigation", () => {
+  it("returns from ports to the requested session while preserving its content tab", async () => {
+    navigation.capture = true;
+    registry.sessions = FIXTURE_SESSIONS;
+    const requests = new Map<string, (sessionId: string) => void>();
+    vi.mocked(listen).mockImplementation(async (name, receive) => {
+      requests.set(name, (sessionId) => receive({ event: name, id: 0, payload: { sessionId } }));
+      return () => {};
+    });
+    vi.stubGlobal("window", {
+      location: { hash: "" },
+      setInterval: vi.fn(),
+      clearInterval: vi.fn(),
+    });
+
+    expect(render()).toContain('class="ports-workspace"');
+    const cleanups = navigation.effects.splice(0).map((effect) => effect());
+    const target = FIXTURE_SESSIONS[5];
+    requests.get(SESSION_FOCUS_REQUESTED)!(target.config.id);
+    const markup = render();
+
+    expect(navigation.selectedId).toBe(target.config.id);
+    expect(navigation.tab).toBe("logs");
+    expect(markup).not.toContain('class="ports-workspace"');
+    expect(markup).toContain('data-testid="logs-panel"');
+    expect(registry.activate).not.toHaveBeenCalled();
+    expect(registry.stop).not.toHaveBeenCalled();
+    expect(registry.restart).not.toHaveBeenCalled();
+    await Promise.resolve();
+    for (const cleanup of cleanups) {
+      if (typeof cleanup === "function") cleanup();
+    }
+  });
+});
 
 describe("empty workspace shell", () => {
   it.each(["missing", "loaded"] as const)(

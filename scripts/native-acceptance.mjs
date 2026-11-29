@@ -15,6 +15,13 @@ const repository = resolve(import.meta.dirname, "..");
 const binary = resolve(
   process.argv[2] ?? join(repository, "src-tauri/target/issue-57/debug/local-console-hub.exe"),
 );
+const windowsSessionId = execFileSync(
+  "pwsh",
+  ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id $PID).SessionId"],
+  { encoding: "utf8", windowsHide: true },
+).trim();
+assertNoHubRunning();
+let acceptanceVerified = false;
 const outputBase = join(repository, ".scratch", "native-acceptance");
 await mkdir(outputBase, { recursive: true });
 const output = await mkdtemp(join(outputBase, "run-"));
@@ -50,6 +57,20 @@ const originalConfig = process.env.APPDATA
   ? join(process.env.APPDATA, "LocalConsoleHub", "config.yaml")
   : undefined;
 const originalHash = originalConfig ? await optionalHash(originalConfig) : undefined;
+
+function assertNoHubRunning() {
+  const running = execFileSync(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `@(Get-Process -Name 'local-console-hub' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq ${windowsSessionId} }).Count`,
+    ],
+    { encoding: "utf8", windowsHide: true },
+  ).trim();
+  assert.equal(running, "0", "Exit the existing Hub from its tray before native acceptance");
+}
 
 async function hashFile(path) {
   const hash = createHash("sha256");
@@ -141,6 +162,13 @@ const fixture = `sessions:
 `;
 
 async function launch(name, config, applicationId) {
+  // Prove this binary uses private roots before a cold shortcut can activate
+  // an application. A normal build ignores LCH_ACCEPTANCE_ROOT.
+  if (applicationId && !acceptanceVerified) {
+    const probe = await launch("isolation-probe", "sessions:\n");
+    await probe.stop();
+  }
+  assertNoHubRunning();
   const root = join(output, name);
   const configPath = join(root, "roaming", "LocalConsoleHub", "config.yaml");
   await mkdir(join(root, "roaming", "LocalConsoleHub"), { recursive: true });
@@ -199,10 +227,11 @@ async function launch(name, config, applicationId) {
   });
   let browser;
   let page;
+  let isolated = false;
   const hubPids = [];
   const stop = async () => {
     let sessionPids = [];
-    if (page && !page.isClosed()) {
+    if (isolated && page && !page.isClosed()) {
       try {
         const sessions = await ipc(page, "list_sessions");
         sessionPids = sessions
@@ -285,6 +314,8 @@ async function launch(name, config, applicationId) {
       configPath.toLowerCase(),
       "Refuse testing a binary that reads user configuration",
     );
+    isolated = true;
+    acceptanceVerified = true;
     await until(
       () => page.locator('[aria-label="会话同步状态"]').count(),
       (count) => count === 0,
@@ -307,7 +338,9 @@ async function ipc(page, command, args = {}) {
 // message box awaiting a user.
 function applicationRequest(id) {
   return new Promise((done, reject) => {
-    const pipe = createConnection(String.raw`\\.\pipe\LocalConsoleHub.Instance.v1`);
+    const pipe = createConnection(
+      String.raw`\\.\pipe\LocalConsoleHub.Instance.v1.session-${windowsSessionId}`,
+    );
     let frame = "";
     pipe.setEncoding("utf8");
     pipe.setTimeout(20000, () => pipe.destroy(new Error("Launch request timed out")));
@@ -670,7 +703,7 @@ async function verifyExistingFlows() {
           [
             "-NoProfile",
             "-Command",
-            `ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '${binary.replaceAll("'", "''")}' } | Select-Object ProcessId,ExecutablePath)`,
+            `ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Where-Object { $_.SessionId -eq ${windowsSessionId} -and $_.ExecutablePath -eq '${binary.replaceAll("'", "''")}' } | Select-Object ProcessId,ExecutablePath)`,
           ],
           { encoding: "utf8", windowsHide: true },
         ),

@@ -167,6 +167,10 @@ workflow 生成 `latest.json`：`version` 使用应用版本，`notes` 来自对
 签名是 Tauri updater 的完整性验证，不是 Windows Authenticode 代码签名；此前记录的 SmartScreen
 “未知发布者”限制仍适用。
 
+手动运行发行 workflow 时，输入已经存在且与应用版本一致的标签；构建直接检出该标签，
+不使用启动 workflow 时所选分支的源码。同一标签的自动与手动发行串行执行。
+未公开的草稿允许补跑；已经公开的版本及附件不覆盖、不撤回为草稿，修正版必须递增版本并使用新标签。
+
 应用内更新只替换已安装的程序，不会移动或删除安装目录之外的 Hub 配置、日志、运行元数据或缓存。
 这些数据仍在 §2 列出的 `%APPDATA%\\LocalConsoleHub` 与 `%LOCALAPPDATA%\\LocalConsoleHub`；
 WebView2 浏览器配置仍是单独的数据目录，不属于 Hub 的配置或日志。
