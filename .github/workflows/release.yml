@@ -137,7 +137,12 @@ jobs:
 
       - name: Build signed updater installers
         shell: pwsh
-        run: npm run tauri build -- --config src-tauri/tauri.updater.conf.json
+        run: |
+          $config = Get-Content src-tauri/tauri.updater.conf.json -Raw | ConvertFrom-Json -AsHashtable
+          $config.plugins = @{ updater = @{ pubkey = $env:LCH_UPDATER_PUBLIC_KEY.Trim() } }
+          $configPath = Join-Path $env:RUNNER_TEMP "tauri.updater.conf.json"
+          $config | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding utf8
+          npm run tauri build -- --config $configPath
 
       - name: Create update manifest and checksums
         shell: pwsh

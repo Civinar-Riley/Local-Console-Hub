@@ -148,7 +148,9 @@ NSIS 与 MSI 是不同的更新目标：清单分别使用 `windows-x86_64-nsis`
 `windows-x86_64` 回退项，以免已安装的用户拿到另一类安装器。
 
 本地普通构建仍运行 `npm run tauri build`，不传 updater 配置，也不需要签名凭据。
-发行 workflow 使用 `--config src-tauri/tauri.updater.conf.json`，只为发行构建开启签名更新产物。
+发行 workflow 读取 `src-tauri/tauri.updater.conf.json`，将 `LCH_UPDATER_PUBLIC_KEY` 写入
+`plugins.updater.pubkey`，在 runner 临时目录生成配置，再通过 `--config` 传给打包器。
+这让打包器与程序使用同一公钥，并只为发行构建开启签名更新产物。
 发布时需在 GitHub 仓库 **Settings → Secrets and variables → Actions** 配置：
 
 | 名称 | 类型 | 用途 |
