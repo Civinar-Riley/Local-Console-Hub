@@ -607,9 +607,9 @@ T07 的验收条件写着「UI 不得用只读/假终端路径顶替」，而发
 
 ## D-026：安装范围是「当前用户」，安装身份从此冻结；用户数据永远在安装目录之外
 
-**状态：Accepted（2026-09-29，T12 #13 落地时签认）**
+**状态：Accepted（2026-11-28 更新；安装范围、身份与数据隔离不变量保留）**
 
-T12 要把 v0.1.0 打成可安装的包，于是有三个必须写下来的选择——它们都不是实现细节，
+T12 要把 v0.1.0 打成可安装的包，于是有几项必须写下来的选择——它们都不是实现细节，
 而是「用户装完之后还能不能拿回自己的东西」这个问题的一部分。
 
 1. **NSIS 的 `installMode` 显式写成 `currentUser`。** 默认值本来就是它，但这里不靠默认：
@@ -624,14 +624,17 @@ T12 要把 v0.1.0 打成可安装的包，于是有三个必须写下来的选�
    `logs\`。`src/release.rs` 的
    `the_install_directory_can_never_be_the_app_data_directory` 在 `cargo test` 里拦这一下，
    而不是指望 review 里有人想起来。
-3. **`identifier` 冻结，升级靠它。** Tauri 由 `com.localconsolehub.hub` 推导 WiX 的
-   upgrade code 与 NSIS 的卸载注册表项：同键的新版本覆盖安装、用户数据不动，换键的版本
-   是**另一个应用程序**，装上去只能与旧的并存。所以它不是可以随手改的命名空间，
-   而是升级契约本身。`the_identifier_that_upgrades_are_keyed_on_is_frozen` 钉住它。
-4. **不做自动更新。** T12 的 out of scope 写的是「unless already trivial」——它不 trivial：
-   Tauri 的 updater 需要签名密钥、一个分发端点和 HTTPS 托管，还需要「用户数据在升级中
-   完好吗」的独立验证。这一版的升级路径就是再跑一次新的安装包；用户数据在安装目录之外，
-   覆盖安装天然不动它。
+3. **`identifier`、`productName` 与 Windows 安装升级键冻结。** NSIS 的卸载身份使用
+   `com.localconsolehub.hub`；MSI 的 WiX `upgradeCode` 由 Tauri 默认按 `productName` 计算，
+   不是由 `identifier` 推导。当前默认值 `31e0b03b-9aad-5e7b-b92a-a10340b42027` 已显式写入
+   `tauri.conf.json`，以后即使更改产品名也会继续沿用，避免 Windows 将新 MSI 视为另一款应用。
+   `identifier` 与 `productName` 都是已发布升级身份的一部分；更改前须重新评估覆盖升级行为。
+4. **正式发行版启用签名的应用内更新；T12 初版「不做自动更新」的范围已由本次请求取代。**
+   发布使用 `tauri-plugin-updater`，更新清单位于 GitHub 最新正式发行附件 `latest.json`，
+   NSIS 与 MSI 使用不同的平台目标并分别验签。只有 release workflow 的构建启用 updater 产物；
+   日常本地 `npm run tauri build` 不追加 updater 构建配置，保留普通 unsigned 安装包。
+   更新替换的是应用安装产物，不将配置、日志或运行历史迁入安装目录或删除；这些数据继续留在
+   各自的应用数据目录。
 
 同时落地的还有发布元数据：`publisher` / `copyright` / `category` /
 `shortDescription` / `longDescription` / `homepage` 写进 `bundle`，它们就是 Windows
@@ -639,7 +642,7 @@ T12 要把 v0.1.0 打成可安装的包，于是有三个必须写下来的选�
 `downloadBootstrapper`（Windows 11 自带 WebView2，只有缺失时才需要联网，代价写在
 `docs/RELEASE_NOTES_v0.1.0.md` 的已知限制里）。
 
-用户可见行为：卸载与覆盖安装都不会动 `%APPDATA%\LocalConsoleHub` 与
+用户可见行为：卸载、覆盖安装与应用内更新都不会动 `%APPDATA%\LocalConsoleHub` 与
 `%LOCALAPPDATA%\LocalConsoleHub`；卸载留下的这两个目录是有意为之，要清干净得自己删；
 两个安装包的区别只有安装范围与是否需要管理员。
 

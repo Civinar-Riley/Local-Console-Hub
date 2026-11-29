@@ -47,7 +47,9 @@ fn independent_ids(entries: &[SessionEntry]) -> BTreeSet<&str> {
 
 /// Sessions "Restart Failed" asks Session Core to restart.
 pub fn restart_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -> Vec<String> {
-    targets(snapshots, entries, |status| status == SessionStatus::Error)
+    targets(snapshots, entries, |runtime| {
+        runtime.status == SessionStatus::Error
+    })
 }
 
 /// Sessions "Stop All" asks Session Core to stop.
@@ -60,8 +62,31 @@ pub fn restart_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -
 /// This is also what `stop` accepts, so the list is exactly the set of calls
 /// that can land.
 pub fn stop_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -> Vec<String> {
-    targets(snapshots, entries, |status| {
-        status == SessionStatus::Running
+    targets(snapshots, entries, |runtime| {
+        runtime.status == SessionStatus::Running
+    })
+}
+
+/// Sessions the updater must stop before handing control to the installer.
+///
+/// Ordinary tray actions keep their `Running`-only contract. An update also
+/// needs to stop an `Error` session when Session Core still reports a live run;
+/// a failed stop can leave exactly that state while its process tree remains
+/// owned by the Hub. `live_session_ids` comes from `SessionCore`, whose live
+/// check includes both the session process and any remaining child tree.
+pub fn update_stop_targets(
+    snapshots: &[SessionRuntime],
+    entries: &[SessionEntry],
+    live_session_ids: &[String],
+) -> Vec<String> {
+    let live = live_session_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    targets(snapshots, entries, |runtime| {
+        runtime.status == SessionStatus::Running
+            || (runtime.status == SessionStatus::Error
+                && live.contains(runtime.session_id.as_str()))
     })
 }
 
@@ -75,12 +100,12 @@ pub fn stop_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -> V
 fn targets(
     snapshots: &[SessionRuntime],
     entries: &[SessionEntry],
-    wanted: impl Fn(SessionStatus) -> bool,
+    wanted: impl Fn(&SessionRuntime) -> bool,
 ) -> Vec<String> {
     let independent = independent_ids(entries);
     snapshots
         .iter()
-        .filter(|runtime| wanted(runtime.status))
+        .filter(|runtime| wanted(runtime))
         .filter(|runtime| !runtime.external)
         .filter(|runtime| !independent.contains(runtime.session_id.as_str()))
         .map(|runtime| runtime.session_id.clone())
@@ -155,8 +180,11 @@ impl ExitPlan {
 pub fn exit_plan(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -> ExitPlan {
     ExitPlan {
         stop: stop_targets(snapshots, entries),
-        blockers: targets(snapshots, entries, |status| {
-            matches!(status, SessionStatus::Starting | SessionStatus::Stopping)
+        blockers: targets(snapshots, entries, |runtime| {
+            matches!(
+                runtime.status,
+                SessionStatus::Starting | SessionStatus::Stopping
+            )
         }),
     }
 }
@@ -289,6 +317,20 @@ mod tests {
     #[test]
     fn stop_all_targets_running_sessions_only() {
         assert_eq!(stop_targets(&every_status(), &[]), vec!["running"]);
+    }
+
+    #[test]
+    fn update_targets_include_only_error_sessions_with_live_processes() {
+        let live_session_ids = vec!["error".to_owned()];
+
+        assert_eq!(
+            update_stop_targets(&every_status(), &[], &live_session_ids),
+            vec!["running", "error"]
+        );
+        assert_eq!(
+            update_stop_targets(&every_status(), &[], &[]),
+            vec!["running"]
+        );
     }
 
     #[test]

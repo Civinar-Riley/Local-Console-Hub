@@ -1,6 +1,6 @@
 [package]
 name = "local-console-hub"
-version = "0.3.2"
+version = "0.4.0"
 description = "Local Console Hub — unified console for Windows local services and terminals"
 authors = ["Local Console Hub contributors"]
 edition = "2021"
@@ -24,6 +24,7 @@ tauri-build = { version = "2", features = [] }
 # optional dependencies, so enabling the feature downloads no new package. The
 # layer on top of them is `tray/`.
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # T01 config schema: YAML is the user-facing config format (D-010).

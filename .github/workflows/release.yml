@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (must match the app version, e.g. v0.3.2)"
+        description: "Release tag (must match the app version, e.g. v0.4.0)"
         required: true
-        default: "v0.3.2"
+        default: "v0.4.0"
   push:
     tags: ["v*"]
 
@@ -25,6 +25,9 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
+      LCH_UPDATER_PUBLIC_KEY: ${{ vars.LCH_UPDATER_PUBLIC_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
 
@@ -32,6 +35,22 @@ jobs:
         with:
           node-version: 22
           cache: npm
+
+      - name: Check updater signing configuration
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:LCH_UPDATER_PUBLIC_KEY)) {
+            throw "Set the Actions variable LCH_UPDATER_PUBLIC_KEY."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "Set the Actions secret TAURI_SIGNING_PRIVATE_KEY."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            throw "Set the Actions secret TAURI_SIGNING_PRIVATE_KEY_PASSWORD."
+          }
+
+      - name: Test the update manifest generator
+        run: node --test scripts/create-update-manifest.test.mjs
 
       - name: Resolve and check the release tag
         shell: bash
@@ -116,21 +135,30 @@ jobs:
         run: cargo build
         working-directory: src-tauri
 
-      - name: Build the installers
+      - name: Build signed updater installers
         shell: pwsh
-        run: npm run tauri build
+        run: npm run tauri build -- --config src-tauri/tauri.updater.conf.json
 
-      - name: Checksums
+      - name: Create update manifest and checksums
         shell: pwsh
         run: |
+          $notes = "docs/RELEASE_NOTES_v$env:VERSION.md"
+          node scripts/create-update-manifest.mjs `
+            --repository $env:GITHUB_REPOSITORY `
+            --version $env:VERSION `
+            --tag $env:RELEASE_TAG `
+            --nsis-directory src-tauri/target/release/bundle/nsis `
+            --msi-directory src-tauri/target/release/bundle/msi `
+            --notes-file $notes `
+            --output latest.json
+
           $files = @(
-            Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe"
-            Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi"
+            Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -File
+            Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -File
           )
-          if ($files.Count -eq 0) { throw "no installer was produced" }
+          if ($files.Count -ne 2) { throw "expected one NSIS installer and one MSI installer" }
           $lines = foreach ($file in $files) {
-            # GitHub replaces the spaces in an asset name with dots; the
-            # checksum file has to name what a download actually produces.
+            # GitHub replaces spaces in uploaded asset names with dots.
             $name = $file.Name -replace ' ', '.'
             "$((Get-FileHash $file -Algorithm SHA256).Hash.ToLower())  $name"
           }
@@ -147,21 +175,41 @@ jobs:
           name: windows-installers
           path: |
             src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/*-setup.exe.sig
             src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/msi/*.msi.sig
             SHA256SUMS.txt
+            latest.json
 
-      - name: Publish the release
+      - name: Create or stage the draft release
         shell: bash
         run: |
           set -euo pipefail
           NOTES="docs/RELEASE_NOTES_v${VERSION}.md"
+          TITLE="Local Console Hub $RELEASE_TAG"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release edit "$RELEASE_TAG" --notes-file "$NOTES"
+            RELEASE_ID=$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=true >/dev/null
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES"
           else
-            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
-              --title "Local Console Hub $RELEASE_TAG" --notes-file "$NOTES"
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" \
+              --title "$TITLE" --notes-file "$NOTES"
           fi
+
+      - name: Upload all release assets
+        shell: bash
+        run: |
+          set -euo pipefail
           gh release upload "$RELEASE_TAG" \
             src-tauri/target/release/bundle/nsis/*-setup.exe \
+            src-tauri/target/release/bundle/nsis/*-setup.exe.sig \
             src-tauri/target/release/bundle/msi/*.msi \
-            SHA256SUMS.txt --clobber
+            src-tauri/target/release/bundle/msi/*.msi.sig \
+            SHA256SUMS.txt latest.json --clobber
+
+      - name: Publish the completed release
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_ID=$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false >/dev/null

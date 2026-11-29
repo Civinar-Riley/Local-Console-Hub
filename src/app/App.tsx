@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import TitleBar from "../components/title-bar/TitleBar";
+import AppUpdateDialog from "../components/app-update/AppUpdateDialog";
+import { useAppUpdate } from "./useAppUpdate";
 import Sidebar from "../components/sidebar/Sidebar";
 import SessionHeader from "../components/session-header/SessionHeader";
 import WorkspaceTabs from "../components/workspace/WorkspaceTabs";
@@ -78,6 +80,8 @@ const CLOCK_TICK_MS = 5000;
  */
 export default function App() {
   const connection = useBackendPing();
+  const appUpdate = useAppUpdate();
+  const [updatesOpen, setUpdatesOpen] = useState(false);
   const registry = useSessionRegistry(connection);
   // The form's own read-only question (#66), kept apart from the session
   // registry because a launch method that has not been saved is not a session.
@@ -683,6 +687,7 @@ export default function App() {
         narrow={narrow}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((open) => !open)}
+        onOpenUpdates={() => setUpdatesOpen(true)}
         onNotice={setNotice}
       />
       <div className={`app-main${narrow ? " app-main--narrow" : ""}`}>
@@ -852,6 +857,14 @@ export default function App() {
       {removeApplicationDialog}
       {openChoiceDialog}
       {occupancyDialog}
+      {updatesOpen && (
+        <AppUpdateDialog
+          currentVersion={connection.state === "connected" ? connection.version : null}
+          connected={connection.state === "connected"}
+          update={appUpdate}
+          onClose={() => setUpdatesOpen(false)}
+        />
+      )}
     </div>
   );
 }

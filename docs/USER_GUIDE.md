@@ -1,10 +1,10 @@
-# Local Console Hub v0.2.1 安装与使用教程
+# Local Console Hub v0.4.0 安装与使用教程
 
 适用：Windows x64。使用安装版无需安装 Node.js、Rust 或下载仓库源码。
 
 ## 1. 下载和安装
 
-打开 [v0.2.1 发布页](https://github.com/q956085398-netizen/Local-Console-Hub/releases/tag/v0.2.1)，下载一个安装包：
+打开 [最新正式发布页](https://github.com/Civinar-Riley/Local-Console-Hub/releases/latest)，下载一个 Windows x64 安装包：
 
 | 文件后缀 | 安装范围 | 默认目录 | 权限 |
 | --- | --- | --- | --- |
@@ -119,7 +119,7 @@
 
 ## 9. 升级、卸载与排障
 
-升级前从托盘退出、备份数据，再运行新包。当前没有自动更新，建议继续用同一种包与原目录。
+升级时可在 Hub 内检查更新并按提示安装最新正式版本；也可从 [最新发布页](https://github.com/Civinar-Riley/Local-Console-Hub/releases/latest) 下载并运行安装包。手动更新建议继续使用已安装的同一种包（NSIS 或 MSI）与原安装目录；应用内更新会按安装包类型取得相应的签名更新，不会把 MSI 与 NSIS 互相覆盖。安装升级替换程序本身，不会删除 `%APPDATA%\\LocalConsoleHub` 或 `%LOCALAPPDATA%\\LocalConsoleHub` 中的配置、日志、运行历史与缓存。更新前退出托盘旧实例；重要配置仍建议自行备份。
 
 卸载使用 Windows“已安装的应用”或安装目录卸载程序。配置、日志与运行历史保留。EXE 卸载的 **Delete WebView2 browser profile (not your config or logs)** 仅清理浏览器配置。彻底删除个人数据前，先确认备份，再自行删除上表相应目录。
 

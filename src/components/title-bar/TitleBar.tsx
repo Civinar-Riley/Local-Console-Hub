@@ -1,4 +1,4 @@
-import { Menu } from "lucide-react";
+import { Menu, RefreshCw } from "lucide-react";
 import hubMarkUrl from "../../../assets/brand/hub-mark.svg";
 import WindowControls from "./WindowControls";
 import "./TitleBar.css";
@@ -15,6 +15,7 @@ export interface TitleBarProps {
   narrow: boolean;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
+  onOpenUpdates: () => void;
   /** Where a window control that the OS refused is reported. */
   onNotice?: (message: string) => void;
 }
@@ -43,6 +44,7 @@ export default function TitleBar({
   narrow,
   drawerOpen,
   onToggleDrawer,
+  onOpenUpdates,
   onNotice,
 }: TitleBarProps) {
   return (
@@ -64,6 +66,15 @@ export default function TitleBar({
         {pill === "preview" && <span className="title-bar__pill">UI 预览</span>}
       </div>
       <p className="title-bar__summary">{summary}</p>
+      <button
+        type="button"
+        className="title-bar__menu"
+        aria-label="应用更新"
+        title="应用更新"
+        onClick={onOpenUpdates}
+      >
+        <RefreshCw size={15} />
+      </button>
       <WindowControls onNotice={onNotice} />
     </header>
   );

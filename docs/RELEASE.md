@@ -27,10 +27,9 @@ NSIS 的安装模式写死在配置里而不是留给默认值，理由见 §3�
 用户自己的 `%LOCALAPPDATA%` 下，正是它让「卸载删掉安装目录」这件事**碰不到**用户数据
 成为一条可以在本机跑一遍的规则，而不是一句设计意图。
 
-两个包都**没有代码签名**：`bundle.windows.certificateThumbprint` 之类的字段留空，
-CI 也不产出安装包。后果是第一次运行时 Windows SmartScreen 会拦一句「未知发布者」，
-用户要点「更多信息 → 仍要运行」。签名需要一张代码签名证书，属于要凭据的决定，
-所以 T12 只把它记成已知限制（`RELEASE_NOTES_v0.1.0.md` §6 第 1 条），不在这里实现。
+两个包都**没有 Windows Authenticode 代码签名**：`bundle.windows.certificateThumbprint` 之类的字段留空。
+Windows SmartScreen 因而可能提示「未知发布者」，用户须点「更多信息 → 仍要运行」。
+Updater 的签名密钥只为应用内更新产物提供验签，不会替 Windows 安装包加 Authenticode 签名。
 
 两者共用同一套图标（`src-tauri/icons/`，源文件 `assets/brand/hub-mark.svg`，
 经 `scripts/generate-icon.mjs` + `npx tauri icon` 生成，D-029），以及同一份
@@ -71,8 +70,8 @@ CI 也不产出安装包。后果是第一次运行时 Windows SmartScreen 会�
 同文件还守着另外五件与发布有关、但没有任何编译器会比对的事：三份 manifest 的版本号一致
 （`package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json`）、
 `productName` 与 `ipc::APP_NAME` 是同一个字符串、`identifier` 没有被悄悄改掉
-（Tauri 由它推导 WiX upgrade code 与 NSIS 卸载注册表项，改了不是改名，是发布成第二个
-无法覆盖升级的应用程序）、两个安装目标都还在、WebView2 的安装模式没有被改成别的
+（它参与 NSIS 卸载身份；WiX 使用固定的 `upgradeCode` `31e0b03b-9aad-5e7b-b92a-a10340b42027`，
+两种安装器的身份键变更都可能导致覆盖升级失效）、两个安装目标都还在、WebView2 的安装模式没有被改成别的
 （§1 与 `RELEASE_NOTES_v0.1.0.md` 的已知限制都建立在它之上）。
 
 ### 2.2 第三处落盘：WebView2 的用户数据目录，以及卸载器那个复选框
@@ -135,9 +134,40 @@ npm run tauri build
 产物在 `src-tauri/target/release/bundle/` 下。打包前 `bundle` 里的版本号三处必须一致，
 `cargo test` 会拦漂移（§2.1）。
 
-升级用的版本号是 `tauri.conf.json` 的 `version`：MSI 的升级以 WiX upgrade code
-（由 `identifier` 推导）为键，NSIS 以自己的注册表项为键；同键的新版本覆盖安装，
-换键的版本是另一个应用。
+升级用的版本号是 `tauri.conf.json` 的 `version`：MSI 使用固定的 WiX `upgradeCode`
+`31e0b03b-9aad-5e7b-b92a-a10340b42027`，这是当前 `productName` 原本会生成的默认值；
+NSIS 沿用当前 `identifier` 对应的卸载身份，并显式禁止降级。更改身份键会让安装器把版本视作
+另一款应用；不要为了改名而更换它们。
+
+### 3.1 应用内更新发行
+
+正式 Windows 发行版用 `tauri-plugin-updater` 生成并校验更新签名。更新清单固定在
+[`https://github.com/Civinar-Riley/Local-Console-Hub/releases/latest/download/latest.json`](https://github.com/Civinar-Riley/Local-Console-Hub/releases/latest/download/latest.json)。
+NSIS 与 MSI 是不同的更新目标：清单分别使用 `windows-x86_64-nsis` 和
+`windows-x86_64-msi`，各自指向同类型安装包及其 `.sig` 文件内容；不要添加通用
+`windows-x86_64` 回退项，以免已安装的用户拿到另一类安装器。
+
+本地普通构建仍运行 `npm run tauri build`，不传 updater 配置，也不需要签名凭据。
+发行 workflow 使用 `--config src-tauri/tauri.updater.conf.json`，只为发行构建开启签名更新产物。
+发布时需在 GitHub 仓库 **Settings → Secrets and variables → Actions** 配置：
+
+| 名称 | 类型 | 用途 |
+| --- | --- | --- |
+| `LCH_UPDATER_PUBLIC_KEY` | Actions variable | 编译进应用，用于验证更新签名 |
+| `TAURI_SIGNING_PRIVATE_KEY` | Actions secret | 构建并签署 NSIS / MSI 更新产物 |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Actions secret | 解锁上述私钥 |
+
+私钥与密码只放在 Actions secrets，不提交到仓库，不写入 release、日志或生成的清单。
+workflow 生成 `latest.json`：`version` 使用应用版本，`notes` 来自对应的
+`docs/RELEASE_NOTES_v<version>.md`；每种安装包的地址使用 GitHub Release 中把空格改成点后的
+资产名，签名字段使用本次构建生成的真实 `.sig` 内容。两个安装器、各自签名、校验和与
+`latest.json` 全部上传到 draft release 后才将其发布，因此客户端不会先读到缺少安装包的最新版本。
+签名是 Tauri updater 的完整性验证，不是 Windows Authenticode 代码签名；此前记录的 SmartScreen
+“未知发布者”限制仍适用。
+
+应用内更新只替换已安装的程序，不会移动或删除安装目录之外的 Hub 配置、日志、运行元数据或缓存。
+这些数据仍在 §2 列出的 `%APPDATA%\\LocalConsoleHub` 与 `%LOCALAPPDATA%\\LocalConsoleHub`；
+WebView2 浏览器配置仍是单独的数据目录，不属于 Hub 的配置或日志。
 
 ## 4. 装 / 卸 / 升清单
 

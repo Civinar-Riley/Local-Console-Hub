@@ -53,6 +53,7 @@ mod release;
 pub mod session;
 pub mod shell;
 mod tray;
+mod updater;
 // Pub for the same reason as `process` and `pty`: the standalone-window
 // application tests (#66) exercise real windows of a real run, and the window
 // selection rule is a product rule worth asserting directly.
@@ -113,6 +114,8 @@ pub fn run() {
     primary.serve(hub.clone());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::UpdateState::default())
         // Closing the main window hides it; the tray is the way back and the
         // only way out (D-006, spec §11).
         .on_window_event(tray::on_window_event)
@@ -162,6 +165,9 @@ pub fn run() {
             ipc::discovery::pick_application_path,
             ipc::discovery::scan_application_directory,
             ipc::ping,
+            updater::check_for_update,
+            updater::download_update,
+            updater::install_update,
             ipc::launch::take_launch_focus,
             ipc::session::get_config_report,
             ipc::session::list_sessions,

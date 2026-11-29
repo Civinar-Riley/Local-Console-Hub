@@ -108,8 +108,8 @@ fn the_install_directory_can_never_be_the_app_data_directory() {
 
 /// The bundle identifier is the install identity, and it is frozen.
 ///
-/// Tauri derives the WiX upgrade code from it and builds the NSIS uninstall
-/// registry key out of it. Changing it does not rename anything — it publishes
+/// Tauri builds the NSIS uninstall registry key out of it. WiX's upgrade code
+/// is frozen separately below. Changing an identity does not rename anything — it publishes
 /// a second application that cannot upgrade the first, and leaves the first
 /// installed under a key nothing points at any more. A deliberate change
 /// belongs in `docs/DECISIONS.md` next to this test, not in a quiet edit.
@@ -118,6 +118,35 @@ fn the_identifier_that_upgrades_are_keyed_on_is_frozen() {
     assert_eq!(
         manifest("tauri.conf.json")["identifier"],
         "com.localconsolehub.hub"
+    );
+}
+
+/// An upgrade must replace the same installation rather than create another
+/// product or change a per-user installation into a machine-wide one.
+#[test]
+fn covering_upgrades_keep_the_original_windows_install_identity() {
+    let config = manifest("tauri.conf.json");
+    assert_eq!(config["productName"], "Local Console Hub");
+    assert_eq!(
+        config["bundle"]["windows"]["nsis"]["installMode"],
+        "currentUser"
+    );
+    assert_eq!(
+        config["bundle"]["windows"]["wix"]["upgradeCode"],
+        "31e0b03b-9aad-5e7b-b92a-a10340b42027"
+    );
+    assert_eq!(config["bundle"]["windows"]["allowDowngrades"], false);
+}
+
+#[test]
+fn ordinary_installers_do_not_require_update_signing_secrets() {
+    assert_ne!(
+        manifest("tauri.conf.json")["bundle"]["createUpdaterArtifacts"],
+        true
+    );
+    assert_eq!(
+        manifest("tauri.updater.conf.json")["bundle"]["createUpdaterArtifacts"],
+        true
     );
 }
 

@@ -385,7 +385,12 @@ fn stop_all<R: Runtime>(app: &AppHandle<R>) {
 /// the tree it was stopping, so the caller is told about that session rather
 /// than left to assume.
 fn stop_all_in(core: &SessionCore) -> Vec<SessionError> {
-    let stops: Vec<_> = actions::stop_targets(&core.snapshots(), &core.entries())
+    let targets = actions::stop_targets(&core.snapshots(), &core.entries());
+    stop_all_targets(core, targets)
+}
+
+fn stop_all_targets(core: &SessionCore, session_ids: Vec<String>) -> Vec<SessionError> {
+    let stops: Vec<_> = session_ids
         .into_iter()
         .map(|session_id| {
             let core = core.clone();
@@ -443,6 +448,22 @@ fn exit<R: Runtime>(app: &AppHandle<R>) {
     app.exit(0);
 }
 
+/// An update leaves through the same session cleanup as Exit. The update dialog
+/// already asks permission to stop managed runs; a refusal here must keep the
+/// installer from starting.
+pub(crate) fn prepare_for_update(core: &SessionCore) -> Result<(), String> {
+    let plan = actions::exit_plan(&core.snapshots(), &core.entries());
+    if let Some(message) = plan.blocked_message(&core.configs()) {
+        return Err(message);
+    }
+    let failures = clear_for_update(core);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(actions::stop_failure_message(&core.configs(), &failures))
+    }
+}
+
 /// Stop everything Exit must stop, or say what is still in the way.
 ///
 /// Read again here rather than reusing the plan Exit asked its question from,
@@ -460,7 +481,25 @@ fn exit<R: Runtime>(app: &AppHandle<R>) {
 /// make; the window is a few microseconds wide, and the alternative — never
 /// exiting while something might start — is not an app.
 fn clear_for_exit(core: &SessionCore) -> Vec<SessionError> {
-    let mut failures = stop_all_in(core);
+    let targets = actions::stop_targets(&core.snapshots(), &core.entries());
+    clear_with_targets(core, targets)
+}
+
+/// The updater uses the same stop barrier as Exit, but includes an `Error`
+/// session when Core still reports a live process tree for it.
+fn clear_for_update(core: &SessionCore) -> Vec<SessionError> {
+    let live_session_ids: Vec<String> = core
+        .listening_processes()
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    let targets =
+        actions::update_stop_targets(&core.snapshots(), &core.entries(), &live_session_ids);
+    clear_with_targets(core, targets)
+}
+
+fn clear_with_targets(core: &SessionCore, targets: Vec<String>) -> Vec<SessionError> {
+    let mut failures = stop_all_targets(core, targets);
     failures.extend(blockers_as_failures(
         actions::exit_plan(&core.snapshots(), &core.entries()).blockers,
     ));
@@ -720,6 +759,33 @@ mod tests {
             status,
             SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping
         )
+    }
+
+    #[test]
+    fn an_update_can_leave_an_idle_registry_without_removing_saved_entries() {
+        let core = SessionCore::without_listener();
+        core.register(service("idle", "cmd.exe /c exit 0"))
+            .expect("registers");
+        prepare_for_update(&core).expect("nothing needs stopping");
+        assert_eq!(core.configs().len(), 1);
+        assert!(!is_live(&core, "idle"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_update_stops_a_managed_run_before_the_installer_can_start() {
+        let core = SessionCore::without_listener();
+        core.register(service("running", LONG_RUNNING))
+            .expect("registers");
+        core.start("running").expect("starts");
+        assert!(is_live(&core, "running"));
+        let result = prepare_for_update(&core);
+        if result.is_err() {
+            let _ = core.force_stop("running");
+        }
+        result.expect("update cleanup succeeds");
+        assert!(!is_live(&core, "running"));
+        assert_eq!(core.configs().len(), 1);
     }
 
     /// Stop All's contract, against real processes: every running session is
