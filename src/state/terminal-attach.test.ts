@@ -347,6 +347,111 @@ describe("terminal attachment", () => {
     session.close();
   });
 
+  it("cancels a pending resize when the view returns to the reported size", async () => {
+    vi.useFakeTimers();
+    const fake = fakeBackend();
+    const view = recorder();
+    const session = openTerminalSession("term", fake.backend, view.handlers);
+
+    session.resize(80, 24);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    session.resize(100, 30);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS / 2);
+    session.resize(80, 24);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+
+    expect(fake.resized).toEqual([{ cols: 80, rows: 24 }]);
+    session.close();
+  });
+
+  it("serializes slow resizes and keeps only the latest settled geometry", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const resize = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const fake = fakeBackend({ resize });
+    const session = openTerminalSession("term", fake.backend, recorder().handlers);
+
+    session.resize(80, 24);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    session.resize(100, 30);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    session.resize(120, 32);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    expect(resize.mock.calls).toEqual([["term", 80, 24]]);
+
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resize.mock.calls).toEqual([
+      ["term", 80, 24],
+      ["term", 120, 32],
+    ]);
+    session.close();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("returns to the previously reported size after a different in-flight resize", async () => {
+    vi.useFakeTimers();
+    const pending: Array<() => void> = [];
+    const resize = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          pending.push(resolve);
+        }),
+    );
+    const fake = fakeBackend({ resize });
+    const session = openTerminalSession("term", fake.backend, recorder().handlers);
+
+    session.resize(80, 24);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    pending.shift()!();
+    await vi.advanceTimersByTimeAsync(0);
+    session.resize(100, 30);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    session.resize(80, 24);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    pending.shift()!();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(resize.mock.calls).toEqual([
+      ["term", 80, 24],
+      ["term", 100, 30],
+      ["term", 80, 24],
+    ]);
+    session.close();
+    pending.shift()!();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("drops queued geometry and late errors when closed during a resize", async () => {
+    vi.useFakeTimers();
+    let reject!: (error: Error) => void;
+    const resize = vi.fn(
+      () =>
+        new Promise<void>((_resolve, fail) => {
+          reject = fail;
+        }),
+    );
+    const fake = fakeBackend({ resize });
+    const view = recorder();
+    const session = openTerminalSession("term", fake.backend, view.handlers);
+    session.resize(80, 24);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    session.resize(100, 30);
+    await vi.advanceTimersByTimeAsync(RESIZE_SETTLE_MS);
+    session.close();
+    reject(new Error("session closed"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(resize).toHaveBeenCalledOnce();
+    expect(view.events).toEqual([]);
+  });
+
   it("stops listening and stops sending once it is closed", async () => {
     vi.useFakeTimers();
     const fake = fakeBackend();

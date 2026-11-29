@@ -54,26 +54,21 @@ pub fn restart_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -
 
 /// Sessions "Stop All" asks Session Core to stop.
 ///
-/// `Running` only, and deliberately: `Stopping` is already on its way out, and
-/// the state machine refuses a stop from `Starting` (spec §5). Asking anyway
-/// would produce a refusal per session that the tray would then have to
-/// explain, which is noise standing in for a rule.
-///
-/// This is also what `stop` accepts, so the list is exactly the set of calls
-/// that can land.
+/// Running sessions and failed stops that still hold their run's PID.
+/// Starting and Stopping already have a lifecycle operation in flight.
 pub fn stop_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -> Vec<String> {
-    targets(snapshots, entries, |runtime| {
-        runtime.status == SessionStatus::Running
-    })
+    targets(snapshots, entries, accepts_stop)
 }
 
-/// Sessions the updater must stop before handing control to the installer.
+pub(super) fn accepts_stop(runtime: &SessionRuntime) -> bool {
+    runtime.status == SessionStatus::Running
+        || (runtime.status == SessionStatus::Error && runtime.pid.is_some())
+}
+
+/// Sessions Exit and the updater must stop before leaving the Hub.
 ///
-/// Ordinary tray actions keep their `Running`-only contract. An update also
-/// needs to stop an `Error` session when Session Core still reports a live run;
-/// a failed stop can leave exactly that state while its process tree remains
-/// owned by the Hub. `live_session_ids` comes from `SessionCore`, whose live
-/// check includes both the session process and any remaining child tree.
+/// Exit and the updater also check actual liveness, including descendants.
+/// `live_session_ids` includes both the session process and remaining children.
 pub fn update_stop_targets(
     snapshots: &[SessionRuntime],
     entries: &[SessionEntry],
@@ -177,9 +172,13 @@ impl ExitPlan {
 /// either, because a blocker is a session the Hub *cannot leave* yet, and
 /// leaving is exactly what this one is owed. Its start, if one is in flight,
 /// finishes on its own.
-pub fn exit_plan(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -> ExitPlan {
+pub fn exit_plan(
+    snapshots: &[SessionRuntime],
+    entries: &[SessionEntry],
+    live_session_ids: &[String],
+) -> ExitPlan {
     ExitPlan {
-        stop: stop_targets(snapshots, entries),
+        stop: update_stop_targets(snapshots, entries, live_session_ids),
         blockers: targets(snapshots, entries, |runtime| {
             matches!(
                 runtime.status,
@@ -312,11 +311,20 @@ mod tests {
         assert_eq!(restart_targets(&every_status(), &[]), vec!["error"]);
     }
 
-    /// `stop` is refused from every state but `Running` (spec §5), so the tray
-    /// must not ask from any other one.
+    /// An ended Error has no run to stop; a failed stop retains its PID.
     #[test]
-    fn stop_all_targets_running_sessions_only() {
-        assert_eq!(stop_targets(&every_status(), &[]), vec!["running"]);
+    fn stop_all_includes_error_sessions_that_still_hold_a_run() {
+        let mut snapshots = every_status();
+        assert_eq!(stop_targets(&snapshots, &[]), vec!["running"]);
+        snapshots.last_mut().unwrap().pid = Some(42);
+        assert_eq!(stop_targets(&snapshots, &[]), vec!["running", "error"]);
+        snapshots.last_mut().unwrap().external = true;
+        assert_eq!(stop_targets(&snapshots, &[]), vec!["running"]);
+        snapshots.last_mut().unwrap().external = false;
+        assert_eq!(
+            stop_targets(&snapshots, &[independent("error")]),
+            vec!["running"]
+        );
     }
 
     #[test]
@@ -334,12 +342,42 @@ mod tests {
     }
 
     #[test]
+    fn exit_asks_about_an_error_only_while_its_owned_tree_is_live() {
+        let mut adopted = snapshot("adopted", SessionStatus::Error);
+        adopted.external = true;
+        let snapshots = vec![
+            snapshot("held", SessionStatus::Error),
+            snapshot("ended", SessionStatus::Error),
+            snapshot("independent", SessionStatus::Error),
+            adopted,
+        ];
+        let entries = vec![independent("independent"), managed_window("adopted")];
+        let live = vec![
+            "held".to_owned(),
+            "independent".to_owned(),
+            "adopted".to_owned(),
+        ];
+        let plan = exit_plan(&snapshots, &entries, &live);
+
+        assert_eq!(plan.stop, vec!["held"]);
+        let prompt = plan
+            .confirm_prompt(&[config("held", "Still running")])
+            .expect("a failed stop still costs a live run");
+        assert!(prompt.contains("Still running"), "{prompt}");
+        assert!(!prompt.contains("ended"), "{prompt}");
+        assert!(exit_plan(&snapshots, &entries, &[])
+            .confirm_prompt(&[])
+            .is_none());
+    }
+
+    #[test]
     fn an_idle_hub_exits_without_a_question() {
         let plan = exit_plan(
             &[
                 snapshot("a", SessionStatus::Stopped),
                 snapshot("b", SessionStatus::Exited),
             ],
+            &[],
             &[],
         );
 
@@ -353,7 +391,7 @@ mod tests {
     /// them." A running session is what "active" means here.
     #[test]
     fn a_running_session_makes_exit_ask_first() {
-        let plan = exit_plan(&[snapshot("comfyui", SessionStatus::Running)], &[]);
+        let plan = exit_plan(&[snapshot("comfyui", SessionStatus::Running)], &[], &[]);
         let configs = [config("comfyui", "ComfyUI")];
 
         assert!(plan.needs_confirmation());
@@ -367,7 +405,7 @@ mod tests {
     /// sessions the way the tray's rows did — by the configured name.
     #[test]
     fn the_question_names_sessions_the_way_the_menu_does() {
-        let plan = exit_plan(&[snapshot("svc-1", SessionStatus::Running)], &[]);
+        let plan = exit_plan(&[snapshot("svc-1", SessionStatus::Running)], &[], &[]);
 
         let prompt = plan
             .confirm_prompt(&[config("svc-1", "SillyTavern")])
@@ -383,7 +421,7 @@ mod tests {
     /// left to name it with.
     #[test]
     fn a_session_without_a_config_is_named_by_its_id() {
-        let plan = exit_plan(&[snapshot("orphan", SessionStatus::Running)], &[]);
+        let plan = exit_plan(&[snapshot("orphan", SessionStatus::Running)], &[], &[]);
 
         let prompt = plan.confirm_prompt(&[]).expect("a question is owed");
         assert!(prompt.contains("orphan"), "{prompt}");
@@ -394,7 +432,7 @@ mod tests {
     #[test]
     fn a_session_mid_flight_blocks_exit_before_any_question() {
         for status in [SessionStatus::Starting, SessionStatus::Stopping] {
-            let plan = exit_plan(&[snapshot("slow", status)], &[]);
+            let plan = exit_plan(&[snapshot("slow", status)], &[], &[]);
 
             assert!(
                 !plan.needs_confirmation(),
@@ -418,6 +456,7 @@ mod tests {
                 snapshot("two", SessionStatus::Stopping),
             ],
             &[],
+            &[],
         );
 
         let message = plan.blocked_message(&[]).expect("the block must be said");
@@ -434,6 +473,7 @@ mod tests {
                 snapshot("running", SessionStatus::Running),
                 snapshot("starting", SessionStatus::Starting),
             ],
+            &[],
             &[],
         );
 
@@ -465,7 +505,7 @@ mod tests {
         let snapshots = vec![snapshot("launcher", SessionStatus::Starting)];
         let entries = vec![independent("launcher")];
 
-        let plan = exit_plan(&snapshots, &entries);
+        let plan = exit_plan(&snapshots, &entries, &[]);
 
         assert!(!plan.needs_confirmation(), "there is nothing to ask about");
         assert!(
@@ -482,7 +522,7 @@ mod tests {
         let entries = vec![managed_window("launcher")];
 
         assert_eq!(stop_targets(&snapshots, &entries), vec!["launcher"]);
-        assert!(exit_plan(&snapshots, &entries).needs_confirmation());
+        assert!(exit_plan(&snapshots, &entries, &[]).needs_confirmation());
     }
 
     /// A session associated with an instance the Hub did not start is not the
@@ -502,7 +542,7 @@ mod tests {
 
         assert_eq!(stop_targets(&snapshots, &entries), vec!["svc"]);
         assert_eq!(
-            exit_plan(&snapshots, &entries).stop,
+            exit_plan(&snapshots, &entries, &[]).stop,
             vec!["svc"],
             "Exit asks about the Hub's own run and not about the associated one"
         );

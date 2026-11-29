@@ -162,6 +162,7 @@ pub fn open(core: &SessionCore, session_id: &str) -> Result<OpenOutcome, Session
     // activation, and looking outside it would be looking for something to
     // worry about.
     let open_in_hub = core.is_external(session_id)
+        || core.owns_live_run(session_id)
         || matches!(
             before.status,
             SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping

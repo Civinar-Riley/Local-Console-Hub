@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { X } from "lucide-react";
 import {
   candidateResolution,
@@ -6,6 +6,7 @@ import {
   type OpenChoiceDto,
   type OpenResolutionDto,
 } from "../../types/runtime";
+import { useDialogFocus } from "../dialog/useDialogFocus";
 import "../dialog/dialog.css";
 import "./OpenChoiceDialog.css";
 
@@ -55,13 +56,7 @@ export default function OpenChoiceDialog({
   const [selected, setSelected] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  const dialog = useDialogFocus<HTMLDivElement>(".dialog__foot button", onClose);
 
   const chosen = choice.candidates.find((candidate) => key(candidate) === selected);
 
@@ -73,7 +68,14 @@ export default function OpenChoiceDialog({
 
   return (
     <div className="dialog__backdrop" role="presentation">
-      <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="open-choice-title">
+      <div
+        ref={dialog}
+        tabIndex={-1}
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="open-choice-title"
+      >
         <header className="dialog__head">
           <h2 className="dialog__title" id="open-choice-title">
             「{sessionName}」可能已经在运行

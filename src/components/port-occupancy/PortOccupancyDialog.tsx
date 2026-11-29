@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useDialogFocus } from "../dialog/useDialogFocus";
 import type { OccupantLine } from "../../state/port-occupancy";
 import { UDP_SOCKET_NOTE } from "../../state/ports";
 import "../dialog/dialog.css";
@@ -37,17 +38,10 @@ export default function PortOccupancyDialog({
 }: PortOccupancyDialogProps) {
   const [submitting, setSubmitting] = useState(false);
   const ending = useConfirmedEnd();
-  const cancel = useRef<HTMLButtonElement>(null);
-  const dialog = useRef<HTMLDivElement>(null);
   const locked = submitting || ending.pending !== null;
-
-  useEffect(() => {
-    const previous = document.activeElement;
-    cancel.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-    };
-  }, []);
+  const dialog = useDialogFocus<HTMLDivElement>(".dialog__foot button", () => {
+    if (!locked) onClose();
+  });
 
   const choose = (choice: "cancel" | "continue") => {
     if (locked) return;
@@ -65,28 +59,7 @@ export default function PortOccupancyDialog({
         aria-modal="true"
         aria-labelledby="port-occupancy-title"
         aria-describedby="port-occupancy-description"
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !submitting) {
-            if (ending.pending) ending.cancel();
-            else onClose();
-          }
-          if (event.key !== "Tab") return;
-          const buttons =
-            dialog.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
-          if (!buttons?.length) {
-            event.preventDefault();
-            return;
-          }
-          const first = buttons[0];
-          const last = buttons[buttons.length - 1];
-          if (event.shiftKey && document.activeElement === first) {
-            event.preventDefault();
-            last.focus();
-          } else if (!event.shiftKey && document.activeElement === last) {
-            event.preventDefault();
-            first.focus();
-          }
-        }}
+        tabIndex={-1}
       >
         <header className="dialog__head">
           <h2 className="dialog__title" id="port-occupancy-title">
@@ -153,7 +126,6 @@ export default function PortOccupancyDialog({
         )}
         <footer className="dialog__foot">
           <button
-            ref={cancel}
             type="button"
             className="btn btn--secondary btn--sm"
             disabled={locked}

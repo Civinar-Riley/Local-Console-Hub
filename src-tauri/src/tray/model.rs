@@ -55,6 +55,8 @@ pub struct TrayModel {
     pub hidden_rows: usize,
     pub running: usize,
     pub failed: usize,
+    /// A failed stop keeps its PID until Core confirms the run ended.
+    pub can_stop: bool,
 }
 
 /// Build the tray's model from the registry's configs and snapshots.
@@ -98,6 +100,7 @@ pub fn build(configs: &[SessionConfig], snapshots: &[SessionRuntime]) -> TrayMod
         hidden_rows,
         running,
         failed,
+        can_stop: snapshots.iter().any(super::actions::accepts_stop),
     }
 }
 
@@ -200,6 +203,14 @@ mod tests {
         assert_eq!(summary_text(3, 1), "3 运行 · 1 失败");
         assert_eq!(summary_text(0, 1), "1 失败");
         assert_eq!(summary_text(0, 0), "没有正在运行的会话");
+    }
+
+    #[test]
+    fn an_error_with_a_retained_pid_keeps_stop_all_available() {
+        let mut failed = snapshot("held", SessionStatus::Error);
+        assert!(!build(&[], &[failed.clone()]).can_stop);
+        failed.pid = Some(42);
+        assert!(build(&[], &[failed]).can_stop);
     }
 
     /// §11's example is `3 running (1 busy)`; the model must not claim a

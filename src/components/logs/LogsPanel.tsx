@@ -24,6 +24,8 @@ export interface LogsPanelProps {
   session: SessionView;
   /** Status-bar notice: what an action did, or why it could not. */
   onNotice: (message: string) => void;
+  /** False while the workspace is showing the ports page. */
+  active?: boolean;
 }
 
 /**
@@ -47,8 +49,8 @@ export interface LogsPanelProps {
  * and the rows read their file actions from `fileActions` (D-022): a file that
  * is gone loses 打开日志 and 复制路径 in both places, and keeps 打开目录 in both.
  */
-export default function LogsPanel({ session, onNotice }: LogsPanelProps) {
-  const logs = useSessionLogs(session, onNotice);
+export default function LogsPanel({ session, onNotice, active = true }: LogsPanelProps) {
+  const logs = useSessionLogs(session, onNotice, active);
   const { status, provenance, actions, cleanup, logActionBusy } = logs;
   const availability = logActionAvailability(status, session.runtime.status);
   const current = currentLogFile(status);

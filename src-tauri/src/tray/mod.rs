@@ -426,7 +426,7 @@ fn exit<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
 
-    let plan = actions::exit_plan(&core.snapshots(), &core.entries());
+    let plan = exit_plan_in(&core);
     let configs = core.configs();
 
     if let Some(message) = plan.blocked_message(&configs) {
@@ -452,11 +452,11 @@ fn exit<R: Runtime>(app: &AppHandle<R>) {
 /// already asks permission to stop managed runs; a refusal here must keep the
 /// installer from starting.
 pub(crate) fn prepare_for_update(core: &SessionCore) -> Result<(), String> {
-    let plan = actions::exit_plan(&core.snapshots(), &core.entries());
+    let plan = exit_plan_in(core);
     if let Some(message) = plan.blocked_message(&core.configs()) {
         return Err(message);
     }
-    let failures = clear_for_update(core);
+    let failures = clear_for_exit(core);
     if failures.is_empty() {
         Ok(())
     } else {
@@ -464,45 +464,36 @@ pub(crate) fn prepare_for_update(core: &SessionCore) -> Result<(), String> {
     }
 }
 
-/// Stop everything Exit must stop, or say what is still in the way.
-///
-/// Read again here rather than reusing the plan Exit asked its question from,
-/// and read again *after* the stops rather than before them: answering a modal
-/// question takes as long as the user takes, and starting a service is one
-/// click. A session that came up `Running` while the question was on screen is
-/// stopped by [`stop_all_in`]; one that is still `Starting` or `Stopping` when
-/// the stops are done cannot be stopped at all, and is reported instead of
-/// being left for the job object to finish off.
-///
-/// That leaves one gap, and it is worth naming rather than pretending it is
-/// closed: a session that enters `Starting` in the moment between this check
-/// and `app.exit`. Closing it needs a registry that refuses to start anything
-/// while the app is leaving, which is a Session Core change this ticket did not
-/// make; the window is a few microseconds wide, and the alternative — never
-/// exiting while something might start — is not an app.
-fn clear_for_exit(core: &SessionCore) -> Vec<SessionError> {
-    let targets = actions::stop_targets(&core.snapshots(), &core.entries());
-    clear_with_targets(core, targets)
-}
-
-/// The updater uses the same stop barrier as Exit, but includes an `Error`
-/// session when Core still reports a live process tree for it.
-fn clear_for_update(core: &SessionCore) -> Vec<SessionError> {
+/// Include failed sessions only while Core still holds a live process tree.
+fn exit_plan_in(core: &SessionCore) -> actions::ExitPlan {
     let live_session_ids: Vec<String> = core
         .listening_processes()
         .into_iter()
         .map(|session| session.id)
         .collect();
-    let targets =
-        actions::update_stop_targets(&core.snapshots(), &core.entries(), &live_session_ids);
-    clear_with_targets(core, targets)
+    actions::exit_plan(&core.snapshots(), &core.entries(), &live_session_ids)
 }
 
-fn clear_with_targets(core: &SessionCore, targets: Vec<String>) -> Vec<SessionError> {
-    let mut failures = stop_all_targets(core, targets);
-    failures.extend(blockers_as_failures(
-        actions::exit_plan(&core.snapshots(), &core.entries()).blockers,
-    ));
+/// Stop the current managed runs, then refuse to leave if a shortcut or tray
+/// action started another one while those stops were waiting. A new run is
+/// reported for a fresh confirmation, rather than silently killed on exit.
+fn clear_for_exit(core: &SessionCore) -> Vec<SessionError> {
+    let mut failures = stop_all_targets(core, exit_plan_in(core).stop);
+    let remaining = exit_plan_in(core);
+    failures.extend(blockers_as_failures(remaining.blockers));
+    for session_id in remaining.stop {
+        if !failures
+            .iter()
+            .any(|failure| failure.session_id == session_id)
+        {
+            failures.push(SessionError::failed(
+                &session_id,
+                "exit",
+                "a managed process is still running; retry after checking the session",
+                None,
+            ));
+        }
+    }
     failures
 }
 
@@ -786,6 +777,62 @@ mod tests {
         result.expect("update cleanup succeeds");
         assert!(!is_live(&core, "running"));
         assert_eq!(core.configs().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exit_and_update_refuse_a_run_started_during_cleanup() {
+        use crate::session::state::SessionStatus;
+        use std::sync::Arc;
+
+        struct StartDuringStop(Mutex<Option<SessionCore>>);
+        impl EventSink for StartDuringStop {
+            fn publish(&self, event: SessionEvent) {
+                if let SessionEvent::StateChanged(change) = event {
+                    if change.session_id == "original"
+                        && change.runtime.status == SessionStatus::Stopping
+                    {
+                        let core = lock(&self.0).take().expect("one stop notification");
+                        core.start("late").expect("the shortcut's new run starts");
+                    }
+                }
+            }
+        }
+
+        for update in [false, true] {
+            let sink = Arc::new(StartDuringStop(Mutex::new(None)));
+            let core = SessionCore::new(sink.clone());
+            core.register(service("original", LONG_RUNNING))
+                .expect("registers");
+            core.register(service("late", LONG_RUNNING))
+                .expect("registers");
+            core.start("original").expect("starts");
+            *lock(&sink.0) = Some(core.clone());
+
+            let refused = if update {
+                prepare_for_update(&core)
+                    .err()
+                    .is_some_and(|message| message.contains("Service late"))
+            } else {
+                clear_for_exit(&core)
+                    .iter()
+                    .any(|failure| failure.session_id == "late")
+            };
+            let late_running =
+                core.snapshot("late").expect("registered").status == SessionStatus::Running;
+            let _ = lock(&sink.0).take();
+            let cleanup = core.stop("late");
+
+            assert!(
+                refused,
+                "leaving must not kill a run omitted from the stop list"
+            );
+            assert!(
+                late_running,
+                "the new run must remain available to the user"
+            );
+            cleanup.expect("test run stopped");
+        }
     }
 
     /// Stop All's contract, against real processes: every running session is

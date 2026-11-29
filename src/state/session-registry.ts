@@ -151,6 +151,12 @@ export function watchSessionRegistry(
     bufferedRemovals.delete(config.id);
     bufferedConfigs.delete(config.id);
     bufferedConfigs.set(config.id, config);
+    // The saved config also carries the backend's effective logging policy.
+    // An earlier buffered runtime must not restore the pre-save policy.
+    const runtime = bufferedEvents.get(config.id);
+    if (runtime !== undefined) {
+      bufferedEvents.set(config.id, { ...runtime, logging: runtimeLoggingFor(config) });
+    }
     if (bufferedConfigs.size > MAX_BUFFERED_SESSION_EVENTS) {
       const oldest = bufferedConfigs.keys().next().value;
       if (oldest !== undefined) bufferedConfigs.delete(oldest);
@@ -431,10 +437,9 @@ function replaceConfig(sessions: SessionView[], config: SessionConfigDto): Sessi
 /**
  * `sessions` with its row at `index` carrying `config`.
  *
- * The row's runtime and runs are kept and its group is recomputed, because the
- * group is derived from the configuration: a row that was filed under
- * `Temporary` and is now saved has moved, and a stale group would leave the
- * saved terminal in the group the reference calls 用完即走的终端.
+ * The row's run and runs are kept and its group is recomputed. Effective
+ * logging is configuration too: Core updates runtime.logging on an edit, but
+ * the saved event carries that policy through its config rather than a runtime.
  */
 function replaceConfigAt(
   sessions: SessionView[],
@@ -442,8 +447,21 @@ function replaceConfigAt(
   config: SessionConfigDto,
 ): SessionView[] {
   const next = [...sessions];
-  next[index] = { ...next[index], config, group: groupForConfig(config) };
+  next[index] = {
+    ...next[index],
+    config,
+    group: groupForConfig(config),
+    runtime: { ...next[index].runtime, logging: runtimeLoggingFor(config) },
+  };
   return next;
+}
+
+function runtimeLoggingFor(config: SessionConfigDto): SessionRuntimeDto["logging"] {
+  return {
+    mode: config.logging.mode,
+    source: config.logging.source,
+    external_path: config.logging.externalPath,
+  };
 }
 
 function replaceRuntime(

@@ -829,12 +829,16 @@ impl ManagedProcess {
         // to (D-007). The force path below covers every case where it cannot.
         let graceful_delivered = backend::request_graceful_stop(self.shared.pid);
         if let Some(exit) = self.wait_for_exit(timeout) {
-            self.confirm_tree_gone()?;
-            return Ok(StopReport {
-                outcome: StopOutcome::Exited,
-                exit,
-                graceful_delivered,
-            });
+            // The parent can honour Ctrl+Break while a descendant keeps running.
+            // Give that tree its settling period, then use the same force path
+            // as a parent that ignored the request.
+            if self.wait_for_tree_gone(TREE_GONE_TIMEOUT)? {
+                return Ok(StopReport {
+                    outcome: StopOutcome::Exited,
+                    exit,
+                    graceful_delivered,
+                });
+            }
         }
 
         let forced = self.force_stop()?;
@@ -901,17 +905,28 @@ impl ManagedProcess {
     /// Barrier behind `stop`/`force_stop`: nothing may remain assigned to the
     /// run before a stop reports success.
     fn confirm_tree_gone(&self) -> Result<(), ProcessError> {
-        let deadline = Instant::now() + TREE_GONE_TIMEOUT;
+        if self.wait_for_tree_gone(TREE_GONE_TIMEOUT)? {
+            return Ok(());
+        }
+        Err(ProcessError::Supervision {
+            operation: "confirming the managed process tree is gone",
+            reason: format!(
+                "processes still assigned to the run: {:?}",
+                self.tree_pids()?
+            ),
+        })
+    }
+
+    /// A surviving descendant is a timeout, while a failed query is an error.
+    /// The graceful stop can escalate only the former without hiding failures.
+    fn wait_for_tree_gone(&self, timeout: Duration) -> Result<bool, ProcessError> {
+        let deadline = Instant::now() + timeout;
         loop {
-            let remaining = self.tree_pids()?;
-            if remaining.is_empty() {
-                return Ok(());
+            if self.tree_pids()?.is_empty() {
+                return Ok(true);
             }
             if Instant::now() >= deadline {
-                return Err(ProcessError::Supervision {
-                    operation: "confirming the managed process tree is gone",
-                    reason: format!("processes still assigned to the run: {remaining:?}"),
-                });
+                return Ok(false);
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -1310,6 +1325,122 @@ mod tests {
         loop {
             thread::park();
         }
+    }
+
+    #[test]
+    #[ignore = "child-process fixture for the graceful-parent regression"]
+    fn stubborn_descendant_fixture() {
+        use std::io::Write;
+        writeln!(std::io::stdout(), "stubborn-child-ready").unwrap();
+        std::io::stdout().flush().unwrap();
+        loop {
+            thread::park();
+        }
+    }
+
+    #[test]
+    #[ignore = "child-process fixture for the graceful-parent regression"]
+    // The parent deliberately exits before its child; the outer Job reaps the tree.
+    #[allow(clippy::zombie_processes)]
+    fn graceful_parent_with_stubborn_descendant_fixture() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT};
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+
+        unsafe extern "system" fn stop_on_break(event: u32) -> i32 {
+            if event == CTRL_BREAK_EVENT {
+                std::process::exit(0);
+            }
+            0
+        }
+
+        assert_ne!(unsafe { SetConsoleCtrlHandler(Some(stop_on_break), 1) }, 0);
+        // A distinct group stays in the same Job but is outside the parent's
+        // Ctrl+Break target, exactly the child a graceful parent can leave.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "process::tests::stubborn_descendant_fixture",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "the child becomes ready"
+            );
+            if line.contains("stubborn-child-ready") {
+                break;
+            }
+            line.clear();
+        }
+        writeln!(std::io::stdout(), "graceful-parent-child-ready").unwrap();
+        std::io::stdout().flush().unwrap();
+        // Keep the child handle alive; the outer managed Job owns its cleanup.
+        loop {
+            thread::park();
+        }
+    }
+
+    #[test]
+    fn stop_escalates_when_a_graceful_parent_leaves_a_live_descendant() {
+        use std::io::{BufRead, BufReader};
+
+        let spec = ProcessSpec::new(std::env::current_exe().unwrap(), std::env::temp_dir())
+            .with_args(vec![
+                "process::tests::graceful_parent_with_stubborn_descendant_fixture".to_owned(),
+                "--exact".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+                "--test-threads=1".to_owned(),
+            ])
+            .with_output(OutputMode::Capture);
+        let run = ManagedProcess::spawn(spec).unwrap();
+        let stdout = run.take_output().unwrap().stdout.unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let ready = BufReader::new(stdout).lines().any(|line| {
+                line.map(|line| line.contains("graceful-parent-child-ready"))
+                    .unwrap_or(false)
+            });
+            let _ = ready_tx.send(ready);
+        });
+        assert!(ready_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(
+            run.is_running(),
+            "the parent must be alive before stop starts"
+        );
+        assert!(
+            managed_tree(&run).len() >= 2,
+            "a child is owned before stop"
+        );
+
+        let report = run
+            .stop(STOP_TIMEOUT)
+            .expect("surviving children are force-stopped");
+        assert!(
+            report.graceful_delivered,
+            "the regression requires Ctrl+Break delivery: {report:?}"
+        );
+        assert_eq!(report.outcome, StopOutcome::Forced, "{report:?}");
+        assert_eq!(
+            report.exit.code,
+            Some(0),
+            "the parent exited in its Ctrl+Break handler"
+        );
+        assert!(
+            managed_tree(&run).is_empty(),
+            "the whole tree is gone before success"
+        );
     }
 
     #[test]

@@ -33,6 +33,14 @@ describe("application update dialog", () => {
     expect(render({ phase: "available" })).not.toContain("停止会话并安装更新");
   });
 
+  it("offers a fresh check after a stale release or installer fails", () => {
+    expect(render({ phase: "available", error: "旧下载地址不可用" })).toContain("重新检查");
+    expect(render({ phase: "downloaded", error: "安装失败" })).toContain("重新检查");
+    expect(render({ phase: "downloading" })).not.toContain("重新检查");
+    expect(render({ phase: "installing" })).not.toContain("重新检查");
+    expect(render({ phase: "available" }, false)).toMatch(/disabled=""[^>]*>重新检查/);
+  });
+
   it("describes the real shutdown impact before the install confirmation", () => {
     const markup = render({ phase: "downloaded" });
     expect(markup).toContain("停止会话并安装更新");

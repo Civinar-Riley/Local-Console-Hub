@@ -158,7 +158,34 @@ export function openTerminalSession(
     });
 
   let settling: ReturnType<typeof setTimeout> | null = null;
-  let reported: { cols: number; rows: number } | null = null;
+  type Size = { cols: number; rows: number };
+  let reported: Size | null = null;
+  let queued: Size | null = null;
+  let resizing = false;
+
+  const flushResize = () => {
+    if (closed || resizing || queued === null) return;
+    const size = queued;
+    queued = null;
+    if (reported?.cols === size.cols && reported.rows === size.rows) return;
+    // A slow IPC request must finish before a newer size is sent. Otherwise
+    // Core can finish the older resize last and leave the PTY at a stale size.
+    resizing = true;
+    void backend
+      .resize(sessionId, size.cols, size.rows)
+      .then(
+        () => {
+          reported = size;
+        },
+        (cause: unknown) => {
+          if (!closed) handlers.onError(sessionErrorMessage(cause));
+        },
+      )
+      .finally(() => {
+        resizing = false;
+        flushResize();
+      });
+  };
 
   return {
     send(text: string) {
@@ -175,28 +202,24 @@ export function openTerminalSession(
       if (closed || cols < 1 || rows < 1) {
         return;
       }
-      if (reported !== null && reported.cols === cols && reported.rows === rows) {
-        return;
-      }
       if (settling !== null) {
         clearTimeout(settling);
+        settling = null;
+      }
+      queued = null;
+      if (!resizing && reported !== null && reported.cols === cols && reported.rows === rows) {
+        return;
       }
       settling = setTimeout(() => {
         settling = null;
-        // Remembered only once the backend has taken the size: one it refused
-        // was never applied, and recording it before the answer would stop the
-        // next observation of the same size from retrying it.
-        backend
-          .resize(sessionId, cols, rows)
-          .then(() => {
-            reported = { cols, rows };
-          })
-          .catch((cause: unknown) => handlers.onError(sessionErrorMessage(cause)));
+        queued = { cols, rows };
+        flushResize();
       }, RESIZE_SETTLE_MS);
     },
 
     close() {
       closed = true;
+      queued = null;
       if (settling !== null) {
         clearTimeout(settling);
         settling = null;

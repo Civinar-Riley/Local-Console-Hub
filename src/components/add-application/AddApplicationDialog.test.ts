@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { SessionConfigDto } from "../../types/config";
+import { useDialogFocus, wrapDialogTab } from "../dialog/useDialogFocus";
 import AddApplicationDialog, {
   displayHint,
   errorPlacement,
@@ -12,6 +13,11 @@ import AddApplicationDialog, {
   urlParts,
 } from "./AddApplicationDialog";
 
+vi.mock("../dialog/useDialogFocus", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../dialog/useDialogFocus")>();
+  return { ...actual, useDialogFocus: vi.fn(actual.useDialogFocus) };
+});
+
 function render(): string {
   return renderToStaticMarkup(
     createElement(AddApplicationDialog, { onSubmit: vi.fn(), onClose: vi.fn() }),
@@ -19,6 +25,52 @@ function render(): string {
 }
 
 describe("AddApplicationDialog", () => {
+  it("uses the focus scope to initialize the name field", () => {
+    const markup = render();
+
+    expect(useDialogFocus).toHaveBeenLastCalledWith("input", expect.any(Function));
+    expect(markup).toContain('tabindex="-1"');
+    // React autofocus would run before the focus scope can remember the opener.
+    expect(markup).not.toMatch(/autofocus/i);
+  });
+
+  it.each([false, true])("wraps Tab at the form boundaries (reverse: %s)", (shiftKey) => {
+    const first = { focus: vi.fn() };
+    const middle = { focus: vi.fn() };
+    const last = { focus: vi.fn() };
+    const dialog = { focus: vi.fn() };
+    const event = { key: "Tab", shiftKey, defaultPrevented: false, preventDefault: vi.fn() };
+
+    wrapDialogTab(event, [first, middle, last], shiftKey ? first : last, dialog);
+
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect((shiftKey ? last : first).focus).toHaveBeenCalledOnce();
+    expect(middle.focus).not.toHaveBeenCalled();
+    expect(dialog.focus).not.toHaveBeenCalled();
+  });
+
+  it.each(["Tab", "Enter", "Escape"])("leaves ordinary %s behavior alone", (key) => {
+    const controls = [{ focus: vi.fn() }, { focus: vi.fn() }, { focus: vi.fn() }];
+    const dialog = { focus: vi.fn() };
+    const event = { key, shiftKey: false, defaultPrevented: false, preventDefault: vi.fn() };
+
+    wrapDialogTab(event, controls, controls[1], dialog);
+
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    for (const control of [...controls, dialog]) expect(control.focus).not.toHaveBeenCalled();
+  });
+
+  it("respects a child control that already handled Tab", () => {
+    const control = { focus: vi.fn() };
+    const dialog = { focus: vi.fn() };
+    const event = { key: "Tab", shiftKey: false, defaultPrevented: true, preventDefault: vi.fn() };
+
+    wrapDialogTab(event, [control], control, dialog);
+
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(control.focus).not.toHaveBeenCalled();
+  });
+
   it("asks for the three required fields, and says which ones they are", () => {
     const markup = render();
 

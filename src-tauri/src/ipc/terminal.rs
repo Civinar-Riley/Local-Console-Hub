@@ -40,30 +40,100 @@ pub fn attach_terminal(
     core.terminal_attachment(&session_id)
 }
 
-/// Send input to a session's terminal.
+/// Send input to a session's terminal. Submission runs synchronously in IPC
+/// arrival order; only waiting for the write receipt moves to the async runtime.
+/// A plain async command would submit in task scheduling order instead.
 ///
-/// `data` is base64-encoded bytes: keystrokes, a paste, or the `0x03` byte
-/// that is Ctrl+C. Interrupting what the shell is running is not closing the
-/// session — closing it is `stop_session` (spec §7).
-#[tauri::command]
-pub fn terminal_write(
-    core: State<'_, SessionCore>,
-    session_id: String,
-    data: String,
-) -> Result<(), SessionError> {
-    const OPERATION: &str = "terminal_write";
+/// `data` is base64-encoded bytes: keystrokes, a paste, or Ctrl+C (`0x03`).
+/// Closing the session remains `stop_session` (spec §7).
+pub fn terminal_write<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) -> bool {
+    use tauri::ipc::{CommandArg, CommandItem, Invoke, InvokeError};
 
+    let Invoke {
+        message,
+        resolver,
+        acl,
+    } = invoke;
+    let submitted = (|| {
+        let argument = |key| CommandItem {
+            plugin: None,
+            name: "terminal_write",
+            key,
+            message: &message,
+            acl: &acl,
+        };
+        let core = State::<'_, SessionCore>::from_command(argument("core"))?;
+        let session_id = String::from_command(argument("sessionId"))?;
+        let data = String::from_command(argument("data"))?;
+        let pending = submit_input(&core, &session_id, &data).map_err(InvokeError::from)?;
+        Ok::<_, InvokeError>((session_id, pending))
+    })();
+
+    match submitted {
+        Ok((session_id, pending)) => resolver.respond_async(async move {
+            pending.await.map_err(|error| {
+                InvokeError::from(SessionError::failed(
+                    &session_id,
+                    "terminal_write",
+                    error.to_string(),
+                    None,
+                ))
+            })
+        }),
+        Err(error) => resolver.invoke_error(error),
+    }
+    true
+}
+
+// Keep the normal generate_handler! registration while using Tauri's public
+// InvokeResolver API for a synchronous submit plus an asynchronous response.
+// #[command(async)] defers submission too and cannot preserve input order.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cmd__terminal_write {
+    ($path:path, $invoke:ident) => {
+        $path($invoke)
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tauri_command_name_terminal_write {
+    () => {
+        "terminal_write"
+    };
+}
+
+pub use {__cmd__terminal_write, __tauri_command_name_terminal_write};
+
+fn submit_input(
+    core: &SessionCore,
+    session_id: &str,
+    data: &str,
+) -> Result<crate::pty::PendingInput, SessionError> {
+    const OPERATION: &str = "terminal_write";
+    // Refuse oversized base64 before allocating a decoded copy. The PTY queue
+    // applies the same 1 MiB bound to native callers and total pending bytes.
+    const MAX_ENCODED_INPUT: usize = 1_398_104;
+    if data.len() > MAX_ENCODED_INPUT {
+        return Err(SessionError::failed(
+            session_id,
+            OPERATION,
+            "terminal input exceeds the 1 MiB limit; paste smaller pieces",
+            None,
+        ));
+    }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&data)
+        .decode(data)
         .map_err(|error| SessionError {
             kind: SessionErrorKind::Failed,
-            session_id: session_id.clone(),
+            session_id: session_id.to_owned(),
             operation: OPERATION.to_owned(),
             message: format!("the input sent to `{session_id}` is not base64-encoded: {error}"),
             from: None,
         })?;
 
-    core.terminal_write(&session_id, &bytes)
+    core.terminal_write_pending(session_id, &bytes)
 }
 
 /// Tell a session's terminal how large its view is.
@@ -79,4 +149,20 @@ pub fn terminal_resize(
     rows: u16,
 ) -> Result<(), SessionError> {
     core.terminal_resize(&session_id, cols, rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_oversized_terminal_input_is_rejected_before_submission() {
+        let core = SessionCore::without_listener();
+        let malformed = submit_input(&core, "missing", "not valid base64!").unwrap_err();
+        assert!(malformed.message.contains("not base64-encoded"));
+        let oversized = submit_input(&core, "missing", &"A".repeat(1_398_108)).unwrap_err();
+        assert!(oversized.message.contains("1 MiB limit"));
+        let valid = submit_input(&core, "missing", "eA==").unwrap_err();
+        assert_eq!(valid.kind, SessionErrorKind::UnknownSession);
+    }
 }

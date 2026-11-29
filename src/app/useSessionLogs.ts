@@ -35,7 +35,9 @@ import {
   type LogStatusDto,
   type RunHistoryEntryDto,
 } from "../types/logs";
-import { isSessionErrorDto, RUN_RECORD_UPDATED, SESSION_STATE_CHANGED } from "../types/runtime";
+import { isSessionErrorDto } from "../types/runtime";
+import { watchSessionLogRefresh } from "../state/log-refresh";
+import { watchMainWindowVisible } from "./tauriWindowHost";
 import type { SessionView } from "../state/session-view";
 import { cleanupOutcome, previewLogStatus, previewRuns } from "../state/logs";
 import {
@@ -93,6 +95,7 @@ export interface CleanupState {
 export function useSessionLogs(
   session: SessionView,
   onNotice: (message: string) => void,
+  active = true,
 ): SessionLogs {
   const sessionId = session.config.id;
   const sessionRef = useRef(session);
@@ -109,9 +112,18 @@ export function useSessionLogs(
   const [plan, setPlan] = useState<CleanupReportDto | null>(null);
   const [busy, setBusy] = useState(false);
   const logActionBusyRef = useRef(false);
+  const cleanupBusyRef = useRef(false);
   const refreshAfterAction = useRef(false);
   const coordinator = useRef<LogActionCoordinator | null>(null);
   const readRef = useRef<() => void>(() => {});
+  const readsInFlight = useRef(0);
+  const pollingEnabled = useRef(false);
+  useEffect(() => {
+    pollingEnabled.current =
+      active &&
+      provenance === "live" &&
+      (session.runtime.status === "running" || session.runtime.status === "stopping");
+  }, [active, provenance, session.runtime.status]);
 
   // A read that resolves after the selection changed must not overwrite the
   // session the user is now looking at.
@@ -132,15 +144,16 @@ export function useSessionLogs(
     if (!mounted.current) return;
     // A lifecycle event can arrive while a mutation is pending. Let its
     // returned Session Core status land first, then read again if needed.
-    if (logActionBusyRef.current) {
+    if (logActionBusyRef.current || cleanupBusyRef.current) {
       refreshAfterAction.current = true;
       return;
     }
     const mine = ++generation.current;
+    readsInFlight.current += 1;
     Promise.all([invoke("get_log_info", { sessionId }), invoke("get_run_history", { sessionId })])
       .then(([info, history]) => {
         if (!mounted.current || mine !== generation.current) return;
-        if (!isLogStatusDto(info) || !isRunHistoryDto(history)) {
+        if (!isLogStatusDto(info) || info.sessionId !== sessionId || !isRunHistoryDto(history)) {
           // A payload the guards reject is a contract mismatch, not a session
           // fact. Falling back is right; falling back silently would hide the
           // mismatch, so it is said out loud as well.
@@ -159,6 +172,7 @@ export function useSessionLogs(
         if (mounted.current && mine === generation.current) fallBackToPreview();
       })
       .finally(() => {
+        readsInFlight.current -= 1;
         if (mounted.current && mine === generation.current) setLoading(false);
       });
   }, [fallBackToPreview, onNotice, sessionId]);
@@ -206,38 +220,52 @@ export function useSessionLogs(
     return () => {
       mounted.current = false;
       generation.current += 1;
+      logActionBusyRef.current = false;
+      cleanupBusyRef.current = false;
+      refreshAfterAction.current = false;
       currentCoordinator.dispose();
       if (coordinator.current === currentCoordinator) coordinator.current = null;
     };
   }, [onNotice, read, sessionId]);
 
-  // Run records and logging state arrive as events; the tab follows them while
-  // it is mounted, so a run ending shows up in the history without the user
-  // having to leave the tab and come back.
-  useEffect(() => {
-    const unlisteners: Array<() => void> = [];
-    let cancelled = false;
-    for (const name of [SESSION_STATE_CHANGED, RUN_RECORD_UPDATED]) {
-      listen<{ sessionId?: string }>(name, (event) => {
-        if (event.payload?.sessionId === sessionId) {
-          read();
-        }
-      })
-        .then((unlisten) => {
-          // A listener that resolves after the tab closed has to be undone.
-          if (cancelled) unlisten();
-          else unlisteners.push(unlisten);
-        })
-        .catch(() => {
-          // No host to listen to (a browser preview): the tab still reads on
-          // mount, it just does not follow updates.
-        });
+  // Status samples do not re-scan history and cannot overwrite a newer full
+  // read or log mutation. Hidden/inactive and preview panes issue no samples.
+  const readStatus = useCallback(async () => {
+    if (
+      !mounted.current ||
+      !pollingEnabled.current ||
+      logActionBusyRef.current ||
+      cleanupBusyRef.current ||
+      readsInFlight.current > 0
+    ) {
+      return;
     }
-    return () => {
-      cancelled = true;
-      for (const unlisten of unlisteners) unlisten();
-    };
-  }, [read, sessionId]);
+    const mine = generation.current;
+    const info: unknown = await invoke("get_log_info", { sessionId });
+    if (
+      mounted.current &&
+      pollingEnabled.current &&
+      mine === generation.current &&
+      isLogStatusDto(info) &&
+      info.sessionId === sessionId
+    ) {
+      setStatus(info);
+    }
+  }, [sessionId]);
+
+  useEffect(
+    () =>
+      watchSessionLogRefresh(
+        sessionId,
+        {
+          subscribe: (name, receive) => listen<unknown>(name, (event) => receive(event.payload)),
+          watchVisible: watchMainWindowVisible,
+        },
+        read,
+        readStatus,
+      ),
+    [read, readStatus, sessionId],
+  );
 
   const report = useCallback(
     (error: unknown, fallback: string) => {
@@ -269,6 +297,7 @@ export function useSessionLogs(
 
   const runLogAction = useCallback(
     (action: LogAction) => {
+      if (!mounted.current || cleanupBusyRef.current) return;
       if (provenance === "preview") {
         onNotice("预览数据 · 该会话未在后台注册，操作不会生效");
         return;
@@ -278,41 +307,55 @@ export function useSessionLogs(
     [onNotice, provenance],
   );
 
-  const previewCleanup = useCallback(() => {
-    if (provenance === "preview") {
-      onNotice("预览数据 · 该会话未在后台注册，无法清理日志");
-      return;
-    }
-    setBusy(true);
-    invoke("preview_log_cleanup", { sessionId })
-      .then((value: unknown) => {
-        if (!isCleanupReportDto(value)) {
-          onNotice("后端返回的清理计划无法识别");
-          return;
-        }
-        // The plan is a question, not a notice: it stays on screen until the
-        // user answers it.
-        setPlan(value);
-      })
-      .catch((error: unknown) => report(error, "无法读取清理计划"))
-      .finally(() => setBusy(false));
-  }, [onNotice, provenance, report, sessionId]);
-
-  const confirmCleanup = useCallback(() => {
-    setBusy(true);
-    invoke("cleanup_logs", { sessionId })
-      .then((value: unknown) => {
-        if (!isCleanupReportDto(value)) {
-          onNotice("后端返回的清理结果无法识别");
-          return;
-        }
-        setPlan(null);
-        onNotice(cleanupOutcome(value));
-        read();
-      })
-      .catch((error: unknown) => report(error, "清理日志失败"))
-      .finally(() => setBusy(false));
-  }, [onNotice, read, report, sessionId]);
+  const runCleanup = useCallback(
+    (preview: boolean) => {
+      if (!mounted.current || cleanupBusyRef.current || logActionBusyRef.current) return;
+      if (provenance === "preview") {
+        onNotice("预览数据 · 该会话未在后台注册，无法清理日志");
+        return;
+      }
+      if (!preview && plan === null) return;
+      cleanupBusyRef.current = true;
+      if (readsInFlight.current > 0) refreshAfterAction.current = true;
+      setBusy(true);
+      // Discard status/history reads made before cleanup. Events received while
+      // it runs are read again after its reply, rather than reviving deleted files.
+      const mine = ++generation.current;
+      const current = () => mounted.current && mine === generation.current;
+      invoke(preview ? "preview_log_cleanup" : "cleanup_logs", { sessionId })
+        .then((value: unknown) => {
+          if (!current()) return;
+          if (!isCleanupReportDto(value)) {
+            onNotice(preview ? "后端返回的清理计划无法识别" : "后端返回的清理结果无法识别");
+            return;
+          }
+          if (preview) {
+            setPlan(value);
+          } else {
+            setPlan(null);
+            onNotice(cleanupOutcome(value));
+            read();
+          }
+        })
+        .catch((error: unknown) => {
+          if (current()) {
+            report(error, preview ? "无法读取清理计划" : "清理日志失败");
+            // A failed sweep may still have removed some files.
+            if (!preview) read();
+          }
+        })
+        .finally(() => {
+          if (!current()) return;
+          cleanupBusyRef.current = false;
+          setBusy(false);
+          if (!preview || refreshAfterAction.current) {
+            refreshAfterAction.current = false;
+            readRef.current();
+          }
+        });
+    },
+    [onNotice, plan, provenance, read, report, sessionId],
+  );
 
   return {
     provenance,
@@ -320,7 +363,7 @@ export function useSessionLogs(
     runs,
     unreadable,
     loading,
-    logActionBusy,
+    logActionBusy: logActionBusy || busy,
     actions: {
       openFile: (runId?: string) => act("open_log_file", { runId: runId ?? null }),
       openFolder: (runId?: string) => act("open_log_folder", { runId: runId ?? null }),
@@ -336,10 +379,12 @@ export function useSessionLogs(
     },
     cleanup: {
       plan,
-      busy,
-      preview: previewCleanup,
-      confirm: confirmCleanup,
-      cancel: () => setPlan(null),
+      busy: busy || logActionBusy,
+      preview: () => runCleanup(true),
+      confirm: () => runCleanup(false),
+      cancel: () => {
+        if (!cleanupBusyRef.current) setPlan(null);
+      },
     },
   };
 }

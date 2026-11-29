@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useDialogFocus } from "../dialog/useDialogFocus";
 import type { EndTarget } from "../../types/confirm-end";
 import "../dialog/dialog.css";
 
@@ -23,16 +23,9 @@ export default function ConfirmEndDialog({
   onCancel,
   onConfirm,
 }: ConfirmEndDialogProps) {
-  const cancel = useRef<HTMLButtonElement>(null);
-  const dialog = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const previous = document.activeElement;
-    cancel.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-    };
-  }, []);
+  const dialog = useDialogFocus<HTMLDivElement>(".dialog__foot button", () => {
+    if (!busy) onCancel();
+  });
 
   return (
     <div className="dialog__backdrop" role="presentation">
@@ -43,26 +36,7 @@ export default function ConfirmEndDialog({
         aria-modal="true"
         aria-labelledby="confirm-end-title"
         aria-describedby="confirm-end-description"
-        onKeyDown={(event) => {
-          event.stopPropagation();
-          if (event.key === "Escape" && !busy) onCancel();
-          if (event.key !== "Tab") return;
-          const buttons =
-            dialog.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
-          if (!buttons?.length) {
-            event.preventDefault();
-            return;
-          }
-          const first = buttons[0];
-          const last = buttons[buttons.length - 1];
-          if (event.shiftKey && document.activeElement === first) {
-            event.preventDefault();
-            last.focus();
-          } else if (!event.shiftKey && document.activeElement === last) {
-            event.preventDefault();
-            first.focus();
-          }
-        }}
+        tabIndex={-1}
       >
         <header className="dialog__head">
           <h2 className="dialog__title" id="confirm-end-title">
@@ -76,7 +50,6 @@ export default function ConfirmEndDialog({
         {message && <p className="dialog__lead">{message}</p>}
         <footer className="dialog__foot">
           <button
-            ref={cancel}
             type="button"
             className="btn btn--secondary btn--sm"
             disabled={busy}

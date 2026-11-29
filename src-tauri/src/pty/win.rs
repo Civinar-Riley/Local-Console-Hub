@@ -11,7 +11,7 @@
 //! pseudoconsole exists: the pseudoconsole holds what it needs, and keeping the
 //! Hub's copies would hide EOF from a terminal that has ended. The Hub keeps
 //! exactly the two ends a terminal host needs — the input write end (what
-//! [`PtyBackend::write_input`] writes keystrokes into) and the output read end
+//! [`PtyBackend::enqueue_input`] queues keystrokes for) and the output read end
 //! (what the layer's reader thread renders from).
 //!
 //! ## The shell's tree, not just the shell
@@ -32,12 +32,12 @@
 use crate::process::tree::{fail_start_step, StartFailurePointForTest};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
@@ -74,7 +74,7 @@ pub fn require_backend(_operation: &'static str) -> Result<(), super::PtyError> 
 pub struct PtyBackend {
     pid: u32,
     con: ConHandle,
-    input: Mutex<File>,
+    input: super::input::InputWriter,
     child: ChildHandle,
     /// The ownership token for the shell's tree. Dropping it terminates
     /// whatever the shell left behind, so it outlives the shell by design: a
@@ -223,10 +223,12 @@ impl PtyBackend {
             ));
         }
 
+        let input = super::input::InputWriter::spawn(input_write.into_file(), pid)
+            .map_err(|error| format!("starting the terminal input writer: {error}"))?;
         let backend = PtyBackend {
             pid,
+            input,
             con,
-            input: Mutex::new(input_write.into_file()),
             child,
             job,
         };
@@ -246,14 +248,9 @@ impl PtyBackend {
         self.child.clone()
     }
 
-    /// Forward terminal input (keystrokes) into the pty.
-    pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
-        // Poisoning tolerance, same stance as the layer's `lock`: a panic on
-        // one path must not turn every later keystroke into a second panic.
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .write_all(bytes)
+    /// Queue terminal input without blocking the caller on the console pipe.
+    pub fn enqueue_input(&self, bytes: &[u8]) -> io::Result<super::PendingInput> {
+        self.input.enqueue(bytes)
     }
 
     /// Resize the pseudoconsole. New dimensions reach the shell with the next
@@ -282,13 +279,30 @@ impl PtyBackend {
     /// because the shell is in the job too, so there is one path rather than
     /// one per shape of ending (spec #59 decision 13).
     pub fn terminate(&self) -> Result<(), String> {
-        self.job.terminate()
+        let input = self.input.close();
+        // Even a cancellation failure must not skip termination of the tree.
+        self.job.terminate()?;
+        input.map_err(|error| format!("closing terminal input: {error}"))
+    }
+
+    /// Cancel any pending input, including a pipe write blocked by backpressure.
+    pub fn close_input(&self) -> io::Result<()> {
+        self.input.close()
     }
 
     /// Pids still assigned to the terminal's job, the shell included. An empty
     /// list means nothing of the terminal is left.
     pub fn tree_pids(&self) -> Result<Vec<u32>, String> {
         self.job.pids()
+    }
+}
+
+impl Drop for PtyBackend {
+    fn drop(&mut self) {
+        // Close/cancel before ClosePseudoConsole can run in field teardown.
+        // The writer owns only its pipe and queue, never this backend or job.
+        let _ = self.input.close();
+        let _ = self.job.terminate();
     }
 }
 

@@ -53,12 +53,11 @@ use std::time::Duration;
 /// hold, so it would fail for exactly the user this is for.
 pub const MUTEX_NAME: &str = r"Local\LocalConsoleHub.Instance.v1";
 
-/// The pipe a later invocation hands its request to.
+/// The base name of the pipe a later invocation hands its request to.
 ///
-/// Derived from [`MUTEX_NAME`] on purpose: the two objects answer two halves of
-/// one question — "is a Hub there" and "can I reach it" — and a name that
-/// drifted from the other would let a second Hub claim a slot whose channel it
-/// could not serve.
+/// Named pipes are machine-wide, unlike the `Local\` mutex. Windows appends
+/// the current Windows session id so a later launch reaches the Hub belonging
+/// to the same desktop, including during fast user switching.
 pub const PIPE_NAME: &str = r"\\.\pipe\LocalConsoleHub.Instance.v1";
 
 /// How long a later invocation waits for the running Hub to answer it.
@@ -140,10 +139,15 @@ impl HandOff {
 /// "no Hub" would start the duplicate this whole layer exists to prevent, and
 /// assuming "a Hub" would refuse to start at all.
 pub fn claim() -> Result<Role, InstanceError> {
-    match platform::claim(MUTEX_NAME, PIPE_NAME)? {
+    #[cfg(windows)]
+    let pipe_name = win::session_pipe_name()?;
+    #[cfg(not(windows))]
+    let pipe_name = PIPE_NAME.to_owned();
+
+    match platform::claim(MUTEX_NAME, &pipe_name)? {
         Some(primary) => Ok(Role::Primary(primary)),
         None => Ok(Role::HandOff(HandOff {
-            pipe_name: PIPE_NAME.to_owned(),
+            pipe_name,
             timeout: DELIVERY_TIMEOUT,
         })),
     }

@@ -118,7 +118,8 @@ pub struct Candidate {
     /// Whether the Hub confirmed this process is the configured program.
     pub verified: bool,
     /// Whether the arguments it was started with are the configured ones.
-    /// `None` when the configuration claims none.
+    /// `None` when the configuration claims none. Agreement alone does not
+    /// establish the directory used by a relative entry path.
     pub arguments_agree: Option<bool>,
     /// Why this one is uncertain, in the words the dialog shows.
     pub reason: String,
@@ -290,6 +291,10 @@ enum Arguments {
     Unclaimed,
     /// The process was started with the arguments the configuration names.
     Agree,
+    /// The text agrees, but a relative entry file needs a working directory
+    /// which the process reading did not establish. The user may still choose
+    /// this instance; it must not be associated automatically.
+    ContextUnknown,
     /// It was not — or the Hub could not read enough to say that it was.
     Disagree,
 }
@@ -354,6 +359,11 @@ fn is_batch_host(reading: &ProcessReading) -> bool {
 /// the same reason the image check is — a script with the same name in another
 /// directory is a different script.
 fn names_program(reading: &ProcessReading, program: &Path) -> bool {
+    // Only a batch script runs as an argument of cmd.exe. An executable path
+    // passed as ordinary data does not identify the process that received it.
+    if !crate::app::recommend::is_batch(program) || !is_batch_host(reading) {
+        return false;
+    }
     let Some(line) = reading.command_line.as_deref() else {
         return false;
     };
@@ -409,11 +419,41 @@ fn arguments(target: &Target, reading: &ProcessReading) -> Arguments {
     }) else {
         return Arguments::Disagree;
     };
-    if tokens[index + 1..] == target.args[..] {
-        Arguments::Agree
-    } else {
-        Arguments::Disagree
+    if tokens[index + 1..] != target.args[..] {
+        return Arguments::Disagree;
     }
+    if target.args.iter().any(|argument| relative_entry(argument)) {
+        Arguments::ContextUnknown
+    } else {
+        Arguments::Agree
+    }
+}
+
+/// The same relative script name can run a different application in another
+/// directory. An absolute entry remains sufficient for the existing match;
+/// ordinary flags and values are not treated as filesystem paths.
+fn relative_entry(argument: &str) -> bool {
+    if argument.starts_with('-') || argument.contains("://") {
+        return false;
+    }
+    let path = Path::new(argument);
+    let bytes = argument.as_bytes();
+    let drive_absolute = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'\\' | b'/'));
+    if path.is_absolute() || drive_absolute || argument.starts_with(r"\\") {
+        return false;
+    }
+    let script = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "py" | "pyw" | "js" | "mjs" | "cjs" | "ps1" | "bat" | "cmd"
+            )
+        });
+    script || argument.contains('\\') || (argument.contains('/') && !argument.starts_with('/'))
 }
 
 /// Split a command line the way a *start* splits the configured one.
@@ -450,7 +490,7 @@ fn classify(target: &Target, readings: &[ProcessReading]) -> Outside {
     // check again later. Anything less is a question rather than a decision.
     if unknown.is_empty() {
         if let [(reading, arguments)] = matched[..] {
-            if arguments != Arguments::Disagree {
+            if matches!(arguments, Arguments::Unclaimed | Arguments::Agree) {
                 if let Some(identity) = reading.identity() {
                     return Outside::Certain(ExternalInstance {
                         identity,
@@ -477,11 +517,14 @@ fn classify(target: &Target, readings: &[ProcessReading]) -> Outside {
             verified: true,
             arguments_agree: match arguments {
                 Arguments::Unclaimed => None,
-                Arguments::Agree => Some(true),
+                Arguments::Agree | Arguments::ContextUnknown => Some(true),
                 Arguments::Disagree => Some(false),
             },
             reason: if reading.created_at.is_none() {
                 "它是同一个程序，但 Hub 读不到它的创建时间，无法安全地记住这个实例".to_owned()
+            } else if *arguments == Arguments::ContextUnknown {
+                "启动参数含相对入口路径，Hub 无法确认这个进程的工作目录；请确认是否关联这个实例"
+                    .to_owned()
             } else if *arguments == Arguments::Disagree {
                 "它是同一个程序，但启动参数与配置不同".to_owned()
             } else {
@@ -552,8 +595,9 @@ fn reason_for(candidates: &[Candidate]) -> String {
         ));
     }
     if parts.is_empty() {
-        // Unreachable: the caller only asks when there is something to ask
-        // about. A reason is still owed rather than an empty sentence.
+        if let [candidate] = candidates {
+            return candidate.reason.clone();
+        }
         return "Hub 无法确认正在运行的是不是这条配置的应用。".to_owned();
     }
     format!("{}。", parts.join("；"))
@@ -683,12 +727,52 @@ mod tests {
         let readings = [reading(
             42,
             Some("C:\\Tools\\python.exe"),
-            Some("\"C:\\Tools\\python.exe\" main.py"),
+            Some("\"C:\\Tools\\python.exe\" C:\\App\\main.py"),
         )];
 
-        let found = classify(&target("C:\\Tools\\python.exe", &["main.py"]), &readings);
+        let found = classify(
+            &target("C:\\Tools\\python.exe", &["C:\\App\\main.py"]),
+            &readings,
+        );
 
         assert_eq!(certain(&found).identity.pid(), 42);
+    }
+
+    #[test]
+    fn a_relative_script_requires_a_choice_without_disabling_explicit_association() {
+        // Both D:\\Apps\\A and D:\\Apps\\B can produce this exact reading.
+        // The executable and argv do not establish the working directory.
+        let readings = [reading(
+            42,
+            Some(r"C:\Tools\node.exe"),
+            Some(r"C:\Tools\node.exe server.js --port 8000"),
+        )];
+        let found = classify(
+            &target(r"C:\Tools\node.exe", &["server.js", "--port", "8000"]),
+            &readings,
+        );
+        let choice = ambiguous(&found);
+        assert_eq!(choice.candidates.len(), 1);
+        assert_eq!(choice.candidates[0].arguments_agree, Some(true));
+        assert!(choice.candidates[0].reason.contains("工作目录"));
+        assert!(choice.reason.contains("工作目录"));
+        assert!(
+            choice.candidates[0].associable(),
+            "the user can still choose this instance"
+        );
+    }
+
+    #[test]
+    fn absolute_entry_paths_preserve_automatic_association() {
+        for entry in [r"D:\Apps\A\server.js", "D:/Apps/A/server.js"] {
+            let line = format!(r"C:\Tools\node.exe {entry} --port 8000");
+            let readings = [reading(42, Some(r"C:\Tools\node.exe"), Some(&line))];
+            let found = classify(
+                &target(r"C:\Tools\node.exe", &[entry, "--port", "8000"]),
+                &readings,
+            );
+            assert_eq!(certain(&found).identity.pid(), 42);
+        }
     }
 
     /// The same file name somewhere else is a different program. This is the
@@ -704,6 +788,19 @@ mod tests {
         let found = classify(&target("C:\\Tools\\python.exe", &["main.py"]), &readings);
 
         assert_eq!(found, Outside::None);
+    }
+
+    #[test]
+    fn an_executable_passed_as_an_argument_does_not_override_a_different_image() {
+        let readings = [reading(
+            42,
+            Some(r"D:\Other\python.exe"),
+            Some(r"D:\Other\python.exe -c pass C:\Tools\python.exe"),
+        )];
+        assert_eq!(
+            classify(&target(r"C:\Tools\python.exe", &[]), &readings),
+            Outside::None
+        );
     }
 
     /// Two instances of the same program is a question, not a choice the Hub
@@ -952,11 +1049,14 @@ mod tests {
             reading(
                 8,
                 Some("D:\\ComfyUI\\python.exe"),
-                Some("python.exe main.py"),
+                Some("python.exe D:\\ComfyUI\\main.py"),
             ),
         ];
 
-        let found = classify(&target("D:\\ComfyUI\\python.exe", &["main.py"]), &readings);
+        let found = classify(
+            &target("D:\\ComfyUI\\python.exe", &["D:\\ComfyUI\\main.py"]),
+            &readings,
+        );
 
         assert_eq!(certain(&found).identity.pid(), 8);
     }
@@ -1184,6 +1284,46 @@ pub(crate) mod native_tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn a_real_relative_entry_in_another_directory_is_not_automatically_associated() {
+        let fixture = Fixture::new("relative-context");
+        std::fs::copy(
+            std::env::var_os("ComSpec").expect("Windows names its command interpreter"),
+            &fixture.0,
+        )
+        .unwrap();
+        let root = fixture.0.parent().unwrap();
+        let directory_a = root.join("A");
+        let directory_b = root.join("B");
+        std::fs::create_dir_all(&directory_a).unwrap();
+        std::fs::create_dir_all(&directory_b).unwrap();
+        for directory in [&directory_a, &directory_b] {
+            std::fs::write(
+                directory.join("entry.cmd"),
+                "@echo off\r\n:again\r\ngoto again\r\n",
+            )
+            .unwrap();
+        }
+        let child = start_listed(&fixture.program_name(), || {
+            Command::new(&fixture.0)
+                .args(["/d", "/c", "entry.cmd"])
+                .current_dir(&directory_b)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        });
+        let mut config = fixture.config_for(format!("\"{}\" /d /c entry.cmd", fixture.0.display()));
+        config.cwd = Some(directory_a);
+        let found = find(&config);
+        let Outside::Ambiguous(choice) = found else {
+            panic!("relative context must be a choice, got {found:?}");
+        };
+        assert!(choice.candidates.iter().any(|candidate| {
+            candidate.pid == child.pid() && candidate.reason.contains("工作目录")
+        }));
     }
 
     /// The reliable case of H11: the application really is running, and the Hub

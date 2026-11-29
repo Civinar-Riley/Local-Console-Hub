@@ -230,6 +230,8 @@ fn deserialization_error_field(
         ("close_impact", FieldShape::OptionalString),
         ("shell", FieldShape::OptionalString),
         ("initial_command", FieldShape::OptionalString),
+        ("display", FieldShape::OptionalDisplay),
+        ("lifecycle", FieldShape::OptionalLifecycle),
         ("logging", FieldShape::OptionalMapping),
     ] {
         let Some(value) = fields.get(serde_yaml::Value::String(name.to_owned())) else {
@@ -284,6 +286,8 @@ fn unknown_session_field_path(entry: &serde_yaml::Value) -> Option<String> {
                 | "close_impact"
                 | "shell"
                 | "initial_command"
+                | "display"
+                | "lifecycle"
         ) {
             return Some(name.to_owned());
         }
@@ -453,6 +457,8 @@ enum FieldShape {
     OptionalString,
     OptionalPort,
     OptionalMapping,
+    OptionalDisplay,
+    OptionalLifecycle,
     OptionalLogMode,
     OptionalLogSource,
 }
@@ -468,6 +474,14 @@ impl FieldShape {
                     || value.as_u64().is_some_and(|port| port <= u16::MAX as u64)
             }
             FieldShape::OptionalMapping => matches!(value, Value::Null | Value::Mapping(_)),
+            FieldShape::OptionalDisplay => {
+                matches!(value, Value::Null)
+                    || matches!(value.as_str(), Some("internal" | "window"))
+            }
+            FieldShape::OptionalLifecycle => {
+                matches!(value, Value::Null)
+                    || matches!(value.as_str(), Some("managed" | "independent"))
+            }
             FieldShape::OptionalLogMode => {
                 matches!(value, Value::Null)
                     || matches!(
@@ -908,6 +922,30 @@ mod tests {
         assert_eq!(loaded.errors.len(), 1);
         assert_eq!(loaded.errors[0].field.as_deref(), Some("command"));
         assert!(loaded.errors[0].message.contains("command"));
+    }
+
+    #[test]
+    fn invalid_display_and_lifecycle_name_the_field_to_repair() {
+        for field in ["display", "lifecycle"] {
+            let entry = session_yaml("bad", "service", &format!("command: run\n{field}: typo"));
+            let loaded = load_from_str(&config(&[entry]));
+
+            assert_eq!(loaded.errors.len(), 1);
+            assert_eq!(loaded.errors[0].field.as_deref(), Some(field));
+        }
+    }
+
+    #[test]
+    fn valid_display_and_lifecycle_do_not_hide_an_unknown_field() {
+        let entry = session_yaml(
+            "bad",
+            "service",
+            "command: run\ndisplay: window\nlifecycle: independent\nprot: 8000",
+        );
+        let loaded = load_from_str(&config(&[entry]));
+
+        assert_eq!(loaded.errors.len(), 1);
+        assert_eq!(loaded.errors[0].field.as_deref(), Some("prot"));
     }
 
     #[test]

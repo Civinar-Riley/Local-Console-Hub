@@ -19,11 +19,10 @@
 //! ## What protects the channel
 //!
 //! Both objects are created with `lpSecurityAttributes = NULL`, which gives
-//! them the **creator's default DACL** — the Hub's own user, SYSTEM and
-//! Administrators — and both live in the `Local\` namespace, which is this
-//! Windows session rather than the whole machine. Another user on the same
-//! machine therefore cannot open the pipe and ask the Hub for anything, and
-//! `PIPE_REJECT_REMOTE_CLIENTS` closes the remote half of the same question.
+//! them the **creator's default DACL**. The mutex lives in the `Local\`
+//! namespace, which scopes the claim to this Windows session. Named pipes are
+//! machine-wide, so the pipe name explicitly includes the same Windows session
+//! id. `PIPE_REJECT_REMOTE_CLIENTS` rejects clients from other machines.
 //!
 //! That boundary is deliberate rather than incidental: this surface exists to
 //! be extended (#62's temporary terminal would ask the Hub to open a shell), and
@@ -66,6 +65,28 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, Sleep};
 
 use super::protocol::{self, FrameError, Request, Response};
 use super::{InstanceError, RequestHandler};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+}
+
+pub(super) fn session_pipe_name() -> Result<String, InstanceError> {
+    let mut session_id = 0;
+    // SAFETY: the current process id is valid and session_id is a writable
+    // output value for the duration of the call. No handle is retained.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) } == 0 {
+        return Err(InstanceError::Unavailable(format!(
+            "无法确认当前 Windows 登录会话（{}）。本次启动已停止，请稍后重试。",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(pipe_name_for_session(super::PIPE_NAME, session_id))
+}
+
+fn pipe_name_for_session(base: &str, session_id: u32) -> String {
+    format!("{base}.session-{session_id}")
+}
 
 /// How long, after a connection, the Hub waits for the whole request frame.
 ///
@@ -613,6 +634,53 @@ mod tests {
             pipe_name: pipe.to_owned(),
             timeout,
         }
+    }
+
+    #[test]
+    fn different_windows_session_names_route_to_their_own_hubs() {
+        let (mutex_a, base) = names("session-routing");
+        let (mutex_b, _) = names("session-routing-other");
+        let pipe_a = pipe_name_for_session(&base, 1);
+        let pipe_b = pipe_name_for_session(&base, 2);
+        assert_ne!(pipe_a, pipe_b);
+        assert_eq!(pipe_name_for_session(&base, 1), pipe_a);
+        assert!(session_pipe_name()
+            .expect("the current process has a Windows session")
+            .starts_with(&format!("{}.session-", super::super::PIPE_NAME)));
+
+        let (seen_a, receiver_a) = mpsc::channel();
+        let (seen_b, receiver_b) = mpsc::channel();
+        claim(&mutex_a, &pipe_a)
+            .expect("first session claim")
+            .expect("first session owns its slot")
+            .serve(Arc::new(Recorder {
+                seen: seen_a,
+                answer: Response::delivered(),
+            }));
+        claim(&mutex_b, &pipe_b)
+            .expect("second session claim")
+            .expect("second session owns its slot")
+            .serve(Arc::new(Recorder {
+                seen: seen_b,
+                answer: Response::delivered(),
+            }));
+
+        let request_a = Request::Open;
+        let request_b = Request::NewTerminal { directory: None };
+        launch_at(&pipe_a, TEST_DELIVERY_TIMEOUT)
+            .deliver(request_a.clone())
+            .expect("first session receives its launch");
+        launch_at(&pipe_b, TEST_DELIVERY_TIMEOUT)
+            .deliver(request_b.clone())
+            .expect("second session receives its launch");
+        assert_eq!(
+            receiver_a.recv_timeout(TEST_DELIVERY_TIMEOUT),
+            Ok(request_a)
+        );
+        assert_eq!(
+            receiver_b.recv_timeout(TEST_DELIVERY_TIMEOUT),
+            Ok(request_b)
+        );
     }
 
     /// The first claim owns the slot; the second is told a Hub is already there.

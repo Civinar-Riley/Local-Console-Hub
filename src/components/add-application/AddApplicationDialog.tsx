@@ -16,6 +16,7 @@ import type {
   NewApplicationFormDto,
   SessionConfigDto,
 } from "../../types/config";
+import { useDialogFocus } from "../dialog/useDialogFocus";
 import "../dialog/dialog.css";
 
 /**
@@ -331,6 +332,9 @@ export default function AddApplicationDialog({
   const [advisedFor, setAdvisedFor] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<FormErrorDto | null>(null);
+  const dialog = useDialogFocus<HTMLFormElement>("input", () => {
+    if (!submitting) onClose();
+  });
 
   useEffect(() => {
     if (!dirty.current.has("url")) {
@@ -394,17 +398,6 @@ export default function AddApplicationDialog({
       if (generation === request.current) setPicking(false);
     }
   };
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      // A save in flight is the one moment the form may not go away: its
-      // refusal is answered on this component, and closing now would drop the
-      // message the user needs (story 31).
-      if (event.key === "Escape" && !submitting) onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, submitting]);
 
   /**
    * Ask about the launch method as the user writes it (#66).
@@ -515,6 +508,8 @@ export default function AddApplicationDialog({
   return (
     <div className="dialog__backdrop" role="presentation">
       <form
+        ref={dialog}
+        tabIndex={-1}
         className="dialog"
         role="dialog"
         aria-modal="true"
@@ -550,7 +545,6 @@ export default function AddApplicationDialog({
             <input
               className="dialog__input"
               value={name}
-              autoFocus
               onChange={(event) => {
                 dirty.current.add("name");
                 setName(event.target.value);

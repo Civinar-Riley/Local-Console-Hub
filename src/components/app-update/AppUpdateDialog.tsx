@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useDialogFocus } from "../dialog/useDialogFocus";
 import type { AppUpdate } from "../../app/useAppUpdate";
 import "../dialog/dialog.css";
 import "./AppUpdateDialog.css";
@@ -16,23 +16,16 @@ export default function AppUpdateDialog({
   update,
   onClose,
 }: AppUpdateDialogProps) {
-  const dialog = useRef<HTMLDivElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
   const { phase, release, progress, error } = update;
   const installing = phase === "installing";
+  const dialog = useDialogFocus<HTMLDivElement>(".dialog__foot button", () => {
+    if (!installing) onClose();
+  });
   const busy = phase === "checking" || phase === "downloading" || installing;
   const percent =
     progress.total !== null && progress.total > 0
       ? Math.min(100, Math.floor((progress.downloaded / progress.total) * 100))
       : undefined;
-
-  useEffect(() => {
-    const previous = document.activeElement;
-    close.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-    };
-  }, []);
 
   return (
     <div className="dialog__backdrop" role="presentation">
@@ -44,26 +37,7 @@ export default function AppUpdateDialog({
         aria-labelledby="app-update-title"
         aria-describedby="app-update-description"
         aria-busy={busy}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !installing) onClose();
-          if (event.key !== "Tab") return;
-          const buttons = dialog.current?.querySelectorAll<HTMLButtonElement>(
-            "button:not(:disabled), a[href]",
-          );
-          if (!buttons?.length) {
-            event.preventDefault();
-            return;
-          }
-          const first = buttons[0];
-          const last = buttons[buttons.length - 1];
-          if (event.shiftKey && document.activeElement === first) {
-            event.preventDefault();
-            last.focus();
-          } else if (!event.shiftKey && document.activeElement === last) {
-            event.preventDefault();
-            first.focus();
-          }
-        }}
+        tabIndex={-1}
       >
         <header className="dialog__head">
           <h2 className="dialog__title" id="app-update-title">
@@ -121,7 +95,6 @@ export default function AppUpdateDialog({
         </div>
         <footer className="dialog__foot">
           <button
-            ref={close}
             type="button"
             className="btn btn--secondary btn--sm"
             disabled={installing}
@@ -129,6 +102,16 @@ export default function AppUpdateDialog({
           >
             {phase === "downloaded" ? "稍后安装" : "关闭"}
           </button>
+          {(phase === "available" || phase === "downloaded") && (
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              disabled={!connected}
+              onClick={() => void update.check()}
+            >
+              重新检查
+            </button>
+          )}
           {(phase === "idle" || phase === "current" || phase === "checking") && (
             <button
               type="button"

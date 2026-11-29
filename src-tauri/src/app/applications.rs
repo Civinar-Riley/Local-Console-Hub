@@ -193,13 +193,12 @@ pub fn update_application(
     let config = validate_entry(position + 1, &raw)
         .map_err(|error| FormError::new(error.field.as_deref(), error.message))?;
 
-    let previous = core
-        .update_config(session_id, config.clone())
+    core.update_config(session_id, config.clone())
         .map_err(|error| FormError::new(None, error.message))?;
 
     if let Err(error) = update_saved_session(config_file, session_id, &raw) {
         let mut message = error.message(config_file);
-        if core.update_config(session_id, previous.config).is_err() {
+        if core.update_config(session_id, entry.config).is_err() {
             message.push_str("；列表中的配置未能恢复，请重试或重启应用");
         }
         return Err(FormError::new(None, message));
@@ -816,6 +815,35 @@ sessions:
             "App",
             "the row keeps the configuration it had"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_file_replace_restores_the_previous_application_configuration() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let config = TempConfig::with(None);
+        let core = SessionCore::without_listener();
+        let added = add_application(&core, Some(config.path()), form("App")).unwrap();
+        let previous = core.session_config(&added.config.id).unwrap();
+        let before = config.read();
+        // Reads still succeed; replacing the existing file is refused by
+        // Windows while this handle does not grant FILE_SHARE_DELETE.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(config.path())
+            .unwrap();
+        let mut edited = form("Changed App");
+        edited.command = "cmd.exe /d /c echo changed".to_owned();
+        edited.port = Some(8189);
+        let error = update_application(&core, Some(config.path()), &added.config.id, edited)
+            .expect_err("the existing file cannot be replaced");
+        drop(held);
+
+        assert!(!error.message.is_empty());
+        assert_eq!(config.read(), before);
+        assert_eq!(core.session_config(&added.config.id), Some(previous));
     }
 
     /// A live run was started from the configuration being edited; the edit is
