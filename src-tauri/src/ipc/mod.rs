@@ -35,6 +35,7 @@ pub mod logs;
 pub mod resources;
 pub mod session;
 pub mod terminal;
+pub mod ui_preferences;
 
 use serde::Serialize;
 

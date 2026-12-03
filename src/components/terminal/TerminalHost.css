@@ -66,6 +66,39 @@
   cursor: default;
 }
 
+.terminal-host__rule-navigation {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+
+.terminal-host__rule-count {
+  color: var(--muted-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.terminal-host__rule-notice {
+  flex: none;
+  margin: 0;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--muted-fg);
+  font-size: 10px;
+}
+
+/* Bottom-layer decorations leave ANSI foreground and native selection intact. */
+.terminal-host__rule-mark {
+  pointer-events: none;
+  box-shadow: inset 0 -1px rgba(197, 204, 214, 0.35);
+}
+
+.terminal-host__rule-mark--active {
+  box-shadow: inset 0 -2px #c5ccd6;
+}
+
 .terminal-host__search {
   position: absolute;
   top: calc(100% + 6px);

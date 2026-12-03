@@ -1,0 +1,145 @@
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { createDefaultUiPreferences, effectiveHighlightRules } from "../state/highlight-rules";
+import type { HighlightSessionOverrides, UiPreferences } from "../types/ui-preferences";
+import {
+  copyOverrides,
+  isUiPreferences,
+  preferencesError,
+  validateRulesDraft,
+  type HighlightRulesSaveOutcome,
+  type HighlightRulesTarget,
+} from "../components/highlight-rules/preferences";
+
+interface UiPreferencesHost {
+  read: () => Promise<unknown>;
+  save: (preferences: UiPreferences) => Promise<unknown>;
+}
+
+interface PreferencesSnapshot {
+  preferences: UiPreferences;
+  temporarySessions: Record<string, HighlightSessionOverrides>;
+  loaded: boolean;
+  loading: boolean;
+  readError: string | null;
+  saving: number;
+}
+
+const preferencesHost: UiPreferencesHost = {
+  read: () => invoke<unknown>("get_ui_preferences"),
+  save: (preferences) => invoke<unknown>("save_ui_preferences", { preferences }),
+};
+
+/** One store per App. Full-document IPC saves are serialized and merged at execution time. */
+export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHost) {
+  let snapshot: PreferencesSnapshot = {
+    preferences: createDefaultUiPreferences(),
+    temporarySessions: {},
+    loaded: false,
+    loading: false,
+    readError: null,
+    saving: 0,
+  };
+  let readRequest = 0;
+  let writes: Promise<unknown> = Promise.resolve();
+  const listeners = new Set<() => void>();
+  const update = (patch: Partial<PreferencesSnapshot>) => {
+    snapshot = { ...snapshot, ...patch };
+    for (const listener of listeners) listener();
+  };
+
+  const reload = async () => {
+    if (snapshot.saving > 0) return;
+    const request = ++readRequest;
+    update({ loading: true });
+    try {
+      const raw = await host.read();
+      if (request !== readRequest) return;
+      if (!isUiPreferences(raw)) throw new Error("高亮偏好返回格式无效，尚未读取已保存规则。");
+      update({ preferences: raw, loaded: true, loading: false, readError: null });
+    } catch (error) {
+      if (request !== readRequest) return;
+      update({ loading: false, readError: preferencesError(error, "无法读取高亮偏好。") });
+    }
+  };
+
+  const save = (
+    openedTarget: HighlightRulesTarget,
+    editedDraft: HighlightSessionOverrides,
+  ): Promise<HighlightRulesSaveOutcome> => {
+    const validation = validateRulesDraft(editedDraft);
+    if (validation !== null) return Promise.resolve({ ok: false, message: validation });
+    // Neither subsequent typing nor a changed selection can alter a queued request.
+    const target = { ...openedTarget };
+    const draft = copyOverrides(editedDraft);
+    if (target.scope === "session" && target.temporary) {
+      update({ temporarySessions: { ...snapshot.temporarySessions, [target.sessionId]: draft } });
+      return Promise.resolve({ ok: true, persistence: "memory" });
+    }
+    if (!snapshot.loaded || snapshot.loading || snapshot.readError !== null) {
+      return Promise.resolve({
+        ok: false,
+        message: snapshot.readError ?? "尚未读取已保存规则，请先重试读取。",
+      });
+    }
+    ++readRequest;
+    update({ saving: snapshot.saving + 1 });
+    const operation = writes.then(async (): Promise<HighlightRulesSaveOutcome> => {
+      const preferences: UiPreferences = target.scope === "global"
+        ? { ...snapshot.preferences, rules: draft.rules }
+        : {
+            ...snapshot.preferences,
+            sessions: { ...snapshot.preferences.sessions, [target.sessionId]: draft },
+          };
+      try {
+        const raw = await host.save(preferences);
+        if (!isUiPreferences(raw)) throw new Error("保存回复格式无效，尚未确认规则已保存。");
+        const temporarySessions = { ...snapshot.temporarySessions };
+        // A newer in-memory edit must not be cleared by an older disk reply.
+        if (target.scope === "session" &&
+          JSON.stringify(temporarySessions[target.sessionId]) === JSON.stringify(draft)) {
+          delete temporarySessions[target.sessionId];
+        }
+        update({ preferences: raw, temporarySessions });
+        return { ok: true, persistence: "disk" };
+      } catch (error) {
+        return { ok: false, message: preferencesError(error, "无法保存高亮偏好；草稿仍在。") };
+      } finally {
+        update({ saving: snapshot.saving - 1 });
+      }
+    });
+    writes = operation;
+    return operation;
+  };
+
+  const overridesFor = (sessionId: string) =>
+    snapshot.temporarySessions[sessionId] ?? snapshot.preferences.sessions[sessionId];
+
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getSnapshot: () => snapshot,
+    reload,
+    cancelRead: () => { ++readRequest; },
+    save,
+    draftFor(target: HighlightRulesTarget): HighlightSessionOverrides {
+      return target.scope === "global"
+        ? copyOverrides({ disabledGlobalRuleIds: [], rules: snapshot.preferences.rules })
+        : copyOverrides(overridesFor(target.sessionId));
+    },
+    rulesFor: (sessionId: string) =>
+      effectiveHighlightRules(snapshot.preferences, sessionId, overridesFor(sessionId)),
+  };
+}
+
+export function useUiPreferences() {
+  const [store] = useState(() => createUiPreferencesStore());
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  useEffect(() => {
+    void store.reload();
+    return store.cancelRead;
+  }, [store]);
+  return { ...snapshot, reload: store.reload, save: store.save, draftFor: store.draftFor, rulesFor: store.rulesFor };
+}

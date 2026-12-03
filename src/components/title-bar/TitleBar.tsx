@@ -16,6 +16,7 @@ export interface TitleBarProps {
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onOpenUpdates: () => void;
+  onOpenHighlightRules?: () => void;
   /** Where a window control that the OS refused is reported. */
   onNotice?: (message: string) => void;
 }
@@ -45,6 +46,7 @@ export default function TitleBar({
   drawerOpen,
   onToggleDrawer,
   onOpenUpdates,
+  onOpenHighlightRules,
   onNotice,
 }: TitleBarProps) {
   return (
@@ -75,6 +77,15 @@ export default function TitleBar({
       >
         <RefreshCw size={15} />
       </button>
+      {onOpenHighlightRules && (
+        <button
+          type="button"
+          className="btn btn--ghost btn--sm"
+          onClick={onOpenHighlightRules}
+        >
+          高亮规则
+        </button>
+      )}
       <WindowControls onNotice={onNotice} />
     </header>
   );

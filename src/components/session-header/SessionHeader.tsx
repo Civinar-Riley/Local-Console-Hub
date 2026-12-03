@@ -33,6 +33,7 @@ export interface SessionHeaderProps {
   onAction: (action: SessionAction) => void;
   closing: boolean;
   pendingAction: SessionLifecycleAction | null;
+  onOpenHighlightRules?: () => void;
 }
 
 /** Selected-session header: identity, state, close impact, metadata, actions. */
@@ -45,6 +46,7 @@ export default function SessionHeader({
   onAction,
   closing,
   pendingAction,
+  onOpenHighlightRules,
 }: SessionHeaderProps) {
   const actions = availableActions(config, runtime);
   const callout = headerCallout(config, runtime);
@@ -152,6 +154,15 @@ export default function SessionHeader({
             >
               <FolderOpen size={14} />
               目录
+            </button>
+          )}
+          {onOpenHighlightRules && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              onClick={onOpenHighlightRules}
+            >
+              此应用高亮规则
             </button>
           )}
           {actions.edit && (

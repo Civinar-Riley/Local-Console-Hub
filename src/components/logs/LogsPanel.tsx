@@ -19,6 +19,7 @@ import {
 import type { SessionView } from "../../state/session-view";
 import { isPresent } from "../../types/runtime";
 import type { RunHistoryEntryDto } from "../../types/logs";
+import type { HighlightRule } from "../../types/ui-preferences";
 import { useSessionLogs } from "../../app/useSessionLogs";
 import "./LogsPanel.css";
 
@@ -28,6 +29,7 @@ export interface LogsPanelProps {
   onNotice: (message: string) => void;
   /** False while the workspace is showing the ports page. */
   active?: boolean;
+  highlightRules?: readonly HighlightRule[];
 }
 
 /**
@@ -51,7 +53,7 @@ export interface LogsPanelProps {
  * and the rows read their file actions from `fileActions` (D-022): a file that
  * is gone loses 打开日志 and 复制路径 in both places, and keeps 打开目录 in both.
  */
-export default function LogsPanel({ session, onNotice, active = true }: LogsPanelProps) {
+export default function LogsPanel({ session, onNotice, active = true, highlightRules }: LogsPanelProps) {
   const logs = useSessionLogs(session, onNotice, active);
   const { status, provenance, actions, cleanup, logActionBusy } = logs;
   const availability = logActionAvailability(status, session.runtime.status);
@@ -192,6 +194,7 @@ export default function LogsPanel({ session, onNotice, active = true }: LogsPane
           runId={viewing.runId}
           label={viewing.label}
           active={active && viewing.current}
+          highlightRules={highlightRules}
           onClose={() => setViewing(null)}
         />
       )}

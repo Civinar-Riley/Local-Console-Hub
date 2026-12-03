@@ -20,6 +20,7 @@ pub mod form;
 pub mod launch;
 pub mod recommend;
 pub mod terminals;
+pub mod ui_preferences;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -58,8 +59,15 @@ use crate::tray::TraySink;
 /// with the core and cannot be reopened afterwards. `TraySink` therefore looks
 /// the core up through the app handle when an event arrives, and events cannot
 /// arrive before `manage`, because registration publishes none.
-pub fn bootstrap<R: Runtime>(app: AppHandle<R>) -> (SessionCore, ConfigReportDto) {
+pub fn bootstrap<R: Runtime>(
+    app: AppHandle<R>,
+) -> (
+    SessionCore,
+    ConfigReportDto,
+    ui_preferences::UiPreferencesState,
+) {
     let paths = AppPaths::from_env();
+    let ui_preferences = ui_preferences::UiPreferencesState::new(paths.as_ref());
     let sink = Arc::new(FanoutSink::new(vec![
         Arc::new(TauriSink::new(app.clone())) as Arc<dyn EventSink>,
         Arc::new(TraySink::new(app)),
@@ -72,7 +80,7 @@ pub fn bootstrap<R: Runtime>(app: AppHandle<R>) -> (SessionCore, ConfigReportDto
         &core,
         paths.as_ref().map(|paths| paths.config_file.as_path()),
     );
-    (core, report)
+    (core, report, ui_preferences)
 }
 
 /// Register valid sessions from the user's config file and retain its report

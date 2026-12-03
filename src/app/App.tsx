@@ -4,6 +4,9 @@ import { listen } from "@tauri-apps/api/event";
 import TitleBar from "../components/title-bar/TitleBar";
 import AppUpdateDialog from "../components/app-update/AppUpdateDialog";
 import { useAppUpdate } from "./useAppUpdate";
+import { useUiPreferences } from "./useUiPreferences";
+import HighlightRulesDialog from "../components/highlight-rules/HighlightRulesDialog";
+import type { HighlightRulesTarget } from "../components/highlight-rules/preferences";
 import Sidebar from "../components/sidebar/Sidebar";
 import SessionHeader from "../components/session-header/SessionHeader";
 import WorkspaceTabs from "../components/workspace/WorkspaceTabs";
@@ -41,6 +44,7 @@ import {
   describeOccupants,
 } from "../state/port-occupancy";
 import { DEFAULT_SELECTED_SESSION_ID, FIXTURE_GROUPS, FIXTURE_SESSIONS } from "../state/fixtures";
+import { effectiveHighlightRules } from "../state/highlight-rules";
 import { LIVE_GROUPS } from "../state/session-view";
 import type { WorkspaceTab } from "../state/view";
 import type { ListenerRowDto } from "../types/listen";
@@ -81,6 +85,8 @@ const CLOCK_TICK_MS = 5000;
 export default function App() {
   const connection = useBackendPing();
   const appUpdate = useAppUpdate();
+  const uiPreferences = useUiPreferences();
+  const [highlightRulesTarget, setHighlightRulesTarget] = useState<HighlightRulesTarget | null>(null);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const registry = useSessionRegistry(connection);
   // The form's own read-only question (#66), kept apart from the session
@@ -268,6 +274,13 @@ export default function App() {
   // show. `selectedId` keeps whatever the user last chose, so a session that
   // comes back is still selected.
   const selected = sessions.find((session) => session.config.id === selectedId) ?? sessions[0];
+  const selectedHighlightSessionId = selected?.config.id;
+  const { preferences: uiPreferenceData, temporarySessions } = uiPreferences;
+  const highlightRules = useMemo(() => {
+    if (selectedHighlightSessionId === undefined) return [];
+    const overrides = temporarySessions[selectedHighlightSessionId] ?? uiPreferenceData.sessions[selectedHighlightSessionId];
+    return effectiveHighlightRules(uiPreferenceData, selectedHighlightSessionId, overrides);
+  }, [selectedHighlightSessionId, uiPreferenceData, temporarySessions]);
   const counts = useMemo(() => liveCounts(sessions), [sessions]);
   const diagnosticSessionCount = registry.configReport?.sessions.length ?? sessions.length;
   // The registry's action error speaks until something newer happens: an
@@ -280,7 +293,9 @@ export default function App() {
       ? registry.error
       : registry.loading && !registry.initializationError
         ? "正在同步会话…"
-        : notice;
+        : notice ?? (uiPreferences.readError === null
+          ? null
+          : `高亮偏好读取失败：${uiPreferences.readError}`);
 
   /** Preview mode: actions render from the real lifecycle rules but perform
    * nothing, because there is no run behind them to act on. */
@@ -654,7 +669,17 @@ export default function App() {
           const result = await registry.saveTerminal(saveTerminalTarget.id, form);
           if (result.ok) {
             setSaveTerminalTarget(null);
-            setNotice(`已保存「${form.name}」，下次打开 Hub 仍然可用`);
+            const target: HighlightRulesTarget = {
+              scope: "session", sessionId: saveTerminalTarget.id, name: form.name, temporary: false,
+            };
+            if (uiPreferences.temporarySessions[saveTerminalTarget.id] !== undefined) {
+              const rulesResult = await uiPreferences.save(target, uiPreferences.draftFor(target));
+              setNotice(rulesResult.ok
+                ? `已保存「${form.name}」及高亮规则，下次打开 Hub 仍然可用`
+                : `已保存「${form.name}」的启动配置；高亮规则仍仅本次有效：${rulesResult.message}`);
+            } else {
+              setNotice(`已保存「${form.name}」，下次打开 Hub 仍然可用`);
+            }
           }
           return result;
         }}
@@ -688,6 +713,7 @@ export default function App() {
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((open) => !open)}
         onOpenUpdates={() => setUpdatesOpen(true)}
+        onOpenHighlightRules={() => setHighlightRulesTarget({ scope: "global" })}
         onNotice={setNotice}
       />
       <div className={`app-main${narrow ? " app-main--narrow" : ""}`}>
@@ -780,6 +806,12 @@ export default function App() {
                   onAction={onSessionAction}
                   closing={registry.closingSessionIds.has(selected.config.id)}
                   pendingAction={registry.pendingLifecycleActions.get(selected.config.id) ?? null}
+                  onOpenHighlightRules={() => setHighlightRulesTarget({
+                    scope: "session",
+                    sessionId: selected.config.id,
+                    name: selected.config.name,
+                    temporary: selected.config.temporary === true,
+                  })}
                 />
                 <ConfigDiagnostics
                   report={registry.configReport}
@@ -807,6 +839,7 @@ export default function App() {
                         session={selected}
                         live={registry.live}
                         focusRequest={focusRequest}
+                        highlightRules={highlightRules}
                         onStart={() =>
                           requestStart(selected.config.id, `启动 ${selected.config.name}`)
                         }
@@ -820,6 +853,7 @@ export default function App() {
                       session={selected}
                       onNotice={setNotice}
                       active={railView === "sessions"}
+                      highlightRules={highlightRules}
                     />
                   )}
                   {tab === "details" && (
@@ -862,6 +896,27 @@ export default function App() {
       {removeApplicationDialog}
       {openChoiceDialog}
       {occupancyDialog}
+      {highlightRulesTarget !== null && (
+        <HighlightRulesDialog
+          key={highlightRulesTarget.scope === "global" ? "global" : highlightRulesTarget.sessionId}
+          target={highlightRulesTarget}
+          initial={uiPreferences.loaded || (highlightRulesTarget.scope === "session" && highlightRulesTarget.temporary)
+            ? uiPreferences.draftFor(highlightRulesTarget)
+            : null}
+          globalRules={uiPreferences.preferences.rules}
+          loading={uiPreferences.loading}
+          readError={uiPreferences.readError}
+          onReload={() => { void uiPreferences.reload(); }}
+          onSave={async (target, draft) => {
+            const outcome = await uiPreferences.save(target, draft);
+            if (outcome.ok) setNotice(outcome.persistence === "memory"
+              ? "高亮规则已应用 · 仅本次会话有效，未写入磁盘"
+              : "高亮规则已保存");
+            return outcome;
+          }}
+          onClose={() => setHighlightRulesTarget(null)}
+        />
+      )}
       {updatesOpen && (
         <AppUpdateDialog
           currentVersion={connection.state === "connected" ? connection.version : null}

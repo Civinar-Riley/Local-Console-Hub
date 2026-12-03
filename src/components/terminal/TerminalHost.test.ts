@@ -94,6 +94,9 @@ vi.mock("@xterm/xterm", () => ({
     onResize() {
       return { dispose() {} };
     }
+    onRender() {
+      return { dispose() {} };
+    }
     onSelectionChange() {
       return { dispose() {} };
     }

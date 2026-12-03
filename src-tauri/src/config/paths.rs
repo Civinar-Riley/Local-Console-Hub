@@ -75,6 +75,8 @@ pub const CONFIG_FILE_NAME: &str = "config.yaml";
 pub struct AppPaths {
     /// Roaming config file, e.g. `%APPDATA%\LocalConsoleHub\config.yaml`.
     pub config_file: PathBuf,
+    /// UI preferences kept separately from launch configuration in local data.
+    pub ui_preferences_file: PathBuf,
     /// Root for Hub-generated logs (`docs/LOGGING.md` §5).
     pub logs_dir: PathBuf,
     /// Root for run metadata (`docs/LOGGING.md` §6).
@@ -90,6 +92,7 @@ impl AppPaths {
         let data_app_dir = data_root.join(APP_DIR_NAME);
         AppPaths {
             config_file: config_app_dir.join(CONFIG_FILE_NAME),
+            ui_preferences_file: data_app_dir.join("ui-preferences.json"),
             logs_dir: data_app_dir.join("logs"),
             metadata_dir: data_app_dir.join("metadata"),
             cache_dir: data_app_dir.join("cache"),
@@ -286,12 +289,76 @@ mod tests {
             path_str(&paths.config_file),
             "C:/cfg/LocalConsoleHub/config.yaml"
         );
+        assert_eq!(
+            path_str(&paths.ui_preferences_file),
+            "D:/data/LocalConsoleHub/ui-preferences.json"
+        );
         assert_eq!(path_str(&paths.logs_dir), "D:/data/LocalConsoleHub/logs");
         assert_eq!(
             path_str(&paths.metadata_dir),
             "D:/data/LocalConsoleHub/metadata"
         );
         assert_eq!(path_str(&paths.cache_dir), "D:/data/LocalConsoleHub/cache");
+    }
+
+    // Each probe has its own environment; parallel tests never see a changed
+    // acceptance root, and no probe reads or writes the real user directories.
+    #[cfg(feature = "acceptance")]
+    #[test]
+    fn acceptance_ui_preferences_paths_use_only_the_explicit_root() {
+        const PROBE: &str = "LCH_UI_PREFERENCES_PATH_PROBE";
+        if let Ok(case) = std::env::var(PROBE) {
+            if case == "absolute" {
+                let root = PathBuf::from(std::env::var_os("LCH_ACCEPTANCE_ROOT").unwrap());
+                let paths = AppPaths::from_env().expect("absolute acceptance root");
+                assert_eq!(
+                    paths,
+                    AppPaths::new(&root.join("roaming"), &root.join("local"))
+                );
+                assert_eq!(
+                    paths.ui_preferences_file,
+                    root.join("local")
+                        .join(APP_DIR_NAME)
+                        .join("ui-preferences.json")
+                );
+            } else {
+                assert!(AppPaths::from_env().is_none(), "unexpected path for {case}");
+            }
+            return;
+        }
+
+        let executable = std::env::current_exe().expect("test executable");
+        let root = std::env::temp_dir().join("lch-ui-preferences-path-probe");
+        for case in ["missing", "empty", "relative", "absolute"] {
+            let mut child = std::process::Command::new(&executable);
+            child
+                .args([
+                    "--exact",
+                    "config::paths::tests::acceptance_ui_preferences_paths_use_only_the_explicit_root",
+                    "--nocapture",
+                ])
+                .env(PROBE, case)
+                .env_remove("LCH_ACCEPTANCE_ROOT");
+            match case {
+                "empty" => {
+                    child.env("LCH_ACCEPTANCE_ROOT", "");
+                }
+                "relative" => {
+                    child.env("LCH_ACCEPTANCE_ROOT", "relative-acceptance-root");
+                }
+                "absolute" => {
+                    child.env("LCH_ACCEPTANCE_ROOT", &root);
+                }
+                _ => {}
+            }
+            let output = child.output().expect("acceptance path probe");
+            assert!(
+                output.status.success(),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

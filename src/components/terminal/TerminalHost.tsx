@@ -10,6 +10,12 @@ import {
   stoppedHint,
 } from "../../state/derivations";
 import type { SessionView } from "../../state/session-view";
+import type { HighlightRule } from "../../types/ui-preferences";
+import {
+  EMPTY_TERMINAL_RULES,
+  TerminalRuleMarks,
+  type TerminalRuleState,
+} from "./terminal-rule-marks";
 import { decodeBase64 } from "../../types/terminal";
 import { useTerminalStream } from "../../app/useTerminalStream";
 import {
@@ -30,6 +36,7 @@ import "./TerminalHost.css";
  * either without a bound is the leak §14 rules out.
  */
 const SCROLLBACK_LINES = 5_000;
+const NO_HIGHLIGHT_RULES: readonly HighlightRule[] = [];
 
 /**
  * The V2 terminal palette (`docs/DESIGN_SPEC_EXTRACTED.md` §1.2).
@@ -61,6 +68,8 @@ export interface TerminalHostProps {
    * what keeps the terminal from grabbing the keyboard when the app opens.
    */
   focusRequest?: number;
+  /** Display-only literal rules; lifecycle status and stream bytes stay separate. */
+  highlightRules?: readonly HighlightRule[];
 }
 
 /**
@@ -83,6 +92,7 @@ export default function TerminalHost({
   live,
   onStart,
   focusRequest = 0,
+  highlightRules = NO_HIGHLIGHT_RULES,
 }: TerminalHostProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
@@ -93,6 +103,13 @@ export default function TerminalHost({
   const honouredFocus = useRef(0);
   const searchRef = useRef<TerminalBufferSearch | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const ruleMarksRef = useRef<TerminalRuleMarks | null>(null);
+  const rulesRef = useRef(highlightRules);
+  const [ruleReport, setRuleReport] = useState<{
+    sessionId: string;
+    runId: string | null;
+    state: TerminalRuleState;
+  } | null>(null);
   const [searchReport, setSearchReport] = useState<{
     sessionId: string;
     runId: string | null;
@@ -106,6 +123,16 @@ export default function TerminalHost({
     live && searchReport?.sessionId === session.config.id && searchReport.runId === runId
       ? searchReport.state
       : EMPTY_TERMINAL_SEARCH;
+  const ruleMarks =
+    live && ruleReport?.sessionId === session.config.id && ruleReport.runId === runId
+      ? ruleReport.state
+      : EMPTY_TERMINAL_RULES;
+
+  useEffect(() => {
+    rulesRef.current = highlightRules;
+    ruleMarksRef.current?.setRules(highlightRules);
+  }, [highlightRules]);
+
   const stream = useTerminalStream(live ? session.config.id : null, runId, live, {
     onAttach: (attachment) => {
       const term = termRef.current;
@@ -118,6 +145,7 @@ export default function TerminalHost({
       // to.
       term.reset();
       searchRef.current?.invalidate();
+      ruleMarksRef.current?.invalidate();
       for (const chunk of attachment.chunks) {
         term.write(decodeBase64(chunk.data));
       }
@@ -191,6 +219,8 @@ export default function TerminalHost({
 
     const term = new Terminal({
       scrollback: SCROLLBACK_LINES,
+      // xterm 5.5 gates registerDecoration behind its proposed API opt-in.
+      allowProposedApi: true,
       fontFamily: '"IBM Plex Mono", "Cascadia Mono", ui-monospace, Consolas, monospace',
       fontSize: 12.5,
       lineHeight: 1.55,
@@ -222,6 +252,10 @@ export default function TerminalHost({
       setSearchReport({ sessionId, runId, state });
     });
     searchRef.current = searchController;
+    const ruleController = new TerminalRuleMarks(term, rulesRef.current, (state) => {
+      setRuleReport({ sessionId, runId, state });
+    });
+    ruleMarksRef.current = ruleController;
 
     // Only reached when the pane takes input at all (`disableStdin` above);
     // when it opens, every keystroke it forwards is one the backend accepts.
@@ -252,6 +286,8 @@ export default function TerminalHost({
       input.dispose();
       searchController.dispose();
       searchRef.current = null;
+      ruleController.dispose();
+      ruleMarksRef.current = null;
       term.dispose();
       termRef.current = null;
     };
@@ -299,6 +335,37 @@ export default function TerminalHost({
       <div className="terminal-host__chrome">
         <p className="terminal-host__mode">{ptyChromeLabel(session.config, session.runtime)}</p>
         <div className="terminal-host__chrome-actions">
+          {live && ruleMarks.enabled && (
+            <div className="terminal-host__rule-navigation" role="group" aria-label="终端文字标记">
+              <span className="terminal-host__rule-count" role="status" aria-live="polite">
+                文字标记 {ruleMarks.active < 0
+                  ? `${ruleMarks.total}${ruleMarks.limited ? "+" : ""}`
+                  : `${ruleMarks.active + 1} / ${ruleMarks.total}${ruleMarks.limited ? "+" : ""}`}
+              </span>
+              <button
+                type="button"
+                className="terminal-host__search-button"
+                aria-label="上一处文字标记"
+                title="上一处文字标记（仅滚动，保留选区）"
+                disabled={ruleMarks.total === 0}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => ruleMarksRef.current?.move(-1)}
+              >
+                <ArrowUp size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="terminal-host__search-button"
+                aria-label="下一处文字标记"
+                title="下一处文字标记（仅滚动，保留选区）"
+                disabled={ruleMarks.total === 0}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => ruleMarksRef.current?.move(1)}
+              >
+                <ArrowDown size={13} aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {live && (
             <button
               type="button"
@@ -380,6 +447,10 @@ export default function TerminalHost({
           </div>
         )}
       </div>
+
+      {live && ruleMarks.notice && (
+        <p className="terminal-host__rule-notice" role="status">{ruleMarks.notice}</p>
+      )}
 
       {live ? (
         <div
