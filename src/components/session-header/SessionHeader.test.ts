@@ -27,6 +27,52 @@ describe("session header lifecycle feedback", () => {
     expect(button).not.toContain("disabled");
   });
 
+  it("shows startup time and independent port and HTTP status in the selected header", () => {
+    const markup = renderToStaticMarkup(
+      createElement(SessionHeader, {
+        config: session.config,
+        runtime: {
+          ...session.runtime,
+          status: "starting",
+          startedAt: "2026-09-28T08:14:18Z",
+          health: { processAlive: true, portOpen: true, http: { ok: false, status: 503 } },
+        },
+        busy: false,
+        ready: false,
+        now: new Date("2026-09-28T08:14:30Z"),
+        onAction: vi.fn(),
+        closing: false,
+        pendingAction: null,
+      }),
+    );
+
+    expect(markup).toContain("进程与健康检查");
+    expect(markup).toContain("<dt>进程</dt><dd>存活</dd>");
+    expect(markup).toContain("<dt>端口</dt><dd>监听中</dd>");
+    expect(markup).toContain("<dt>HTTP</dt><dd>HTTP 503 探测失败</dd>");
+    expect(markup).toContain("<dt>启动后</dt><dd>12s</dd>");
+    expect(markup).toContain("端口可达，但 HTTP 检查失败");
+  });
+
+  it("shows unconfigured checks distinctly from missing probe results", () => {
+    const markup = renderToStaticMarkup(
+      createElement(SessionHeader, {
+        config: { ...session.config, port: undefined, url: undefined },
+        runtime: { ...session.runtime, status: "running", health: null },
+        busy: false,
+        ready: false,
+        now: new Date(),
+        onAction: vi.fn(),
+        closing: false,
+        pendingAction: null,
+      }),
+    );
+
+    expect(markup).toContain("<dt>端口</dt><dd>未配置</dd>");
+    expect(markup).toContain("<dt>HTTP</dt><dd>未配置</dd>");
+    expect(markup).toContain("未配置检查");
+  });
+
   it("disables lifecycle controls and names the pending request without changing backend status", () => {
     const markup = renderToStaticMarkup(
       createElement(SessionHeader, {

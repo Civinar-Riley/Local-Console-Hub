@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import {
   acceptsTerminalInput,
   bufferDiscardNotice,
+  isLive,
   ptyChromeLabel,
   stoppedHint,
 } from "../../state/derivations";
@@ -475,7 +476,7 @@ export default function TerminalHost({
         </div>
       )}
 
-      {!running && (
+      {!isLive(session.runtime.status) && (
         <div className="terminal-host__overlay">
           <div className="terminal-host__overlay-card">
             <p className="terminal-host__overlay-title">会话未运行</p>

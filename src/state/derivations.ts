@@ -109,12 +109,10 @@ export function isReady(runtime: SessionRuntimeDto): boolean {
  * a reading). A session with no http(s) URL has no HTTP clause, and the TCP
  * wording is unchanged.
  *
- * This is the only place a reading is shown, and it names the *port* only by
- * implication: the number is already in the header's metadata line, and §6 says
- * Details carries the low-frequency fields only, "values already live in the
- * header metadata line — PID, port, uptime, cwd, effective log policy — are not
- * repeated here". The header's status badge states the conclusion the TCP
- * reading earns (`Ready`); the HTTP clause does not change that badge.
+ * The selected header also exposes these facts separately. This Details line
+ * names the port only by implication: its number is already in the header's
+ * metadata line. The header's status badge states the TCP conclusion (`Ready`);
+ * the HTTP clause does not change that badge.
  */
 export function healthReading(runtime: SessionRuntimeDto): string | undefined {
   const health = runtime.health;
@@ -132,6 +130,107 @@ function httpClause(http: HttpProbeDto | null | undefined): string | undefined {
     return typeof http.status === "number" ? `HTTP ${http.status}` : "HTTP 正常";
   }
   return typeof http.status === "number" ? `HTTP ${http.status} 探测失败` : "HTTP 探测失败";
+}
+
+export interface ServiceStatusDetails {
+  process: string;
+  tcp: string;
+  http: string;
+  wait?: string;
+  reason: string;
+}
+
+/** Separate process, TCP and HTTP facts for the selected service header. */
+export function serviceStatusDetails(
+  config: SessionConfigDto,
+  runtime: SessionRuntimeDto,
+  now: Date,
+): ServiceStatusDetails | null {
+  if (config.sessionType !== "service") return null;
+  const active = runtime.status === "starting" || runtime.status === "running";
+  // The backend probes captured service runs only; standalone and associated
+  // instances never produce a reading (Session Core's health_port).
+  const supportsChecks = config.display === "internal" && !runtime.external;
+  const health =
+    supportsChecks && config.port !== undefined && isPresent(runtime.health)
+      ? runtime.health
+      : undefined;
+  let process: string;
+  switch (runtime.status) {
+    case "stopped":
+      process = "已停止";
+      break;
+    case "exited":
+      process = "已退出";
+      break;
+    case "stopping":
+      process = "正在停止";
+      break;
+    case "error":
+      process = isPresent(runtime.pid) ? "状态异常，进程待确认" : "未运行";
+      break;
+    default:
+      process = health
+        ? health.processAlive
+          ? "存活"
+          : "检查时已退出"
+        : runtime.status === "starting"
+          ? "启动中"
+          : "运行中";
+  }
+  const unchecked = !supportsChecks ? "未执行" : active ? "待检查" : "未检查";
+  const lastReading = (value: string) => (active ? value : `上次检查：${value}`);
+  const tcp =
+    config.port === undefined
+      ? "未配置"
+      : health
+        ? lastReading(health.portOpen ? "监听中" : "未监听")
+        : unchecked;
+  const http =
+    config.url === undefined
+      ? "未配置"
+      : config.port === undefined
+        ? "未执行（未配置端口检查）"
+        : health && isPresent(health.http)
+          ? lastReading(httpClause(health.http)!)
+          : unchecked;
+  let reason: string;
+  if (runtime.status === "stopping") {
+    reason = health ? "正在停止，显示最后一次检查结果" : "正在停止";
+  } else if (runtime.status === "stopped") reason = "会话已停止";
+  else if (runtime.status === "exited") reason = "本次运行已结束";
+  else if (runtime.status === "error") reason = "运行异常，检查已暂停";
+  else if (config.port === undefined) {
+    reason = config.url === undefined ? "未配置检查" : "已配置 HTTP 地址，但未配置端口检查";
+  } else if (!supportsChecks) {
+    reason = runtime.external ? "关联实例未执行健康检查" : "独立窗口未执行健康检查";
+  } else if (!health) reason = "等待首次检查";
+  else if (!health.processAlive && health.portOpen) reason = "端口可达，但本会话进程已退出";
+  else if (!health.processAlive) reason = "检查时本会话进程已退出";
+  else if (!health.portOpen) reason = "进程存活，等待端口监听";
+  else if (config.url !== undefined && !isPresent(health.http)) reason = "端口可达，HTTP 尚未检查";
+  else if (config.url !== undefined && isPresent(health.http) && !health.http.ok) {
+    reason = "端口可达，但 HTTP 检查失败";
+  } else reason = runtime.status === "starting" ? "检查通过，等待启动状态更新" : "检查正常";
+  const waiting =
+    active &&
+    supportsChecks &&
+    config.port !== undefined &&
+    (!health ||
+      (health.processAlive &&
+        (!health.portOpen || (config.url !== undefined && !health.http?.ok))));
+  return {
+    process,
+    tcp,
+    http,
+    wait:
+      runtime.status === "starting" || waiting
+        ? isPresent(runtime.startedAt)
+          ? formatDuration(runtime.startedAt, now)
+          : "—"
+        : undefined,
+    reason,
+  };
 }
 
 /** Elapsed run duration in the reference's vocabulary. */

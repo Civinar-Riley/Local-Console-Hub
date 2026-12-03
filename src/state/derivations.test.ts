@@ -12,6 +12,7 @@ import {
   groupSessions,
   headerCallout,
   healthReading,
+  serviceStatusDetails,
   initialSelectedSessionId,
   isLive,
   isReady,
@@ -472,6 +473,200 @@ describe("healthReading", () => {
     expect(healthReading(runtime({ health: null }))).toBeUndefined();
     expect(healthReading(runtime(WIRE_STOPPED))).toBeUndefined();
     expect(healthReading(runtime({ health: undefined }))).toBeUndefined();
+  });
+});
+
+describe("serviceStatusDetails", () => {
+  it("keeps process, TCP and failed HTTP facts separate when the port is open", () => {
+    expect(
+      serviceStatusDetails(
+        config(),
+        runtime({
+          startedAt: "2026-09-28T08:14:18Z",
+          health: { processAlive: true, portOpen: true, http: { ok: false, status: 503 } },
+        }),
+        NOW,
+      ),
+    ).toEqual({
+      process: "存活",
+      tcp: "监听中",
+      http: "HTTP 503 探测失败",
+      wait: "12s",
+      reason: "端口可达，但 HTTP 检查失败",
+    });
+  });
+
+  it.each(["starting", "running"] as const)(
+    "shows elapsed time before the first check while %s",
+    (status) => {
+      expect(
+        serviceStatusDetails(
+          config(),
+          runtime({
+            status,
+            startedAt: "2026-09-28T08:14:18Z",
+            health: null,
+          }),
+          NOW,
+        ),
+      ).toEqual({
+        process: status === "starting" ? "启动中" : "运行中",
+        tcp: "待检查",
+        http: "待检查",
+        wait: "12s",
+        reason: "等待首次检查",
+      });
+    },
+  );
+
+  it("keeps elapsed time visible while a running process waits for its port", () => {
+    expect(
+      serviceStatusDetails(
+        config(),
+        runtime({
+          startedAt: "2026-09-28T08:14:18Z",
+          health: { processAlive: true, portOpen: false, http: { ok: false, status: null } },
+        }),
+        NOW,
+      ),
+    ).toEqual({
+      process: "存活",
+      tcp: "未监听",
+      http: "HTTP 探测失败",
+      wait: "12s",
+      reason: "进程存活，等待端口监听",
+    });
+  });
+
+  it("does not label a missing HTTP result as a passed check", () => {
+    expect(
+      serviceStatusDetails(
+        config(),
+        runtime({
+          health: { processAlive: true, portOpen: true, http: null },
+        }),
+        NOW,
+      ),
+    ).toMatchObject({ http: "待检查", reason: "端口可达，HTTP 尚未检查" });
+  });
+
+  it("finishes waiting when the configured checks pass", () => {
+    expect(
+      serviceStatusDetails(
+        config(),
+        runtime({
+          health: { processAlive: true, portOpen: true, http: { ok: true, status: 204 } },
+        }),
+        NOW,
+      ),
+    ).toMatchObject({ http: "HTTP 204", wait: undefined, reason: "检查正常" });
+    expect(
+      serviceStatusDetails(
+        config({ url: undefined }),
+        runtime({
+          health: { processAlive: true, portOpen: true, http: null },
+        }),
+        NOW,
+      ),
+    ).toMatchObject({ http: "未配置", wait: undefined, reason: "检查正常" });
+  });
+
+  it("reports a departed process even if another listener keeps the port open", () => {
+    expect(
+      serviceStatusDetails(
+        config(),
+        runtime({
+          health: { processAlive: false, portOpen: true, http: { ok: true, status: 200 } },
+        }),
+        NOW,
+      ),
+    ).toMatchObject({
+      process: "检查时已退出",
+      tcp: "监听中",
+      wait: undefined,
+      reason: "端口可达，但本会话进程已退出",
+    });
+  });
+
+  it.each(["stopping", "error"] as const)(
+    "labels retained readings as past results while %s",
+    (status) => {
+      const details = serviceStatusDetails(
+        config(),
+        runtime({
+          status,
+          health: { processAlive: true, portOpen: true, http: { ok: true, status: 200 } },
+        }),
+        NOW,
+      );
+      expect(details).toMatchObject({
+        process: status === "stopping" ? "正在停止" : "状态异常，进程待确认",
+        tcp: "上次检查：监听中",
+        http: "上次检查：HTTP 200",
+        wait: undefined,
+      });
+      expect(details?.reason).not.toBe("检查正常");
+    },
+  );
+
+  it.each(["stopped", "exited"] as const)(
+    "does not wait for new checks after the run is %s",
+    (status) => {
+      expect(
+        serviceStatusDetails(config(), runtime({ status, pid: null, health: null }), NOW),
+      ).toMatchObject({
+        process: status === "stopped" ? "已停止" : "已退出",
+        tcp: "未检查",
+        http: "未检查",
+        wait: undefined,
+        reason: status === "stopped" ? "会话已停止" : "本次运行已结束",
+      });
+    },
+  );
+
+  it("does not promise probes for standalone windows or associated instances", () => {
+    expect(
+      serviceStatusDetails(config({ display: "window" }), runtime({ health: null }), NOW),
+    ).toMatchObject({
+      tcp: "未执行",
+      http: "未执行",
+      wait: undefined,
+      reason: "独立窗口未执行健康检查",
+    });
+    expect(
+      serviceStatusDetails(config(), runtime({ external: true, health: null }), NOW),
+    ).toMatchObject({
+      tcp: "未执行",
+      http: "未执行",
+      wait: undefined,
+      reason: "关联实例未执行健康检查",
+    });
+  });
+
+  it("says when checks are not configured rather than reporting a failed check", () => {
+    expect(
+      serviceStatusDetails(
+        config({ port: undefined, url: undefined }),
+        runtime({ health: null }),
+        NOW,
+      ),
+    ).toEqual({
+      process: "运行中",
+      tcp: "未配置",
+      http: "未配置",
+      wait: undefined,
+      reason: "未配置检查",
+    });
+  });
+
+  it("does not claim HTTP was checked when no port check can trigger it", () => {
+    expect(
+      serviceStatusDetails(config({ port: undefined }), runtime({ health: null }), NOW)?.http,
+    ).toBe("未执行（未配置端口检查）");
+  });
+
+  it("does not render a service summary for an interactive terminal", () => {
+    expect(serviceStatusDetails(config({ sessionType: "terminal" }), runtime(), NOW)).toBeNull();
   });
 });
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { TerminalStreamHandlers } from "../../app/useTerminalStream";
 import { FIXTURE_SESSIONS } from "../../state/fixtures";
 import type { SessionView } from "../../state/session-view";
@@ -143,8 +144,9 @@ function render(session: SessionView) {
   harness.refIndex = 0;
   harness.stateIndex = 0;
   harness.effectIndex = 0;
-  TerminalHost({ session, live: true, onStart: vi.fn() });
+  const element = TerminalHost({ session, live: true, onStart: vi.fn() });
   for (const effect of harness.pending.splice(0)) effect();
+  return element;
 }
 
 function replay(sessionId: string, text: string) {
@@ -160,6 +162,29 @@ function replay(sessionId: string, text: string) {
 }
 
 describe("terminal surface isolation", () => {
+  it.each(["starting", "stopping"] as const)("does not offer another start while %s", (status) => {
+    const source = FIXTURE_SESSIONS[0];
+    const markup = renderToStaticMarkup(
+      render({
+        ...source,
+        runtime: { ...source.runtime, status },
+      }),
+    );
+    expect(markup).not.toContain("会话未运行");
+    expect(markup).not.toContain(`启动 ${source.config.name}`);
+  });
+
+  it("retains the start action after the run has ended", () => {
+    const source = FIXTURE_SESSIONS[0];
+    const markup = renderToStaticMarkup(
+      render({
+        ...source,
+        runtime: { ...source.runtime, status: "exited", pid: null, health: null },
+      }),
+    );
+    expect(markup).toContain("会话未运行");
+    expect(markup).toContain(`启动 ${source.config.name}`);
+  });
   it.each(["session", "run"] as const)(
     "discards the previous emulator's pending writes on a %s change",
     (change) => {

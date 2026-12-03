@@ -189,6 +189,39 @@
   color: var(--muted-fg);
 }
 
+.session-header__health {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 10px 0 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.session-header__health > div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.session-header__health dt {
+  flex: none;
+  color: var(--muted-fg);
+}
+
+.session-header__health dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-header__health-reason dd {
+  color: var(--muted-fg);
+}
+
 .session-header__meta {
   display: flex;
   flex-wrap: wrap;

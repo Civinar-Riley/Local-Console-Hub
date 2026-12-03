@@ -17,6 +17,7 @@ import {
   availableActions,
   headerCallout,
   metadataPairs,
+  serviceStatusDetails,
   statusLabel,
   statusTone,
   typeLabel,
@@ -51,6 +52,7 @@ export default function SessionHeader({
   const actions = availableActions(config, runtime);
   const callout = headerCallout(config, runtime);
   const metadata = metadataPairs(config, runtime, now);
+  const serviceStatus = serviceStatusDetails(config, runtime, now);
   const tone = statusTone(runtime.status, busy);
   return (
     <header className="session-header">
@@ -205,6 +207,33 @@ export default function SessionHeader({
           <p className="callout__text">{callout.text}</p>
           {callout.note && <p className="callout__note">{callout.note}</p>}
         </div>
+      )}
+
+      {serviceStatus && (
+        <dl className="session-header__health" aria-label="进程与健康检查">
+          <div>
+            <dt>进程</dt>
+            <dd>{serviceStatus.process}</dd>
+          </div>
+          <div>
+            <dt>端口</dt>
+            <dd>{serviceStatus.tcp}</dd>
+          </div>
+          <div>
+            <dt>HTTP</dt>
+            <dd>{serviceStatus.http}</dd>
+          </div>
+          {serviceStatus.wait !== undefined && (
+            <div>
+              <dt>启动后</dt>
+              <dd>{serviceStatus.wait}</dd>
+            </div>
+          )}
+          <div className="session-header__health-reason">
+            <dt>当前情况</dt>
+            <dd>{serviceStatus.reason}</dd>
+          </div>
+        </dl>
       )}
 
       <dl className="session-header__meta">
