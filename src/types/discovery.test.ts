@@ -16,9 +16,14 @@ describe("application discovery input", () => {
       command: '"C:\\Start Here.cmd"',
       cwd: "C:\\",
       port: null,
+      analysis: expect.objectContaining({
+        categories: ["unknown"],
+        managedRecommended: false,
+        windowRecommended: false,
+      }),
     });
     expect(selectedProgram("D:\\My App\\start.ps1").command).toBe(
-      'powershell.exe -NoProfile -File "D:\\My App\\start.ps1"',
+      'pwsh -NoProfile -File "D:\\My App\\start.ps1"',
     );
   });
 
@@ -35,5 +40,17 @@ describe("application discovery input", () => {
       false,
     );
     expect(isDirectoryScan({ ...scan, logs: [null] })).toBe(false);
+    for (const analysis of [
+      undefined,
+      {},
+      { ...scan.candidates[0].analysis, categories: ["guessed"] },
+      { ...scan.candidates[0].analysis, conditions: [null] },
+      { ...scan.candidates[0].analysis, managedRecommended: "yes" },
+      { ...scan.candidates[0].analysis, windowReason: null },
+    ]) {
+      expect(isDirectoryScan({ ...scan, candidates: [{ ...scan.candidates[0], analysis }] })).toBe(
+        false,
+      );
+    }
   });
 });

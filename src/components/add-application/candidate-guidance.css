@@ -1,0 +1,67 @@
+.candidate-guidance p {
+  margin: 0;
+}
+
+.candidate-guidance__group {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.candidate-guidance__entry,
+.candidate-guidance__preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.candidate-guidance__select {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.candidate-guidance__select input {
+  margin: 0;
+  accent-color: var(--fg-dim);
+}
+
+.candidate-guidance__summary {
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.candidate-guidance__path {
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+}
+
+.candidate-guidance__behaviors,
+.candidate-guidance__facts ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.candidate-guidance__facts {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  gap: 6px 8px;
+  margin: 6px 0 0;
+}
+
+.candidate-guidance__facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.candidate-guidance summary {
+  cursor: pointer;
+}
+
+.candidate-guidance__preview .btn {
+  align-self: flex-start;
+}

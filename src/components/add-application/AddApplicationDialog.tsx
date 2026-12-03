@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FolderOpen, FileSearch, X } from "lucide-react";
 import {
   applicationUrl,
+  isDirectoryScan,
   selectedProgram,
   type DirectoryScan,
   type LaunchCandidate,
@@ -17,6 +18,8 @@ import type {
   SessionConfigDto,
 } from "../../types/config";
 import { useDialogFocus } from "../dialog/useDialogFocus";
+import LaunchCandidatePicker from "./LaunchCandidatePicker";
+import { candidatePatch, candidateReason, type CandidateGoal } from "./candidate-guidance";
 import "../dialog/dialog.css";
 
 /**
@@ -286,6 +289,17 @@ export default function AddApplicationDialog({
   const [url, setUrl] = useState(initialUrl.address);
   const [protocol, setProtocol] = useState(initialUrl.protocol);
   const [scan, setScan] = useState<DirectoryScan | null>(null);
+  const [goal, setGoal] = useState<CandidateGoal>("managed");
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [candidateNotice, setCandidateNotice] = useState<string | null>(null);
+  const [candidateAdvice, setCandidateAdvice] = useState<{
+    command: string;
+    cwd: string;
+    reason: string;
+  } | null>(null);
+  const guided = useRef(false);
+  const launch = useRef({ command, cwd });
+  const adviceGeneration = useRef(0);
   const [picking, setPicking] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   /**
@@ -295,11 +309,18 @@ export default function AddApplicationDialog({
    * already set: an edit opens on the saved values, and scanning the directory
    * again must not replace them with a guess.
    */
-  const dirty = useRef(new Set<string>(editing ? ["name", "command", "port", "url", "log"] : []));
+  const dirty = useRef(
+    new Set<string>(
+      editing
+        ? ["name", "command", "cwd", "port", "url", "log", "policy", "display", "lifecycle"]
+        : [],
+    ),
+  );
   const request = useRef(0);
   useEffect(
     () => () => {
       request.current += 1;
+      adviceGeneration.current += 1;
     },
     [],
   );
@@ -310,13 +331,6 @@ export default function AddApplicationDialog({
     initial?.logging.source === "external" ? (initial.logging.externalPath ?? "") : "",
   );
   const [display, setDisplay] = useState<DisplayModeValue>(initial?.display ?? "internal");
-  /**
-   * Whether the user has chosen a mode, which is what makes it theirs.
-   *
-   * An edited entry's mode came from the file, so it is the user's already: the
-   * recommendation shows its reason but does not move a saved choice.
-   */
-  const [displayTouched, setDisplayTouched] = useState(editing);
   const [manageLifecycle, setManageLifecycle] = useState(
     initial?.display === "window" && initial.lifecycle === "managed",
   );
@@ -329,7 +343,7 @@ export default function AddApplicationDialog({
    * launch method that is no longer on screen, and showing it would attribute
    * one command's console to another.
    */
-  const [advisedFor, setAdvisedFor] = useState<string | null>(null);
+  const [advisedFor, setAdvisedFor] = useState<{ command: string; cwd: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<FormErrorDto | null>(null);
   const dialog = useDialogFocus<HTMLFormElement>("input", () => {
@@ -345,55 +359,132 @@ export default function AddApplicationDialog({
     }
   }, [port]);
 
-  const applyCandidate = (candidate: LaunchCandidate, explicit = false) => {
-    if (explicit || !dirty.current.has("command")) {
-      setCommand(candidate.command);
-      setCwd(candidate.cwd);
-    }
-    if (!dirty.current.has("port")) setPort(candidate.port === null ? "" : String(candidate.port));
+  /** Invalidate replies immediately, including those arriving before React renders. */
+  const editLaunch = (field: "command" | "cwd", value: string) => {
+    dirty.current.add(field);
+    request.current += 1;
+    adviceGeneration.current += 1;
+    launch.current = { ...launch.current, [field]: value };
+    setPicking(false);
+    setAdvice(null);
+    setAdvisedFor(null);
+    setCandidateAdvice(null);
+    if (field === "command") setCommand(value);
+    else setCwd(value);
+  };
+
+  const applyCandidate = (candidate: LaunchCandidate) => {
+    const patch = candidatePatch(
+      candidate,
+      goal,
+      {
+        command,
+        cwd,
+        port,
+        display,
+        policy,
+        manageLifecycle,
+      },
+      dirty.current,
+    );
+    request.current += 1;
+    adviceGeneration.current += 1;
+    guided.current = true;
+    const nextCommand = patch.command ?? command;
+    const nextCwd = patch.cwd ?? cwd;
+    launch.current = { command: nextCommand, cwd: nextCwd };
+    setCommand(nextCommand);
+    setCwd(nextCwd);
+    if (patch.port !== undefined) setPort(patch.port);
+    if (patch.display !== undefined) setDisplay(patch.display);
+    if (patch.policy !== undefined) setPolicy(patch.policy);
+    if (patch.manageLifecycle !== undefined) setManageLifecycle(patch.manageLifecycle);
+    if (!dirty.current.has("name") && scan) setName(scan.name);
+    const matches =
+      nextCommand.trim() === candidate.command.trim() && nextCwd.trim() === candidate.cwd.trim();
+    if (matches && !dirty.current.has("log") && scan?.logs.length === 1) setLogPath(scan.logs[0]);
+    setAdvice(null);
+    setAdvisedFor(null);
+    setCandidateAdvice(
+      matches
+        ? {
+            command: nextCommand.trim(),
+            cwd: nextCwd.trim(),
+            reason: candidateReason(candidate, goal),
+          }
+        : null,
+    );
+    setCandidateNotice(
+      "已将未手动修改的建议填入表单。手动值均已保留；请核对命令、目录、端口、显示、生命周期和日志来源后保存。保存不会启动应用，成功后可在会话页点击“启动”。",
+    );
   };
 
   const discover = async (directory: string, generation: number) => {
     if (onScanDirectory === undefined) return;
+    const basis = { ...launch.current };
     const result = await onScanDirectory(directory);
-    if (generation !== request.current) return;
+    if (
+      generation !== request.current ||
+      basis.command !== launch.current.command ||
+      basis.cwd !== launch.current.cwd
+    )
+      return;
+    if (!isDirectoryScan(result))
+      throw new Error("目录扫描结果缺少有效的用途分析，请继续手动填写或重新扫描。");
     setScan(result);
-    if (!dirty.current.has("name")) setName(result.name);
-    if (result.candidates.length === 1) applyCandidate(result.candidates[0]);
-    if (!dirty.current.has("log") && result.logs.length === 1) setLogPath(result.logs[0]);
   };
 
   const choosePath = async (kind: PathKind) => {
     if (!onPickPath || picking) return;
     const generation = ++request.current;
+    const previouslyGuided = guided.current;
+    adviceGeneration.current += 1;
+    if (kind !== "log") guided.current = true;
+    setAdvice(null);
+    setAdvisedFor(null);
     setPicking(true);
     setScanError(null);
     try {
       const path = await onPickPath(kind, cwd);
-      if (generation !== request.current || path === null) return;
+      if (generation !== request.current) return;
+      if (path === null) {
+        guided.current = previouslyGuided;
+        return;
+      }
       if (kind === "log") {
         setLogPath(path);
         dirty.current.add("log");
-      } else if (kind === "program") {
-        const candidate = selectedProgram(path);
-        applyCandidate(candidate, true);
-        dirty.current.add("command");
-        if (!dirty.current.has("name"))
-          setName(
-            path
-              .split(/[\\/]/)
-              .at(-1)
-              ?.replace(/\.[^.]+$/, "") ?? "",
-          );
-        setScan(null);
       } else {
-        setCwd(path);
-        setScan(null);
-        await discover(path, generation);
+        setSelectedPath(null);
+        setCandidateNotice(null);
+        setCandidateAdvice(null);
+        if (kind === "program") {
+          const candidate = selectedProgram(path);
+          setScan({
+            name:
+              path
+                .split(/[\\/]/)
+                .at(-1)
+                ?.replace(/\.[^.]+$/, "") ?? "",
+            cwd: candidate.cwd,
+            candidates: [candidate],
+            logs: [],
+            warnings: [],
+          });
+        } else {
+          if (!dirty.current.has("cwd")) {
+            launch.current = { ...launch.current, cwd: path };
+            setCwd(path);
+          }
+          setScan(null);
+          await discover(path, generation);
+        }
       }
     } catch (error) {
-      if (generation === request.current)
+      if (generation === request.current) {
+        guided.current = previouslyGuided;
         setScanError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       if (generation === request.current) setPicking(false);
     }
@@ -413,36 +504,53 @@ export default function AddApplicationDialog({
    * it (story 39).
    */
   useEffect(() => {
-    if (onRecommendDisplay === undefined) return;
+    if (onRecommendDisplay === undefined || picking || scan !== null) return;
     const settled = command.trim();
+    const directory = cwd.trim();
     if (settled === "") return;
+    const generation = ++adviceGeneration.current;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void onRecommendDisplay(settled, cwd.trim()).then((next) => {
-        if (cancelled) return;
-        setAdvice(next);
-        setAdvisedFor(settled);
-        if (next?.recommended !== undefined && !displayTouched) {
-          // The recommendation moves the mode the same way a click would, so
-          // it owes the same consequence: a policy the new mode cannot carry
-          // has to go with it. Skipping that would leave `source: captured`
-          // selected on a mode whose save the config layer refuses — the
-          // "press does nothing" the choice exists to avoid.
-          const recommended = next.recommended;
-          setDisplay(recommended);
-          setPolicy((current) => legalPolicyFor(recommended, current));
-        }
-      });
+      void onRecommendDisplay(settled, directory)
+        .then((next) => {
+          if (
+            cancelled ||
+            generation !== adviceGeneration.current ||
+            settled !== launch.current.command.trim() ||
+            directory !== launch.current.cwd.trim()
+          )
+            return;
+          setAdvice(next);
+          setAdvisedFor({ command: settled, cwd: directory });
+          // Candidate analysis takes precedence over the old console/subsystem
+          // advice. Manual logging/lifecycle decisions must also survive advice.
+          if (
+            next?.recommended !== undefined &&
+            !guided.current &&
+            !dirty.current.has("display") &&
+            !dirty.current.has("policy") &&
+            !dirty.current.has("lifecycle")
+          ) {
+            setDisplay(next.recommended);
+            setPolicy((current) => legalPolicyFor(next.recommended!, current));
+          }
+        })
+        .catch(() => {
+          if (!cancelled && generation === adviceGeneration.current) {
+            setAdvice(null);
+            setAdvisedFor(null);
+          }
+        });
     }, RECOMMEND_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [command, cwd, displayTouched, onRecommendDisplay]);
+  }, [command, cwd, picking, scan, onRecommendDisplay]);
 
   /** Change the display mode, and keep the logging policy legal for it. */
   const chooseDisplay = (mode: DisplayModeValue) => {
-    setDisplayTouched(true);
+    dirty.current.add("display");
     setDisplay(mode);
     setPolicy((current) => legalPolicyFor(mode, current));
     if (mode === "internal") setManageLifecycle(false);
@@ -500,7 +608,14 @@ export default function AddApplicationDialog({
 
   const placedField = errorPlacement(error, policy);
   /** The advice, only while it is still about the command on screen. */
-  const shownAdvice = advisedFor === command.trim() ? advice : null;
+  const shownAdvice =
+    scan === null && advisedFor?.command === command.trim() && advisedFor.cwd === cwd.trim()
+      ? advice
+      : null;
+  const shownCandidateAdvice =
+    candidateAdvice?.command === command.trim() && candidateAdvice.cwd === cwd.trim()
+      ? candidateAdvice.reason
+      : null;
 
   /** The message for one input, when the refusal has been placed on it. */
   const errorFor = (field: string) => (placedField === field ? error?.message : null);
@@ -534,7 +649,7 @@ export default function AddApplicationDialog({
         <p className="dialog__lead">
           {editing
             ? "修改会写回配置文件，并立即更新会话列表；正在运行的应用需先停止。"
-            : "保存一个启动配置；保存后会立即出现在会话列表里，下次打开 Hub 仍然可用。"}
+            : "表单是保存前可编辑的配置预览。保存后会出现在会话列表，下次打开 Hub 仍然可用；需要运行时，再到会话页点击“启动”。"}
         </p>
 
         <div className="dialog__body">
@@ -563,12 +678,7 @@ export default function AddApplicationDialog({
                 className="dialog__input dialog__input--mono"
                 id="application-cwd"
                 value={cwd}
-                onChange={(event) => {
-                  request.current += 1;
-                  setPicking(false);
-                  setScan(null);
-                  setCwd(event.target.value);
-                }}
+                onChange={(event) => editLaunch("cwd", event.target.value)}
                 placeholder="D:\Tools\ComfyUI_windows_portable"
               />
               <button
@@ -597,10 +707,7 @@ export default function AddApplicationDialog({
                 className="dialog__input dialog__input--mono"
                 id="application-command"
                 value={command}
-                onChange={(event) => {
-                  dirty.current.add("command");
-                  setCommand(event.target.value);
-                }}
+                onChange={(event) => editLaunch("command", event.target.value)}
                 placeholder="python main.py"
               />
               <button
@@ -620,46 +727,26 @@ export default function AddApplicationDialog({
           </label>
 
           {scan !== null && (
-            <div className="dialog__discovery">
-              {scan.candidates.length > 1 && (
-                <label className="dialog__field">
-                  <span className="dialog__label">找到多个启动文件，请选择</span>
-                  <select
-                    className="dialog__input"
-                    aria-label="启动文件候选"
-                    value=""
-                    onChange={(event) => {
-                      const candidate = scan.candidates.find(
-                        (item) => item.path === event.target.value,
-                      );
-                      if (candidate) {
-                        applyCandidate(candidate, true);
-                        dirty.current.add("command");
-                      }
-                    }}
-                  >
-                    <option value="">选择要启动的程序或脚本</option>
-                    {scan.candidates.map((candidate) => (
-                      <option key={candidate.path} value={candidate.path}>
-                        {candidate.path}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              <span className="dialog__hint">
-                {scan.candidates.length === 0
-                  ? "未找到可确认的启动文件，可使用“选择文件”或手动填写。"
-                  : scan.candidates.length === 1
-                    ? "已找到启动文件，请确认预填内容后保存。"
-                    : "候选仅按文件类型列出；请确认它是实际日常入口。"}
-              </span>
-              {scan.warnings.map((warning) => (
-                <span key={warning} className="dialog__hint">
-                  {warning}
-                </span>
-              ))}
-            </div>
+            <LaunchCandidatePicker
+              scan={scan}
+              goal={goal}
+              selectedPath={selectedPath}
+              onGoalChange={setGoal}
+              onSelect={(path) => {
+                setSelectedPath(path);
+                setCandidateNotice(null);
+              }}
+              onApply={() => {
+                const candidate = scan.candidates.find((item) => item.path === selectedPath);
+                if (candidate) applyCandidate(candidate);
+              }}
+              disabled={picking || submitting}
+            />
+          )}
+          {candidateNotice && (
+            <p className="dialog__hint" role="status">
+              {candidateNotice}
+            </p>
           )}
           {scanError !== null && (
             <p role="alert" className="dialog__error">
@@ -680,6 +767,9 @@ export default function AddApplicationDialog({
                 }}
                 placeholder="8188"
               />
+              <span className="dialog__hint">
+                健康检查使用此端口；留空则不做端口检查。尚未启动或探测，端口存在不证明服务归属。
+              </span>
               {errorFor("port") && <span className="dialog__field-error">{errorFor("port")}</span>}
             </label>
             <label className="dialog__field" htmlFor="application-url">
@@ -746,7 +836,10 @@ export default function AddApplicationDialog({
             <select
               className="dialog__input"
               value={policy}
-              onChange={(event) => setPolicy(event.target.value)}
+              onChange={(event) => {
+                dirty.current.add("policy");
+                setPolicy(event.target.value);
+              }}
             >
               {logPoliciesFor(display).map((option) => (
                 <option key={option.value} value={option.value}>
@@ -810,6 +903,16 @@ export default function AddApplicationDialog({
               ))}
             </div>
             <span className="dialog__hint">{displayHint(display, shownAdvice)}</span>
+            {scan !== null && (
+              <span className="dialog__hint">
+                用途分析优先于旧的控制台显示建议；仅预览候选不会改变显示方式。
+              </span>
+            )}
+            {shownCandidateAdvice && (
+              <span className="dialog__hint">
+                已采用入口的目标理由：{shownCandidateAdvice} 当前字段仍以你的修改为准。
+              </span>
+            )}
           </div>
 
           {display === "window" && (
@@ -817,7 +920,10 @@ export default function AddApplicationDialog({
               <input
                 type="checkbox"
                 checked={manageLifecycle}
-                onChange={(event) => setManageLifecycle(event.target.checked)}
+                onChange={(event) => {
+                  dirty.current.add("lifecycle");
+                  setManageLifecycle(event.target.checked);
+                }}
               />
               <span className="dialog__label">由 Hub 管理生命周期</span>
               <span className="dialog__hint">

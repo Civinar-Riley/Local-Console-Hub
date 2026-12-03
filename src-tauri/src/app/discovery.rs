@@ -1,7 +1,10 @@
 //! Bounded directory inspection. Files are candidates, not executable instructions.
 use serde::Serialize;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{fs, io::Read};
+
+mod analysis;
+pub use analysis::CandidateAnalysis;
 
 const MAX_ENTRIES: usize = 600;
 const MAX_CANDIDATES: usize = 30;
@@ -14,6 +17,7 @@ pub struct LaunchCandidate {
     pub command: String,
     pub cwd: String,
     pub port: Option<u16>,
+    pub analysis: CandidateAnalysis,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,15 +39,16 @@ pub fn command_for(path: &Path) -> String {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
     {
-        format!("powershell.exe -NoProfile -File {quoted}")
+        format!("pwsh -NoProfile -File {quoted}")
     } else {
         quoted
     }
 }
 
 /// Only an explicit, unique --port argument is a prefill hint.
-fn explicit_port(text: &str) -> Option<u16> {
-    let words: Vec<_> = text.split_whitespace().collect();
+/// Tokens retain quoted argument boundaries from the script recognizer.
+fn explicit_port_from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<u16> {
+    let words: Vec<_> = words.into_iter().collect();
     let mut ports = Vec::new();
     for (index, word) in words.iter().enumerate() {
         let value = if *word == "--port" {
@@ -61,6 +66,11 @@ fn explicit_port(text: &str) -> Option<u16> {
     ports.sort_unstable();
     ports.dedup();
     (ports.len() == 1).then(|| ports[0])
+}
+
+#[cfg(test)]
+fn explicit_port(text: &str) -> Option<u16> {
+    explicit_port_from_words(text.split_whitespace())
 }
 
 pub fn scan(root: &Path) -> Result<DirectoryScan, String> {
@@ -87,6 +97,8 @@ pub fn scan(root: &Path) -> Result<DirectoryScan, String> {
         logs: Vec::new(),
         warnings: Vec::new(),
     };
+    let mut candidate_paths = Vec::new();
+    let mut documents = Vec::new();
     let mut pending = vec![(root.clone(), 0usize)];
     let mut visited = 0usize;
     while let Some((directory, depth)) = pending.pop() {
@@ -157,44 +169,41 @@ pub fn scan(root: &Path) -> Result<DirectoryScan, String> {
             if extension == "log" && result.logs.len() < 10 {
                 result.logs.push(display.to_string_lossy().into_owned());
             }
+            if analysis::is_document(&path) && documents.len() < analysis::MAX_DOCUMENTS {
+                documents.push(resolved.clone());
+            }
             if !matches!(extension.as_str(), "exe" | "bat" | "cmd" | "ps1")
-                || result.candidates.len() >= MAX_CANDIDATES
+                || candidate_paths.len() >= MAX_CANDIDATES
             {
                 continue;
             }
-            if name.starts_with("unins") || name.starts_with("uninstall") {
-                continue;
-            }
-            let port = if matches!(extension.as_str(), "bat" | "cmd" | "ps1") {
-                let mut data = Vec::new();
-                let _ = fs::File::open(&path)
-                    .ok()
-                    .and_then(|file| file.take(65537).read_to_end(&mut data).ok());
-                if data.len() <= 65536 {
-                    std::str::from_utf8(&data).ok().and_then(explicit_port)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            result.candidates.push(LaunchCandidate {
-                path: display.to_string_lossy().into_owned(),
-                command: command_for(&display),
-                cwd: plain_path(path.parent().unwrap_or(&root))
-                    .to_string_lossy()
-                    .into_owned(),
-                port,
-            });
+            // Maintenance entries remain visible; purpose must come from content,
+            // not an uninstall-like filename.
+            candidate_paths.push(resolved);
         }
         if visited > MAX_ENTRIES {
             break;
         }
     }
-    if visited > MAX_ENTRIES || result.candidates.len() >= MAX_CANDIDATES {
+    if visited > MAX_ENTRIES || candidate_paths.len() >= MAX_CANDIDATES {
         result
             .warnings
             .push("目录较大，扫描结果已限制；可直接选择启动文件。".into());
+    }
+    candidate_paths.sort();
+    let mut analyzer = analysis::Analyzer::new(&root, documents, &candidate_paths);
+    for path in candidate_paths {
+        let (analysis, port) = analyzer.analyze(&path);
+        let display = plain_path(&path);
+        result.candidates.push(LaunchCandidate {
+            path: display.to_string_lossy().into_owned(),
+            command: command_for(&display),
+            cwd: plain_path(path.parent().unwrap_or(&root))
+                .to_string_lossy()
+                .into_owned(),
+            port,
+            analysis,
+        });
     }
     result.candidates.sort_by(|a, b| a.path.cmp(&b.path));
     result.logs.sort();
