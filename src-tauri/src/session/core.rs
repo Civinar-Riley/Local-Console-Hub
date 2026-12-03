@@ -23,7 +23,7 @@
 //! published after the session lock is released, so a sink can never deadlock
 //! against the operation that produced it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -721,6 +721,16 @@ impl SessionEntry {
             dto
         }
     }
+}
+
+/// The result of applying one identity from a reloaded configuration file.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadChange {
+    pub session_id: String,
+    pub name: String,
+    pub action: String,
+    pub message: String,
 }
 
 /// What a session created on demand answered with.
@@ -2655,6 +2665,156 @@ impl SessionCore {
         })
     }
 
+    /// Apply a successfully inspected configuration document without starting
+    /// or restarting anything. Invalid and ambiguous declarations retain their
+    /// existing entries; callers disable removals when an id could not be read.
+    ///
+    /// Busy entries are reported as deferred, never queued. The user must stop
+    /// them and reload again. Each decision uses registry-then-session locking,
+    /// and all events are published after both locks have been released.
+    pub fn reload_configurations(
+        &self,
+        configs: Vec<SessionConfig>,
+        declared_ids: &[String],
+        ambiguous_ids: &[String],
+        allow_removals: bool,
+    ) -> Vec<ConfigReloadChange> {
+        const BUSY: &str =
+            "应用仍在运行或尚未结束清理；停止后再次重新加载。独立窗口应用请先退出或解除关联。";
+        // Only registrations present at the start can be inferred missing.
+        // Keep their handles so a replacement registered under the same id
+        // during this reload is not accidentally removed.
+        let removal_candidates: Vec<_> = if allow_removals {
+            lock(&self.sessions)
+                .iter()
+                .map(|(id, handle)| (id.clone(), Arc::clone(handle)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut invalid_ids: BTreeSet<String> =
+            declared_ids.iter().chain(ambiguous_ids).cloned().collect();
+        let mut retained_ids = invalid_ids.clone();
+        let mut changes = Vec::new();
+
+        for config in configs {
+            let id = config.id.clone();
+            retained_ids.insert(id.clone());
+            if ambiguous_ids.contains(&id) {
+                continue;
+            }
+            invalid_ids.remove(&id);
+            let name = config.name.clone();
+            let (action, message) = {
+                let sessions = lock(&self.sessions);
+                if let Some(handle) = sessions.get(&id) {
+                    let mut state = lock(handle);
+                    if state.temporary {
+                        (
+                            "invalid",
+                            "此 ID 属于临时终端，已保留临时会话；请为配置项使用其他 ID。",
+                        )
+                    } else if state.config == config {
+                        ("unchanged", "配置未改变。")
+                    } else if state.adopted.is_some()
+                        || matches!(
+                            state.runtime.status,
+                            SessionStatus::Starting
+                                | SessionStatus::Running
+                                | SessionStatus::Stopping
+                        )
+                        || state.run.as_ref().is_some_and(Run::holds_live_process)
+                    {
+                        ("deferred", BUSY)
+                    } else {
+                        state.runtime.logging = config.logging.clone();
+                        state.config = config;
+                        ("updated", "已更新配置，保留原有运行记录和终端输出。")
+                    }
+                } else {
+                    drop(sessions);
+                    match self.register(config) {
+                        Ok(_) => ("added", "已添加配置，尚未启动。"),
+                        // A concurrent registration won the existing per-item
+                        // insertion lock. Leave its state alone for this pass.
+                        Err(_) => ("deferred", "会话列表已变化，请再次重新加载。"),
+                    }
+                }
+            };
+            match action {
+                "added" => self.publish_created(&id),
+                "updated" => self.publish_saved(&id),
+                _ => {}
+            }
+            changes.push(ConfigReloadChange {
+                session_id: id,
+                name,
+                action: action.to_owned(),
+                message: message.to_owned(),
+            });
+        }
+
+        for id in invalid_ids {
+            let name = self
+                .session_config(&id)
+                .map(|config| config.name)
+                .unwrap_or_else(|| id.clone());
+            let message = if ambiguous_ids.contains(&id) {
+                "配置中此 ID 重复，未采用任何一项；已有配置保持不变，请修正后再次重新加载。"
+            } else {
+                "配置项无效，已有配置保持不变；请修正后再次重新加载。"
+            };
+            changes.push(ConfigReloadChange {
+                session_id: id,
+                name,
+                action: "invalid".to_owned(),
+                message: message.to_owned(),
+            });
+        }
+
+        for (id, handle) in removal_candidates {
+            if retained_ids.contains(&id) {
+                continue;
+            }
+            let (name, action, message) = {
+                let mut sessions = lock(&self.sessions);
+                if !sessions
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &handle))
+                {
+                    continue;
+                }
+                let state = lock(&handle);
+                if state.temporary {
+                    continue;
+                }
+                let name = state.config.name.clone();
+                if state.adopted.is_some()
+                    || matches!(
+                        state.runtime.status,
+                        SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping
+                    )
+                    || state.run.as_ref().is_some_and(Run::holds_live_process)
+                {
+                    (name, "deferred", BUSY)
+                } else {
+                    sessions.remove(&id);
+                    (name, "removed", "配置文件中已无此项，已从列表移除。")
+                }
+            };
+            if action == "removed" {
+                self.publish_removed(&id);
+            }
+            changes.push(ConfigReloadChange {
+                session_id: id,
+                name,
+                action: action.to_owned(),
+                message: message.to_owned(),
+            });
+        }
+        changes
+    }
+
     /// Remove a temporary session from the registry (#62).
     ///
     /// Refused for a configured session — that one belongs to the config file,
@@ -4306,6 +4466,460 @@ mod tests {
         config.command = Some(command.to_owned());
         core.register(config).expect("registration succeeds");
         (core, sink)
+    }
+
+    mod reload_tests {
+        use super::*;
+
+        fn reload(core: &SessionCore, text: &str) -> Vec<ConfigReloadChange> {
+            let document = config::inspect_document(text).expect("inspectable document");
+            core.reload_configurations(
+                document.loaded.sessions,
+                &document.declared_ids,
+                &document.ambiguous_ids,
+                document.can_remove_missing,
+            )
+        }
+
+        fn seed_previous_run(core: &SessionCore, id: &str, status: SessionStatus) {
+            let handle = core.handle(id).unwrap();
+            let mut state = lock(&handle);
+            let run_id = RunId::mint();
+            let started_at = Timestamp::now();
+            state.generation = 7;
+            state.terminal_size = Some((100, 30));
+            state.record = Some(RunRecord {
+                run_id: run_id.clone(),
+                session_id: id.to_owned(),
+                started_at,
+                ended_at: Some(started_at),
+                exit_code: Some(0),
+                pid: Some(1234),
+                log_mode: state.config.logging.mode,
+                log_source: state.config.logging.source,
+                log_file: Some("previous-run.log".to_owned()),
+            });
+            state.runtime.run_id = Some(run_id);
+            state.runtime.started_at = Some(started_at);
+            state.runtime.exit_code = Some(0);
+            state.runtime.status = status;
+            state.runtime.last_error = Some(SessionErrorInfo {
+                operation: "previous-run".to_owned(),
+                message: "keep this diagnostic".to_owned(),
+            });
+            let summary = {
+                let mut buffer = lock(&state.buffer);
+                buffer.push(Stream::Stdout, b"retained output\n");
+                buffer.summary()
+            };
+            state.runtime.buffer = summary;
+        }
+
+        #[test]
+        fn identical_config_keeps_runtime_and_publishes_nothing() {
+            for status in [SessionStatus::Stopped, SessionStatus::Running] {
+                let (core, sink) = core_with("same");
+                seed_previous_run(&core, "same", status);
+                let config = core.session_config("same").unwrap();
+                let runtime = core.snapshot("same").unwrap();
+                let output = core.terminal_buffer("same");
+                let changes = core.reload_configurations(
+                    vec![config.clone()],
+                    &["same".to_owned()],
+                    &[],
+                    true,
+                );
+                assert_eq!(changes.len(), 1);
+                assert_eq!(changes[0].action, "unchanged");
+                assert_eq!(core.session_config("same"), Some(config));
+                assert_eq!(core.snapshot("same"), Some(runtime));
+                assert_eq!(core.terminal_buffer("same"), output);
+                assert!(sink.names().is_empty());
+            }
+        }
+
+        #[test]
+        fn changed_settled_config_keeps_history_buffer_and_run_identity() {
+            let (core, sink) = core_with("edited");
+            seed_previous_run(&core, "edited", SessionStatus::Stopped);
+            let handle = core.handle("edited").unwrap();
+            let (record, buffer, geometry) = {
+                let state = lock(&handle);
+                (
+                    state.record.clone(),
+                    state.buffer.clone(),
+                    state.terminal_geometry.clone(),
+                )
+            };
+            let output = core.terminal_buffer("edited");
+            let mut expected_runtime = core.snapshot("edited").unwrap();
+            let mut config = core.session_config("edited").unwrap();
+            config.name = "Edited".to_owned();
+            config.command = Some("must-not-be-started-by-reload".to_owned());
+            config.logging = EffectiveLogging {
+                mode: EffectiveLogMode::Off,
+                source: LogSource::None,
+                external_path: None,
+            };
+            expected_runtime.logging = config.logging.clone();
+            let changes =
+                core.reload_configurations(vec![config.clone()], &["edited".to_owned()], &[], true);
+            assert_eq!(changes[0].action, "updated");
+            assert_eq!(core.session_config("edited"), Some(config));
+            assert_eq!(core.snapshot("edited"), Some(expected_runtime));
+            assert_eq!(core.terminal_buffer("edited"), output);
+            assert!(Arc::ptr_eq(&handle, &core.handle("edited").unwrap()));
+            let state = lock(&handle);
+            assert_eq!(state.record, record);
+            assert_eq!(state.generation, 7);
+            assert_eq!(state.terminal_size, Some((100, 30)));
+            assert!(Arc::ptr_eq(&state.buffer, &buffer));
+            assert!(Arc::ptr_eq(&state.terminal_geometry, &geometry));
+            assert!(state.run.is_none());
+            drop(state);
+            assert_eq!(sink.names(), ["session-saved"]);
+        }
+
+        #[test]
+        fn active_changes_and_deletions_wait_for_an_explicit_reload_after_stopping() {
+            for status in [
+                SessionStatus::Starting,
+                SessionStatus::Running,
+                SessionStatus::Stopping,
+            ] {
+                let (core, sink) = core_with("busy");
+                seed_previous_run(&core, "busy", status);
+                {
+                    let handle = core.handle("busy").unwrap();
+                    let mut state = lock(&handle);
+                    state.runtime.pid = Some(1234);
+                    state.runtime.health = Some(health::ServiceHealth {
+                        process_alive: true,
+                        port_open: true,
+                        http: Some(health::HttpProbe {
+                            ok: true,
+                            status: Some(200),
+                        }),
+                    });
+                }
+                let original = core.session_config("busy").unwrap();
+                let runtime = core.snapshot("busy");
+                let mut changed = original.clone();
+                changed.name = "After stop".to_owned();
+                let changes = core.reload_configurations(
+                    vec![changed.clone()],
+                    &["busy".to_owned()],
+                    &[],
+                    true,
+                );
+                assert_eq!(changes[0].action, "deferred");
+                assert!(changes[0].message.contains("停止后再次重新加载"));
+                let removed = reload(&core, "sessions: []\n");
+                assert_eq!(removed[0].action, "deferred");
+                assert!(removed[0].message.contains("停止后再次重新加载"));
+                assert_eq!(core.snapshot("busy"), runtime);
+                assert_eq!(core.session_config("busy"), Some(original.clone()));
+                assert!(sink.names().is_empty());
+
+                lock(&core.handle("busy").unwrap()).close_run(SessionStatus::Stopped, Some(0));
+                assert_eq!(core.session_config("busy"), Some(original));
+                let applied =
+                    core.reload_configurations(vec![changed], &["busy".to_owned()], &[], true);
+                assert_eq!(applied[0].action, "updated");
+                assert_eq!(
+                    core.snapshot("busy").unwrap().status,
+                    SessionStatus::Stopped
+                );
+            }
+        }
+
+        #[test]
+        fn invalid_declared_config_keeps_the_existing_entry() {
+            let (core, _) = core_with("broken");
+            let original = core.session_config("broken");
+            let changes = reload(&core, "sessions:\n  - {id: broken, command: []}\n");
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].action, "invalid");
+            assert_eq!(core.session_config("broken"), original);
+        }
+
+        #[test]
+        fn an_unknown_identity_disables_removals_but_still_adds_valid_entries() {
+            let (core, _) = core_with("unrelated");
+            let original = core.snapshot("unrelated");
+            let changes = reload(&core, "sessions:\n  - {name: Missing ID}\n  - {id: new, name: New, type: service, command: unused}\n");
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].action, "added");
+            assert_eq!(core.snapshot("unrelated"), original);
+            assert_eq!(core.snapshot("new").unwrap().status, SessionStatus::Stopped);
+        }
+
+        #[test]
+        fn no_duplicate_definition_is_adopted_even_if_the_other_one_is_invalid() {
+            let (core, sink) = core_with("existing");
+            let original = core.session_config("existing");
+            let changes = reload(
+                &core,
+                "sessions:
+  - {id: existing, name: Replacement, type: service, command: unused}
+  - {id: existing, command: []}
+  - {id: new, name: New, type: service, command: unused}
+  - {id: new, name: Another, type: service, command: unused}
+",
+            );
+            assert_eq!(changes.len(), 2);
+            assert!(changes.iter().all(|change| change.action == "invalid"));
+            assert_eq!(core.session_config("existing"), original);
+            assert!(core.snapshot("new").is_none());
+            assert!(sink.names().is_empty());
+        }
+
+        #[test]
+        fn a_temporary_session_survives_missing_and_conflicting_file_entries() {
+            let core = SessionCore::without_listener();
+            let mut config = service("temporary");
+            core.register_temporary(&mut config).unwrap();
+            let runtime = core.snapshot("temporary");
+            assert!(reload(&core, "sessions: []\n").is_empty());
+            let mut changed = config.clone();
+            changed.name = "File entry".to_owned();
+            let changes =
+                core.reload_configurations(vec![changed], &["temporary".to_owned()], &[], true);
+            assert_eq!(changes[0].action, "invalid");
+            assert_eq!(core.session_config("temporary"), Some(config));
+            assert_eq!(core.snapshot("temporary"), runtime);
+            assert!(core.session_entry("temporary").unwrap().temporary);
+        }
+
+        #[test]
+        fn legal_empty_documents_remove_only_settled_configured_entries() {
+            for text in ["", "# empty\n", "sessions: []\n"] {
+                let sink = Arc::new(RecordingSink::default());
+                let core = SessionCore::new(sink.clone());
+                for (id, status) in [
+                    ("stopped", SessionStatus::Stopped),
+                    ("exited", SessionStatus::Exited),
+                    ("failed", SessionStatus::Error),
+                    ("starting", SessionStatus::Starting),
+                    ("running", SessionStatus::Running),
+                    ("stopping", SessionStatus::Stopping),
+                ] {
+                    core.register(service(id)).unwrap();
+                    force_status(&core, id, status);
+                }
+                let mut temporary = service("temporary");
+                core.register_temporary(&mut temporary).unwrap();
+                let changes = reload(&core, text);
+                assert_eq!(changes.iter().filter(|c| c.action == "removed").count(), 3);
+                assert_eq!(changes.iter().filter(|c| c.action == "deferred").count(), 3);
+                for id in ["stopped", "exited", "failed"] {
+                    assert!(core.snapshot(id).is_none(), "{id}");
+                }
+                for id in ["starting", "running", "stopping", "temporary"] {
+                    assert!(core.snapshot(id).is_some(), "{id}");
+                }
+                assert_eq!(
+                    sink.names(),
+                    [
+                        "session-removed",
+                        "app-summary-changed",
+                        "session-removed",
+                        "app-summary-changed",
+                        "session-removed",
+                        "app-summary-changed",
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn explicit_removal_gate_keeps_missing_entries() {
+            let (core, sink) = core_with("keep");
+            assert!(core
+                .reload_configurations(Vec::new(), &[], &[], false)
+                .is_empty());
+            assert!(core.snapshot("keep").is_some());
+            assert!(sink.names().is_empty());
+        }
+
+        #[test]
+        fn new_entries_are_announced_stopped_without_launching_commands() {
+            let sink = Arc::new(RecordingSink::default());
+            let core = SessionCore::new(sink.clone());
+            let mut config = service("new");
+            config.command = Some("this-command-does-not-exist".to_owned());
+            let changes = core.reload_configurations(vec![config], &["new".to_owned()], &[], true);
+            assert_eq!(changes[0].action, "added");
+            let runtime = core.snapshot("new").unwrap();
+            assert_eq!(runtime.status, SessionStatus::Stopped);
+            assert!(runtime.pid.is_none());
+            assert!(runtime.run_id.is_none());
+            assert!(runtime.started_at.is_none());
+            assert!(runtime.last_error.is_none());
+            assert_eq!(sink.names(), ["session-created", "app-summary-changed"]);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_live_error_tree_survives_reload_even_after_its_root_exits() {
+            let (core, sink) = core_with("tree");
+            let process = Arc::new(
+                ManagedProcess::spawn(ProcessSpec::new("cmd.exe", std::env::temp_dir()).with_args(
+                    vec![
+                        "/c".to_owned(),
+                        "start /b ping -n 120 127.0.0.1 > NUL".to_owned(),
+                    ],
+                ))
+                .expect("start a launcher with a child"),
+            );
+            process
+                .wait_for_exit(std::time::Duration::from_secs(10))
+                .expect("the launcher exits");
+            assert!(!process.is_running());
+            assert!(
+                !process.tree_pids().unwrap().is_empty(),
+                "the child remains owned"
+            );
+            let handle = core.handle("tree").unwrap();
+            {
+                let mut state = lock(&handle);
+                state.run = Some(Run::Process(process.clone()));
+                state.runtime.status = SessionStatus::Error;
+            }
+            let original = core.session_config("tree").unwrap();
+            let mut changed = original.clone();
+            changed.name = "Changed after cleanup".to_owned();
+            let updates =
+                core.reload_configurations(vec![changed.clone()], &["tree".to_owned()], &[], true);
+            let removals = reload(&core, "sessions: []\n");
+            assert_eq!(updates[0].action, "deferred");
+            assert_eq!(removals[0].action, "deferred");
+            assert_eq!(core.session_config("tree"), Some(original));
+            assert!(
+                matches!(&lock(&handle).run, Some(Run::Process(run)) if Arc::ptr_eq(run, &process))
+            );
+            assert!(!process.tree_pids().unwrap().is_empty());
+            assert!(sink.names().is_empty());
+
+            process.force_stop().expect("settle the whole child tree");
+            assert!(process.tree_pids().unwrap().is_empty());
+            assert_eq!(
+                core.reload_configurations(vec![changed], &["tree".to_owned()], &[], true)[0]
+                    .action,
+                "updated"
+            );
+            assert_eq!(core.snapshot("tree").unwrap().status, SessionStatus::Error);
+            assert_eq!(reload(&core, "sessions: []\n")[0].action, "removed");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn stopping_a_real_run_does_not_apply_deferred_config_until_reloaded() {
+            let (core, _) = core_with_command("live", LONG_RUNNING);
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["live"],
+            };
+            let started = core.start("live").expect("start the real run");
+            let original = core.session_config("live").unwrap();
+            let mut changed = original.clone();
+            changed.command = Some("never-execute-this-command".to_owned());
+            assert_eq!(
+                core.reload_configurations(vec![changed.clone()], &["live".to_owned()], &[], true)
+                    [0]
+                .action,
+                "deferred"
+            );
+            assert_eq!(core.snapshot("live").unwrap().run_id, started.run_id);
+            assert_eq!(core.snapshot("live").unwrap().pid, started.pid);
+            assert_eq!(reload(&core, "sessions: []\n")[0].action, "deferred");
+
+            core.force_stop("live")
+                .expect("stop and drain the real run");
+            assert_eq!(core.session_config("live"), Some(original));
+            let handle = core.handle("live").unwrap();
+            assert!(
+                lock(&handle).run.is_some(),
+                "a stopped run retains its history handle"
+            );
+            assert!(!lock(&handle).run.as_ref().unwrap().holds_live_process());
+            let mut runtime = core.snapshot("live").unwrap();
+            runtime.logging = changed.logging.clone();
+            let output = core.terminal_buffer("live");
+            let record = lock(&handle).record.clone();
+            assert_eq!(
+                core.reload_configurations(vec![changed], &["live".to_owned()], &[], true)[0]
+                    .action,
+                "updated"
+            );
+            assert_eq!(core.snapshot("live"), Some(runtime));
+            assert_eq!(core.terminal_buffer("live"), output);
+            assert_eq!(lock(&handle).record, record);
+            assert_eq!(reload(&core, "sessions: []\n")[0].action, "removed");
+            assert!(core.snapshot("live").is_none());
+        }
+
+        #[test]
+        fn reload_events_hold_neither_registry_nor_session_locks() {
+            #[derive(Default)]
+            struct LockCheckingSink(Mutex<Option<SessionCore>>);
+            impl EventSink for LockCheckingSink {
+                fn publish(&self, _event: SessionEvent) {
+                    let core = lock(&self.0).clone().unwrap();
+                    let sessions = core
+                        .sessions
+                        .try_lock()
+                        .expect("event holds no registry lock");
+                    for state in sessions.values() {
+                        drop(state.try_lock().expect("event holds no session lock"));
+                    }
+                }
+            }
+            let sink = Arc::new(LockCheckingSink::default());
+            let core = SessionCore::new(sink.clone());
+            *lock(&sink.0) = Some(core.clone());
+            let mut config = service("event");
+            assert_eq!(
+                core.reload_configurations(vec![config.clone()], &[], &[], false)[0].action,
+                "added"
+            );
+            config.name = "Changed".to_owned();
+            assert_eq!(
+                core.reload_configurations(vec![config], &[], &[], false)[0].action,
+                "updated"
+            );
+            assert_eq!(reload(&core, "sessions: []\n")[0].action, "removed");
+            lock(&sink.0).take();
+        }
+
+        #[test]
+        fn reload_never_removes_a_replacement_registered_during_its_events() {
+            #[derive(Default)]
+            struct ReplaceDuringEvent(Mutex<Option<SessionCore>>);
+            impl EventSink for ReplaceDuringEvent {
+                fn publish(&self, event: SessionEvent) {
+                    if matches!(event, SessionEvent::Created(_)) {
+                        let core = lock(&self.0).take().unwrap();
+                        assert!(core.unregister("replaced"));
+                        let mut config = service("replaced");
+                        config.name = "Concurrent registration".to_owned();
+                        core.register(config).unwrap();
+                    }
+                }
+            }
+            let sink = Arc::new(ReplaceDuringEvent::default());
+            let core = SessionCore::new(sink.clone());
+            core.register(service("replaced")).unwrap();
+            *lock(&sink.0) = Some(core.clone());
+            let changes =
+                core.reload_configurations(vec![service("new")], &["new".to_owned()], &[], true);
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].action, "added");
+            assert_eq!(
+                core.session_config("replaced").unwrap().name,
+                "Concurrent registration"
+            );
+        }
     }
 
     mod log_content_tests {
@@ -9570,6 +10184,34 @@ mod tests {
             assert!(adoption.unwrap_err().message.contains("live run"));
             assert_eq!(after.pid, started.pid);
             assert!(!after.external);
+        }
+
+        #[test]
+        fn reload_configurations_retains_an_adopted_instance_even_in_error() {
+            let (core, sink) = core_with_window_entry("adopted");
+            let mut outsider = Outsider::start();
+            core.adopt("adopted", outsider.identity, outsider.open())
+                .unwrap();
+            force_status(&core, "adopted", SessionStatus::Error);
+            let original = core.session_config("adopted").unwrap();
+            let runtime = core.snapshot("adopted");
+            let events = sink.names().len();
+            let mut changed = original.clone();
+            changed.name = "Changed".to_owned();
+            let updated =
+                core.reload_configurations(vec![changed], &["adopted".to_owned()], &[], true);
+            let removed = core.reload_configurations(Vec::new(), &[], &[], true);
+            assert_eq!(updated[0].action, "deferred");
+            assert_eq!(removed[0].action, "deferred");
+            assert_eq!(core.session_config("adopted"), Some(original));
+            assert_eq!(core.snapshot("adopted"), runtime);
+            assert_eq!(sink.names().len(), events);
+            assert!(outsider.is_alive());
+            core.release_adopted("adopted")
+                .expect("release without stopping the outsider");
+            assert!(outsider.is_alive());
+            let removed = core.reload_configurations(Vec::new(), &[], &[], true);
+            assert_eq!(removed[0].action, "removed");
         }
 
         /// The core promise: the session reports the application as running,

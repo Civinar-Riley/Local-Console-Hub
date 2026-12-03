@@ -1641,14 +1641,105 @@ async function verifyExistingFlows() {
   }
 }
 
+async function verifyConfigMaintenance() {
+  const yaml = (name) => `sessions:
+  - id: kept
+    name: ${name}
+    type: terminal
+    shell: pwsh
+    logging: {mode: off, source: none}
+`;
+  const app = await launch("config-maintenance", `${yaml("Kept Terminal")}
+  - id: removed
+    name: Removed Application
+    type: service
+    command: pwsh -NoProfile -Command Start-Sleep 120
+`);
+  try {
+    const page = app.page;
+    await ipc(page, "start_session", { sessionId: "kept" });
+    const before = await ipc(page, "get_session", { sessionId: "kept" });
+    const attachment = await ipc(page, "attach_terminal", { sessionId: "kept" });
+    assert.equal(before.status, "running");
+    await writeFile(app.configPath, yaml("Renamed Terminal"));
+    const reloaded = await ipc(page, "reload_config");
+    assert.equal(reloaded.changes.find((row) => row.sessionId === "kept")?.action, "deferred");
+    assert.equal(reloaded.changes.find((row) => row.sessionId === "removed")?.action, "removed");
+    const after = await ipc(page, "get_session", { sessionId: "kept" });
+    assert.deepEqual([after.status, after.pid, after.runId], [before.status, before.pid, before.runId]);
+    assert.equal((await ipc(page, "attach_terminal", { sessionId: "kept" })).generation, attachment.generation);
+    assert.equal((await ipc(page, "list_session_configs"))[0].name, "Kept Terminal");
+    await screenshot(page, "config-reload-running-preserved");
+
+    const source = `sessions:
+  - id: imported
+    name: Imported Application
+    type: service
+    command: pwsh -NoProfile -Command Start-Sleep 120
+  - id: invalid
+    name: Missing Directory
+    type: service
+    command: pwsh
+    cwd: '${join(app.root, "does-not-exist").replaceAll("'", "''")}'
+`;
+    const fileBeforePreview = await readFile(app.configPath, "utf8");
+    const preview = await ipc(page, "preview_config_import", { content: source });
+    assert.equal(preview.entries[0].kind, "add");
+    assert.equal(preview.entries[1].kind, "invalid");
+    assert.equal(await readFile(app.configPath, "utf8"), fileBeforePreview);
+    const imported = await ipc(page, "apply_config_import", {
+      content: source,
+      originalConfig: preview.originalConfig,
+      selectedIndices: [1],
+      includeUiPreferences: false,
+    });
+    assert.equal(imported.changes.find((row) => row.sessionId === "imported")?.action, "added");
+    assert.equal((await ipc(page, "get_session", { sessionId: "imported" })).status, "stopped");
+    assert.equal((await ipc(page, "get_session", { sessionId: "kept" })).pid, before.pid);
+
+    const saved = await readFile(app.configPath, "utf8");
+    const roundtrip = await ipc(page, "preview_config_import", { content: saved });
+    assert.equal(roundtrip.entries.length, 2);
+    assert.equal(roundtrip.errors.length, 0);
+    assert.ok(roundtrip.entries.every((entry) => entry.kind === "unchanged"));
+    await writeFile(app.configPath, "sessions: [\n");
+    const invalid = await ipc(page, "reload_config");
+    assert.ok(invalid.report.errors.length > 0);
+    assert.equal((await ipc(page, "list_sessions")).length, 2);
+    assert.equal((await ipc(page, "get_session", { sessionId: "kept" })).pid, before.pid);
+    await writeFile(app.configPath, saved);
+    await ipc(page, "stop_session", { sessionId: "kept" });
+    const settled = await ipc(page, "reload_config");
+    assert.equal(settled.changes.find((row) => row.sessionId === "kept")?.action, "updated");
+    assert.equal((await ipc(page, "list_session_configs")).find((row) => row.id === "kept").name, "Renamed Terminal");
+    await screenshot(page, "config-reload-after-stop");
+    return {
+      retainedPid: before.pid,
+      retainedRunId: before.runId,
+      selectiveImport: true,
+      invalidDocumentPreservedSessions: true,
+      nativeFileDialogs: "not exercised; import content and reload checked over real IPC",
+    };
+  } finally {
+    await app.stop();
+  }
+}
+
 try {
-  if (process.argv[3] !== "--removal-only") await verifyV02Regressions();
-  if (process.argv[3] !== "--v02-only") {
-    await check(
-      "saved application removal: cancel, running refusal, persistence and restart",
-      verifyApplicationRemoval,
-    );
-    if (process.argv[3] !== "--removal-only") await verifyExistingFlows();
+  if (process.argv[3] === "--config-maintenance-only") {
+    await check("configuration maintenance preserves live runs and imports selected entries", verifyConfigMaintenance);
+  } else {
+    if (process.argv[3] !== "--removal-only") await verifyV02Regressions();
+    if (process.argv[3] !== "--v02-only") {
+      await check(
+        "saved application removal: cancel, running refusal, persistence and restart",
+        verifyApplicationRemoval,
+      );
+      if (process.argv[3] !== "--removal-only") {
+        await verifyExistingFlows();
+        await check("configuration maintenance preserves live runs and imports selected entries", verifyConfigMaintenance);
+      }
+    }
   }
 } catch (error) {
   report.error = String(error.stack ?? error);

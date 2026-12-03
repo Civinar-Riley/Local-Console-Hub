@@ -7,6 +7,7 @@
 //! (spec §13); no process is ever launched from here.
 
 mod dto;
+mod maintenance;
 mod model;
 mod paths;
 mod save;
@@ -16,6 +17,7 @@ pub use dto::{
     ConfigFileStatusDto, ConfigReportDto, EffectiveLoggingDto, SessionConfigDto,
     SessionConfigErrorDto,
 };
+pub use maintenance::{inspect_document, ConfigDocument};
 pub use model::{
     DisplayMode, EffectiveLogMode, EffectiveLogging, LifecycleOwner, LogMode, LogSource,
     LoggingConfig, RawConfigFile, RawSessionConfig, SessionConfig, SessionType,
@@ -25,8 +27,8 @@ pub use paths::{
     run_log_path, run_metadata_path, session_log_dir, AppPaths,
 };
 pub use save::{
-    append_session, remove_saved_session, save_session, session_ids, update_saved_session,
-    SaveError,
+    append_session, merge_session_entries, remove_saved_session, replace_config_text, save_session,
+    session_ids, update_saved_session, SaveError,
 };
 // Crate-visible, and only under `cargo test`: the release guards in
 // `crate::release` compare the bundle's product name against this. The

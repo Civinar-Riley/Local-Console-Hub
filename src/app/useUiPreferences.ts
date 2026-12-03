@@ -112,6 +112,29 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     return operation;
   };
 
+  const importPreferences = <T extends { preferences?: UiPreferences }>(apply: () => Promise<T>): Promise<T> => {
+    const interruptedRead = snapshot.loading;
+    let imported = false;
+    ++readRequest;
+    update({ saving: snapshot.saving + 1, loading: false });
+    const operation = writes.then(async () => {
+      try {
+        const result = await apply();
+        if (result.preferences !== undefined) {
+          if (!isUiPreferences(result.preferences)) throw new Error("导入的高亮规则回复格式无效。");
+          update({ preferences: result.preferences, loaded: true, readError: null });
+          imported = true;
+        }
+        return result;
+      } finally {
+        update({ saving: snapshot.saving - 1 });
+        if (interruptedRead && !imported && snapshot.saving === 0) void reload();
+      }
+    });
+    writes = operation.catch(() => undefined);
+    return operation;
+  };
+
   const overridesFor = (sessionId: string) =>
     snapshot.temporarySessions[sessionId] ?? snapshot.preferences.sessions[sessionId];
 
@@ -124,6 +147,7 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     reload,
     cancelRead: () => { ++readRequest; },
     save,
+    importPreferences,
     draftFor(target: HighlightRulesTarget): HighlightSessionOverrides {
       return target.scope === "global"
         ? copyOverrides({ disabledGlobalRuleIds: [], rules: snapshot.preferences.rules })
@@ -141,5 +165,5 @@ export function useUiPreferences() {
     void store.reload();
     return store.cancelRead;
   }, [store]);
-  return { ...snapshot, reload: store.reload, save: store.save, draftFor: store.draftFor, rulesFor: store.rulesFor };
+  return { ...snapshot, reload: store.reload, save: store.save, importPreferences: store.importPreferences, draftFor: store.draftFor, rulesFor: store.rulesFor };
 }

@@ -5,6 +5,8 @@ import TitleBar from "../components/title-bar/TitleBar";
 import AppUpdateDialog from "../components/app-update/AppUpdateDialog";
 import { useAppUpdate } from "./useAppUpdate";
 import { useUiPreferences } from "./useUiPreferences";
+import { useConfigMaintenance } from "./useConfigMaintenance";
+import ConfigMaintenanceDialog from "../components/config-maintenance/ConfigMaintenanceDialog";
 import HighlightRulesDialog from "../components/highlight-rules/HighlightRulesDialog";
 import type { HighlightRulesTarget } from "../components/highlight-rules/preferences";
 import Sidebar from "../components/sidebar/Sidebar";
@@ -89,6 +91,11 @@ export default function App() {
   const [highlightRulesTarget, setHighlightRulesTarget] = useState<HighlightRulesTarget | null>(null);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const registry = useSessionRegistry(connection);
+  const [configMaintenanceOpen, setConfigMaintenanceOpen] = useState(false);
+  const configMaintenance = useConfigMaintenance(
+    (result) => registry.adoptConfigReport(result.report),
+    (apply) => uiPreferences.importPreferences(apply),
+  );
   // The form's own read-only question (#66), kept apart from the session
   // registry because a launch method that has not been saved is not a session.
   const recommendDisplay = useDisplayAdvice();
@@ -282,7 +289,7 @@ export default function App() {
     return effectiveHighlightRules(uiPreferenceData, selectedHighlightSessionId, overrides);
   }, [selectedHighlightSessionId, uiPreferenceData, temporarySessions]);
   const counts = useMemo(() => liveCounts(sessions), [sessions]);
-  const diagnosticSessionCount = registry.configReport?.sessions.length ?? sessions.length;
+  const diagnosticSessionCount = sessions.length;
   // The registry's action error speaks until something newer happens: an
   // error reported after the last notice keeps the line, and any notice the
   // user earns afterwards — a copy, a save, a log action — takes it back. A
@@ -714,6 +721,7 @@ export default function App() {
         onToggleDrawer={() => setDrawerOpen((open) => !open)}
         onOpenUpdates={() => setUpdatesOpen(true)}
         onOpenHighlightRules={() => setHighlightRulesTarget({ scope: "global" })}
+        onOpenConfig={registry.live ? () => setConfigMaintenanceOpen(true) : undefined}
         onNotice={setNotice}
       />
       <div className={`app-main${narrow ? " app-main--narrow" : ""}`}>
@@ -782,6 +790,8 @@ export default function App() {
                   report={registry.configReport}
                   error={registry.configReportError}
                   sessionCount={diagnosticSessionCount}
+                  reloading={configMaintenance.busy}
+                  onReload={registry.live ? () => { setConfigMaintenanceOpen(true); void configMaintenance.controller.reload(); } : undefined}
                 />
                 {!registry.loading && (
                   <div className="workspace__empty-hint">
@@ -817,6 +827,8 @@ export default function App() {
                   report={registry.configReport}
                   error={registry.configReportError}
                   sessionCount={diagnosticSessionCount}
+                  reloading={configMaintenance.busy}
+                  onReload={registry.live ? () => { setConfigMaintenanceOpen(true); void configMaintenance.controller.reload(); } : undefined}
                 />
                 {registry.live && selected.runtime.status === "running" && (
                   <SessionResources key={selected.config.id} sessionId={selected.config.id} />
@@ -896,6 +908,9 @@ export default function App() {
       {removeApplicationDialog}
       {openChoiceDialog}
       {occupancyDialog}
+      {configMaintenanceOpen && (
+        <ConfigMaintenanceDialog maintenance={configMaintenance} onClose={() => setConfigMaintenanceOpen(false)} />
+      )}
       {highlightRulesTarget !== null && (
         <HighlightRulesDialog
           key={highlightRulesTarget.scope === "global" ? "global" : highlightRulesTarget.sessionId}

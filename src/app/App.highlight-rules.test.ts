@@ -51,6 +51,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("./useBackendPing", () => ({ useBackendPing: () => ({ state: "connected", version: "0.4.1" }) }));
 vi.mock("./useAppUpdate", () => ({ useAppUpdate: () => ({}) }));
 vi.mock("./useUiPreferences", () => ({ useUiPreferences: vi.fn() }));
+vi.mock("./useConfigMaintenance", () => ({ useConfigMaintenance: () => ({ busy: false, controller: { reload: vi.fn() } }) }));
 vi.mock("./useSessionRegistry", () => ({ useSessionRegistry: vi.fn() }));
 vi.mock("./useDisplayAdvice", () => ({ useDisplayAdvice: () => vi.fn() }));
 vi.mock("./useApplicationDiscovery", () => ({ useApplicationDiscovery: () => ({ pick: vi.fn(), scan: vi.fn() }) }));
@@ -90,6 +91,7 @@ beforeEach(() => {
     preferences: createDefaultUiPreferences(), temporarySessions: {},
     loaded: true, loading: false, readError: null, saving: 0,
     reload: vi.fn(async () => {}),
+    importPreferences: (apply) => apply(),
     save: vi.fn(async () => ({ ok: true as const, persistence: "disk" as const })),
     draftFor: vi.fn(() => ({ rules: [], disabledGlobalRuleIds: [] })),
     rulesFor: vi.fn(() => createDefaultUiPreferences().rules),

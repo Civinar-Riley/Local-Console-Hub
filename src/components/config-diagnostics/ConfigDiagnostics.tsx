@@ -8,6 +8,8 @@ export interface ConfigDiagnosticsProps {
   sessionCount: number;
   /** Render a first-run or empty-config explanation when there are no sessions. */
   empty?: boolean;
+  onReload?: () => void;
+  reloading?: boolean;
 }
 
 function errorLocation(error: SessionConfigErrorDto): string {
@@ -24,6 +26,8 @@ export default function ConfigDiagnostics({
   error,
   sessionCount,
   empty = false,
+  onReload,
+  reloading = false,
 }: ConfigDiagnosticsProps) {
   const errors = report?.errors ?? [];
   const hasProblems = errors.length > 0 || error !== null;
@@ -45,15 +49,15 @@ export default function ConfigDiagnostics({
     ? error
     : errors.length > 0
       ? sessionCount > 0
-        ? `其余 ${sessionCount} 个有效会话仍可使用。修复配置后重启应用以重新加载。`
-        : "没有有效会话可显示；请修复下面的问题并重启应用。"
+        ? `当前 ${sessionCount} 个会话仍可使用。修复配置后点击“重新加载”。`
+        : "没有有效会话可显示；请修复下面的问题后重新加载。"
       : firstRun
         ? "首次使用，请点击下方“添加应用”保存常用应用，或点击“新建 PowerShell”直接打开终端。"
         : validEmpty
           ? "配置文件可正常读取，但当前没有会话条目。"
           : pending
             ? "正在读取配置状态…"
-            : "请检查应用的配置文件后重启。";
+            : "请检查应用的配置文件后重新加载。";
 
   const tone = error || (errors.length > 0 && sessionCount === 0) ? "error" : "warning";
 
@@ -73,6 +77,7 @@ export default function ConfigDiagnostics({
         )}
       </div>
       <p className="config-diagnostics__description">{description}</p>
+      {onReload && <button type="button" className="btn btn--secondary btn--sm" disabled={reloading} onClick={onReload}>{reloading ? "正在重新加载…" : "重新加载"}</button>}
       {errors.length > 0 && (
         <ul className="config-diagnostics__errors">
           {errors.map((item, index) => (

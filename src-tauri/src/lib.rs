@@ -124,13 +124,12 @@ pub fn run() {
         // lifecycle operation, and nothing gets a process until something asks
         // (spec §3, "UI does not own process truth" — nor does startup).
         .setup(move |app| {
-            let (core, config_report, ui_preferences) = app::bootstrap(app.handle().clone());
+            let (core, config_state, ui_preferences) = app::bootstrap(app.handle().clone());
             app.manage(core);
             app.manage(ui_preferences);
-            // The report is also where the config *path* lives: it is the one
-            // place that records which file this process read at startup, and
-            // the writer has to reach the same one (#64).
-            app.manage(config_report);
+            // All configuration commands share the bootstrap path, latest
+            // diagnostics and operation lock.
+            app.manage(config_state);
             // The window reads the launch request's selection from this same
             // value (`ipc::launch`), whichever process made the request: a
             // hand-off arriving on the pipe and this process's own start-up
@@ -171,6 +170,11 @@ pub fn run() {
             updater::install_update,
             ipc::launch::take_launch_focus,
             ipc::session::get_config_report,
+            ipc::config_maintenance::read_config_import,
+            ipc::config_maintenance::export_config,
+            ipc::config_maintenance::preview_config_import,
+            ipc::config_maintenance::apply_config_import,
+            ipc::config_maintenance::reload_config,
             ipc::ui_preferences::get_ui_preferences,
             ipc::ui_preferences::save_ui_preferences,
             ipc::session::list_sessions,

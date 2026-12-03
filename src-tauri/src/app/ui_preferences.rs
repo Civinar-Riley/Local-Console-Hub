@@ -121,12 +121,55 @@ impl UiPreferencesState {
         validate(&preferences).map_err(|message| UiPreferencesError::new(SAVE, message))?;
         // Never let a caller's defaults replace an unreadable or invalid file.
         self.read(SAVE)?;
-        let path = self.path(SAVE)?;
-        let contents = serde_json::to_string_pretty(&preferences)
-            .map_err(|error| UiPreferencesError::new(SAVE, format!("无法编码界面偏好：{error}")))?;
+        self.write(preferences, SAVE)
+    }
+
+    /// Import only the selected sessions' overrides while holding the same lock
+    /// as the preferences editor. An omitted override removes that selection's
+    /// old override; unrelated sessions retain their local settings.
+    pub(crate) fn import_selected(
+        &self,
+        incoming: &UiPreferences,
+        selected_ids: &[String],
+    ) -> Result<UiPreferences, UiPreferencesError> {
+        const IMPORT: &str = "apply_config_import";
+        let _access = self
+            .access
+            .lock()
+            .map_err(|_| UiPreferencesError::new(IMPORT, "界面偏好状态不可用，请重启应用。"))?;
+        validate(incoming).map_err(|message| UiPreferencesError::new(IMPORT, message))?;
+        let mut preferences = self.read(IMPORT)?;
+        preferences.rules = incoming.rules.clone();
+        for id in selected_ids {
+            match incoming.sessions.get(id) {
+                Some(overrides) => {
+                    preferences.sessions.insert(id.clone(), overrides.clone());
+                }
+                None => {
+                    preferences.sessions.remove(id);
+                }
+            }
+        }
+        validate(&preferences).map_err(|message| UiPreferencesError::new(IMPORT, message))?;
+        self.write(preferences, IMPORT)
+    }
+
+    pub(crate) fn file_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn write(
+        &self,
+        preferences: UiPreferences,
+        operation: &str,
+    ) -> Result<UiPreferences, UiPreferencesError> {
+        let path = self.path(operation)?;
+        let contents = serde_json::to_string_pretty(&preferences).map_err(|error| {
+            UiPreferencesError::new(operation, format!("无法编码界面偏好：{error}"))
+        })?;
         write_atomically(path, &contents).map_err(|error| {
             UiPreferencesError::new(
-                SAVE,
+                operation,
                 format!("无法保存界面偏好 `{}`：{error}", path.display()),
             )
         })?;
@@ -172,7 +215,7 @@ impl UiPreferencesState {
     }
 }
 
-fn validate(preferences: &UiPreferences) -> Result<(), String> {
+pub(crate) fn validate(preferences: &UiPreferences) -> Result<(), String> {
     if preferences.schema_version != 1 {
         return Err("界面偏好的 schemaVersion 必须为 1。".to_owned());
     }

@@ -59,6 +59,7 @@ export interface SessionRegistry {
   configReport: ConfigReportDto | null;
   /** Failure to retrieve the report IPC payload itself. */
   configReportError: string | null;
+  adoptConfigReport(report: ConfigReportDto): void;
   /**
    * Open a session (#64, spec #59 decision 10): start it if nothing is
    * running, and answer with the run it already has if something is.
@@ -537,6 +538,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       initializationError,
       configReport,
       configReportError,
+      adoptConfigReport: (report: ConfigReportDto) => controller.current?.adoptConfigReport(report),
       // Opening goes through the activation semantics (#64), not a bare
       // start: the same call a launch request handed to the Hub performs, so
       // the two entries cannot disagree about what "open" means.

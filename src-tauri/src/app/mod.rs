@@ -14,6 +14,7 @@
 
 pub mod activation;
 pub mod applications;
+pub mod config_maintenance;
 pub mod discovery;
 pub mod external;
 pub mod form;
@@ -63,7 +64,7 @@ pub fn bootstrap<R: Runtime>(
     app: AppHandle<R>,
 ) -> (
     SessionCore,
-    ConfigReportDto,
+    config_maintenance::ConfigState,
     ui_preferences::UiPreferencesState,
 ) {
     let paths = AppPaths::from_env();
@@ -80,7 +81,11 @@ pub fn bootstrap<R: Runtime>(
         &core,
         paths.as_ref().map(|paths| paths.config_file.as_path()),
     );
-    (core, report, ui_preferences)
+    let config_state = config_maintenance::ConfigState::new(
+        paths.as_ref().map(|paths| paths.config_file.clone()),
+        report,
+    );
+    (core, config_state, ui_preferences)
 }
 
 /// Register valid sessions from the user's config file and retain its report
@@ -109,7 +114,7 @@ pub fn register_configured(core: &SessionCore, config_file: Option<&Path>) -> Co
                 ConfigFileStatusDto::Unreadable,
                 Some(config_file.to_string_lossy().into_owned()),
                 format!(
-                    "无法读取配置文件 `{}`：{error}。请检查文件权限后重启应用。",
+                    "无法读取配置文件 `{}`：{error}。请检查文件权限后重新加载配置。",
                     config_file.display()
                 ),
             );

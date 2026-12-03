@@ -108,6 +108,7 @@ beforeEach(() => {
     initializationError: null,
     configReport: { fileStatus: "missing", configPath: "config.yaml", sessions: [], errors: [] },
     configReportError: null,
+    adoptConfigReport: vi.fn(),
     activate: vi.fn(),
     resolveOpen: vi.fn(),
     stop: vi.fn(),

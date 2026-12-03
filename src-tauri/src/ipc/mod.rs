@@ -27,6 +27,7 @@
 // `generate_handler!` resolves each command through hidden items the macro
 // emits beside the function, so commands are registered by their own module
 // path (`ipc::session::start_session`) rather than re-exported here.
+pub mod config_maintenance;
 pub mod confirm_end;
 pub mod discovery;
 pub mod launch;

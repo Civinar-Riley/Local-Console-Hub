@@ -25,7 +25,7 @@ describe("ConfigDiagnostics", () => {
     );
 
     expect(markup).toContain('aria-label="配置诊断"');
-    expect(markup).toContain("其余 2 个有效会话仍可使用");
+    expect(markup).toContain("当前 2 个会话仍可使用");
     expect(markup).toContain("第 2 项 · broken-api · port");
     expect(markup).toContain("port 0 is invalid");
     expect(markup).toContain("config.yaml");

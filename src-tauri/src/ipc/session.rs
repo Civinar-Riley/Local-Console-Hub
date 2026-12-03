@@ -23,6 +23,7 @@ use crate::app::applications::{
     add_application as register_application, update_application as update_saved_application,
     NewApplication,
 };
+use crate::app::config_maintenance::ConfigState;
 use crate::app::form::FormError;
 use crate::app::terminals::{save_terminal_config as save_terminal, SaveTerminal};
 use crate::config::{ConfigReportDto, SessionConfigDto};
@@ -71,12 +72,10 @@ impl CreatedSessionDto {
     }
 }
 
-/// The startup config-loading and validation report. The report is captured
-/// once during bootstrap; this read-only command never edits or reloads the
-/// user's config file.
-#[tauri::command]
-pub fn get_config_report(report: State<'_, ConfigReportDto>) -> ConfigReportDto {
-    report.inner().clone()
+/// The latest loading and validation report, serialized with config edits.
+#[tauri::command(async)]
+pub fn get_config_report(config: State<'_, ConfigState>) -> Result<ConfigReportDto, String> {
+    config.report()
 }
 
 /// Every session's snapshot, in id order.
@@ -134,17 +133,17 @@ pub fn create_temporary_terminal(
 /// The failure carries the form field it belongs to when there is one, so the
 /// dialog can put the message beside the input rather than only in a banner.
 ///
-/// The file to write is taken from the startup report, which is where the app
-/// records the path it actually read — not from `AppPaths::from_env()` again,
-/// which could resolve differently from the file the registry was built from.
+/// Every writer uses the same ConfigState lock and bootstrap path; a successful
+/// save refreshes the report before another configuration operation can run.
 #[tauri::command(async)]
 pub fn add_application(
     core: State<'_, SessionCore>,
-    report: State<'_, ConfigReportDto>,
+    config: State<'_, ConfigState>,
     form: NewApplication,
 ) -> Result<CreatedSessionDto, FormError> {
-    let config_file = report.config_path.as_deref().map(std::path::Path::new);
-    register_application(&core, config_file, form).map(CreatedSessionDto::configured)
+    config
+        .edit(&core, |path| register_application(&core, path, form))
+        .map(CreatedSessionDto::configured)
 }
 
 /// Edit a configured application's launch configuration.
@@ -155,17 +154,19 @@ pub fn add_application(
 /// answers with, so the window can re-render the row from the write that just
 /// landed.
 ///
-/// The file to write comes from the startup report for the same reason
-/// [`add_application`] does.
+/// The file and operation lock come from the same ConfigState used by
+/// [`add_application`].
 #[tauri::command(async)]
 pub fn update_application(
     core: State<'_, SessionCore>,
-    report: State<'_, ConfigReportDto>,
+    config: State<'_, ConfigState>,
     session_id: String,
     form: NewApplication,
 ) -> Result<CreatedSessionDto, FormError> {
-    let config_file = report.config_path.as_deref().map(std::path::Path::new);
-    update_saved_application(&core, config_file, &session_id, form)
+    config
+        .edit(&core, |path| {
+            update_saved_application(&core, path, &session_id, form)
+        })
         .map(CreatedSessionDto::configured)
 }
 
@@ -218,17 +219,18 @@ impl From<crate::app::recommend::DisplayAdvice> for DisplayAdviceDto {
 /// list that may not have caught up — and the runtime in it is the run that was
 /// already going.
 ///
-/// The file to write comes from the startup report for the same reason
-/// [`add_application`] does: it records the file this process actually read.
+/// The file and operation lock come from the same ConfigState used by
+/// [`add_application`].
 #[tauri::command(async)]
 pub fn save_terminal_config(
     core: State<'_, SessionCore>,
-    report: State<'_, ConfigReportDto>,
+    config: State<'_, ConfigState>,
     session_id: String,
     form: SaveTerminal,
 ) -> Result<CreatedSessionDto, FormError> {
-    let config_file = report.config_path.as_deref().map(std::path::Path::new);
-    save_terminal(&core, config_file, &session_id, form).map(CreatedSessionDto::configured)
+    config
+        .edit(&core, |path| save_terminal(&core, path, &session_id, form))
+        .map(CreatedSessionDto::configured)
 }
 
 /// Open a session: start it, or select the run it already has (#64).
@@ -570,15 +572,15 @@ pub fn open_session_cwd(
 #[tauri::command(async)]
 pub fn remove_application(
     core: State<'_, SessionCore>,
-    report: State<'_, ConfigReportDto>,
+    config: State<'_, ConfigState>,
     session_id: String,
 ) -> Result<(), SessionError> {
-    let path = report.config_path.as_deref().ok_or_else(|| SessionError {
-        kind: crate::session::core::SessionErrorKind::Failed,
-        session_id: session_id.clone(),
-        operation: "remove_application".to_owned(),
-        message: "无法确定配置文件位置".to_owned(),
-        from: None,
-    })?;
-    core.remove_application(&session_id, std::path::Path::new(path))
+    let failed = |message| SessionError::failed(&session_id, "remove_application", message, None);
+    let mut report = config.lock().map_err(failed)?;
+    let path = config
+        .path()
+        .ok_or_else(|| failed("无法确定配置文件位置".to_owned()))?;
+    core.remove_application(&session_id, path)?;
+    *report = config.latest_report(&core);
+    Ok(())
 }

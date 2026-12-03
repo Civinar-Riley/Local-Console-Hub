@@ -229,6 +229,36 @@ pub fn update_saved_session(
     replace(path, original, &updated)
 }
 
+/// Merge selected entries in memory before writing any of the batch.
+///
+/// Existing ids use the same block edit as the application editor, including
+/// its refusal of duplicate target ids. New ids use the existing append rules.
+/// Unselected entries and their comments are left untouched.
+pub fn merge_session_entries(
+    text: &str,
+    entries: &[RawSessionConfig],
+) -> Result<String, SaveError> {
+    let mut updated = text.to_owned();
+    for entry in entries {
+        let id = entry.id.trim();
+        updated = if id_in(id, &updated) {
+            update_session_text(&updated, id, entry)?
+        } else {
+            append_session(&updated, entry)?
+        };
+    }
+    Ok(updated)
+}
+
+/// Commit a prepared document only if the file still matches the preview.
+pub fn replace_config_text(
+    path: &Path,
+    expected: Option<String>,
+    updated: &str,
+) -> Result<(), SaveError> {
+    replace(path, expected, updated)
+}
+
 pub fn remove_session_text(text: &str, id: &str) -> Result<String, SaveError> {
     let Shape::Sessions { item_indent } = scan(text)? else {
         return Err(SaveError::Unsafe("没有可移除的配置项".to_owned()));
@@ -1308,6 +1338,77 @@ sessions:
             1,
             "still exactly one file: the config"
         );
+    }
+
+    #[test]
+    fn merge_updates_and_appends_without_rewriting_unselected_entries() {
+        let unselected = "  # keep this broken entry\r\n  - id: broken\r\n    command: [] # still needs repair\r\n    unknown: 'keep me'\r\n";
+        let original = format!(
+            "# my applications\r\nsessions:\r\n  - id: ' app '\r\n    # keep the application note\r\n    name: Old\r\n    type: service\r\n    command: old\r\n{unselected}"
+        );
+        let updated = merge_session_entries(&original, &[service("app"), service("new")])
+            .expect("selected entries merge");
+
+        assert!(updated.starts_with("# my applications\r\nsessions:\r\n"));
+        assert!(updated.contains("# keep the application note\r\n"));
+        assert!(updated.contains(unselected), "{updated}");
+        assert!(!updated.replace("\r\n", "").contains('\n'));
+        assert_eq!(session_ids(&updated), ["app", "broken", "new"]);
+        let loaded = super::super::load_from_str(&updated);
+        assert_eq!(loaded.sessions.len(), 2);
+        assert_eq!(loaded.sessions[0].name, "App app");
+        assert_eq!(
+            loaded.sessions[0].command.as_deref(),
+            Some("node server.js")
+        );
+        assert_eq!(loaded.sessions[1].id, "new");
+        assert_eq!(loaded.errors.len(), 1);
+        assert_eq!(loaded.errors[0].index, 2);
+    }
+
+    #[test]
+    fn merge_duplicate_target_refuses_the_whole_batch_without_writing() {
+        let original = "sessions:\n  - id: duplicate\n    name: First\n  - id: ' duplicate '\n    name: Second\n";
+        let file = TempFile::with(original);
+        let error = merge_session_entries(original, &[service("new"), service("duplicate")])
+            .and_then(|updated| {
+                replace_config_text(file.path(), Some(original.to_owned()), &updated)
+            })
+            .expect_err("a later conflict must refuse the entire batch");
+
+        assert!(matches!(error, SaveError::Unsafe(_)));
+        assert_eq!(file.read(), original);
+        assert_eq!(file.sibling_count(), 1);
+    }
+
+    #[test]
+    fn replace_config_text_refuses_stale_existing_and_missing_file_previews() {
+        let current = "sessions: []\n# edited since preview\n";
+        let file = TempFile::with(current);
+        for expected in [Some("sessions: []\n".to_owned()), None] {
+            let error = replace_config_text(file.path(), expected, "sessions: []\n")
+                .expect_err("the current file is different from the preview");
+            assert!(matches!(error, SaveError::Changed));
+            assert_eq!(file.read(), current);
+            assert_eq!(file.sibling_count(), 1);
+        }
+    }
+
+    #[test]
+    fn replace_config_text_commits_a_prepared_batch_and_keeps_no_temp_file() {
+        let file = TempFile::missing();
+        let first = merge_session_entries("", &[service("first"), service("second")]).unwrap();
+        replace_config_text(file.path(), None, &first).expect("create the prepared document");
+        assert_eq!(file.read(), first);
+
+        let mut changed = service("first");
+        changed.name = "Changed".to_owned();
+        let updated = merge_session_entries(&first, &[changed, service("third")]).unwrap();
+        replace_config_text(file.path(), Some(first), &updated)
+            .expect("replace the whole prepared document");
+        assert_eq!(file.read(), updated);
+        assert_eq!(session_ids(&updated), ["first", "second", "third"]);
+        assert_eq!(file.sibling_count(), 1);
     }
 
     /// The ids a document defines, including a fresh one after a save, so the

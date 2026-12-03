@@ -44,6 +44,30 @@ function event(sessionId: string, status: SessionRuntimeDto["status"]) {
 }
 
 describe("the live session registry", () => {
+  it("adopts reload diagnostics without replacing live sessions or accepting a stale startup report", async () => {
+    const oldReport = deferred<unknown>();
+    const source = FIXTURE_SESSIONS[0];
+    const backend: SessionRegistryBackend = {
+      subscribe: async () => () => {},
+      listConfigs: vi.fn(async () => [source.config]),
+      listSessions: vi.fn(async () => [source.runtime]),
+      getConfigReport: () => oldReport.promise,
+    };
+    const reports: SessionRegistrySnapshot[] = [];
+    const watching = watchSessionRegistry(backend, (snapshot) => reports.push(snapshot));
+    await flushPromises();
+    await flushPromises();
+    const sessions = reports.at(-1)?.sessions;
+    const current = { ...CONFIG_REPORT, errors: [{ index: 2, message: "invalid path" }] };
+    watching.adoptConfigReport(current);
+    oldReport.resolve(CONFIG_REPORT);
+    await flushPromises();
+    expect(reports.at(-1)?.configReport).toBe(current);
+    expect(reports.at(-1)?.sessions).toBe(sessions);
+    expect(backend.listConfigs).toHaveBeenCalledOnce();
+    expect(backend.listSessions).toHaveBeenCalledOnce();
+    watching.stop();
+  });
   it("subscribes before reading and lets events during loading win over the older snapshot", async () => {
     const subscription = deferred<() => void>();
     const configs = deferred<unknown>();

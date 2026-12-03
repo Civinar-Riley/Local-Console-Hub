@@ -17,6 +17,7 @@ export interface TitleBarProps {
   onToggleDrawer: () => void;
   onOpenUpdates: () => void;
   onOpenHighlightRules?: () => void;
+  onOpenConfig?: () => void;
   /** Where a window control that the OS refused is reported. */
   onNotice?: (message: string) => void;
 }
@@ -47,6 +48,7 @@ export default function TitleBar({
   onToggleDrawer,
   onOpenUpdates,
   onOpenHighlightRules,
+  onOpenConfig,
   onNotice,
 }: TitleBarProps) {
   return (
@@ -85,6 +87,9 @@ export default function TitleBar({
         >
           高亮规则
         </button>
+      )}
+      {onOpenConfig && (
+        <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenConfig}>配置</button>
       )}
       <WindowControls onNotice={onNotice} />
     </header>

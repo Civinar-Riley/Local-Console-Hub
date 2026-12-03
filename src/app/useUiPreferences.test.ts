@@ -64,6 +64,58 @@ describe("UI preferences reply validation", () => {
 });
 
 describe("app-level UI preferences", () => {
+  it("serializes imports between saves and merges later edits onto imported preferences", async () => {
+    const ipc = host();
+    const store = createUiPreferencesStore(ipc);
+    await store.reload();
+    const firstReply = deferred<unknown>();
+    ipc.save.mockReturnValueOnce(firstReply.promise);
+    const first = store.save({ scope: "global" }, draft("before"));
+    const imported = { ...createDefaultUiPreferences(), rules: [rule("imported")] };
+    const apply = vi.fn(async () => ({ preferences: imported }));
+    const importing = store.importPreferences(apply);
+    const later = store.save(session("app"), draft("later"));
+    await flush();
+    expect(apply).not.toHaveBeenCalled();
+    firstReply.resolve(ipc.save.mock.calls[0][0]);
+    await first;
+    await importing;
+    await later;
+    expect(ipc.save.mock.calls[1][0]).toEqual({ ...imported, sessions: { app: draft("later") } });
+    expect(store.getSnapshot().saving).toBe(0);
+  });
+
+  it("invalidates pending reads on import and continues saving after a failed import", async () => {
+    const ipc = host();
+    const store = createUiPreferencesStore(ipc);
+    await store.reload();
+    const stale = deferred<unknown>();
+    ipc.read.mockReturnValueOnce(stale.promise);
+    const reading = store.reload();
+    const imported = { ...createDefaultUiPreferences(), rules: [rule("imported")] };
+    await store.importPreferences(async () => ({ preferences: imported }));
+    stale.resolve(createDefaultUiPreferences());
+    await reading;
+    expect(store.getSnapshot().preferences).toEqual(imported);
+    await expect(store.importPreferences(async () => { throw new Error("failed import"); })).rejects.toThrow("failed import");
+    expect((await store.save(session("app"), draft())).ok).toBe(true);
+    expect(store.getSnapshot().preferences.rules).toEqual(imported.rules);
+  });
+  it("resumes an interrupted initial read when a preference import fails", async () => {
+    const ipc = host();
+    const initial = deferred<unknown>();
+    ipc.read.mockReturnValueOnce(initial.promise);
+    const store = createUiPreferencesStore(ipc);
+    const reading = store.reload();
+    await expect(store.importPreferences(async () => { throw new Error("import refused"); })).rejects.toThrow("import refused");
+    await flush();
+    expect(ipc.read).toHaveBeenCalledTimes(2);
+    expect(store.getSnapshot()).toMatchObject({ loaded: true, loading: false, saving: 0 });
+    initial.resolve({ ...createDefaultUiPreferences(), rules: [rule("stale")] });
+    await reading;
+    expect(store.getSnapshot().preferences.rules[0].id).toBe("builtin-error");
+  });
+
   it("uses the specified IPC commands and the preferences argument", async () => {
     const preferences = createDefaultUiPreferences();
     vi.mocked(invoke).mockResolvedValueOnce(preferences).mockResolvedValueOnce({ ...preferences, rules: [rule()] });

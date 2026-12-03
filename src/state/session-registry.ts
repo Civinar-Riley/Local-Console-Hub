@@ -56,6 +56,8 @@ export interface SessionRegistryController {
   adopt(session: CreatedSessionDto): void;
   /** The backend answered that this session is gone. */
   forget(sessionId: string): void;
+  /** Replace diagnostics without rebuilding sessions or their terminal views. */
+  adoptConfigReport(report: ConfigReportDto): void;
 }
 
 /** Limit on unique session events retained before the initial config is known. */
@@ -363,10 +365,12 @@ export function watchSessionRegistry(
     })();
   };
 
+  let reportRequest = 0;
   const readConfigReport = async () => {
+    const request = ++reportRequest;
     try {
       const rawReport = await backend.getConfigReport();
-      if (stopped) return;
+      if (stopped || request !== reportRequest) return;
       if (!isConfigReportDto(rawReport)) {
         throw new Error("get_config_report 返回了无法识别的载荷");
       }
@@ -375,7 +379,7 @@ export function watchSessionRegistry(
       reportFailedAttempts = 0;
       publish();
     } catch (cause) {
-      if (stopped) return;
+      if (stopped || request !== reportRequest) return;
       configReport = null;
       configReportError = sessionErrorMessage(cause);
       publish();
@@ -404,6 +408,15 @@ export function watchSessionRegistry(
     forget(sessionId) {
       if (stopped) return;
       applyRemoval(sessionId);
+    },
+    adoptConfigReport(nextReport) {
+      if (stopped) return;
+      ++reportRequest;
+      if (reportRetryTimer !== undefined) clearTimeout(reportRetryTimer);
+      configReport = nextReport;
+      configReportError = null;
+      reportFailedAttempts = 0;
+      publish();
     },
   };
 }
