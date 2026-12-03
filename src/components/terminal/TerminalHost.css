@@ -12,6 +12,8 @@
 }
 
 .terminal-host__chrome {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -26,6 +28,95 @@
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--muted-fg);
+}
+
+.terminal-host__chrome-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.terminal-host__search-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 5px;
+  min-width: 24px;
+  height: 24px;
+  padding: 3px 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted-fg);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.terminal-host__search-button:hover:not(:disabled),
+.terminal-host__search-button[aria-expanded="true"] {
+  background: var(--input-bg);
+  color: #c5ccd6;
+}
+
+.terminal-host__search-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.terminal-host__search {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 8px;
+  width: 380px;
+  max-width: calc(100% - 16px);
+  padding: 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--popover);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+}
+
+.terminal-host__search-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.terminal-host__search-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 3px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: var(--input-bg);
+  color: #d7d8d4;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.terminal-host__search-input::placeholder {
+  color: var(--muted-fg);
+}
+
+.terminal-host__search-count {
+  flex: none;
+  min-width: 42px;
+  margin: 0 3px;
+  color: var(--muted-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.terminal-host__search-scope {
+  margin: 5px 0 0;
+  color: var(--muted-fg);
+  font-size: 10px;
 }
 
 .terminal-host__body {

@@ -193,6 +193,7 @@ pub fn run() {
             ipc::terminal::terminal_resize,
             ipc::logs::get_log_info,
             ipc::logs::get_run_history,
+            ipc::logs::read_log_content,
             ipc::logs::save_run_log,
             ipc::logs::set_log_recording,
             ipc::logs::open_log_file,

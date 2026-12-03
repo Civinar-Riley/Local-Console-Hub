@@ -14,12 +14,8 @@
  * "nothing here", the types admit both, and a reader compares with `!= null`
  * — see the note in `types/runtime.ts`.
  *
- * ## What these types are not
- *
- * There is no `logEntries` list anywhere, and deliberately so: the Hub does
- * not read log *content* back (`docs/LOGGING.md` §10 hands the file to the
- * OS instead), and it does not index it. A view that listed lines would be a
- * second, worse reader of a file the user can open.
+ * File contents are read separately, in bounded pages (`types/log-content.ts`).
+ * Status and history never carry or index the log body.
  */
 
 import { LOG_MODES, LOG_SOURCES, type EffectiveLogModeValue, type LogSourceValue } from "./config";

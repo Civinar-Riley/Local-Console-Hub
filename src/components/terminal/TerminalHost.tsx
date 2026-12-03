@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import { Play } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Play, Search, X } from "lucide-react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -12,6 +12,12 @@ import {
 import type { SessionView } from "../../state/session-view";
 import { decodeBase64 } from "../../types/terminal";
 import { useTerminalStream } from "../../app/useTerminalStream";
+import {
+  EMPTY_TERMINAL_SEARCH,
+  TerminalBufferSearch,
+  terminalSearchShortcut,
+  type TerminalSearchState,
+} from "./terminal-search";
 import "./TerminalHost.css";
 
 /**
@@ -85,9 +91,21 @@ export default function TerminalHost({
   const refitRef = useRef<(() => void) | null>(null);
   /** The newest focus request this pane has honoured. */
   const honouredFocus = useRef(0);
+  const searchRef = useRef<TerminalBufferSearch | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [searchReport, setSearchReport] = useState<{
+    sessionId: string;
+    runId: string | null;
+    state: TerminalSearchState;
+  } | null>(null);
 
   const running = session.runtime.status === "running";
   const runId = session.runtime.runId ?? null;
+  // Mask the previous emulator's results during the render before effect cleanup.
+  const search =
+    live && searchReport?.sessionId === session.config.id && searchReport.runId === runId
+      ? searchReport.state
+      : EMPTY_TERMINAL_SEARCH;
   const stream = useTerminalStream(live ? session.config.id : null, runId, live, {
     onAttach: (attachment) => {
       const term = termRef.current;
@@ -99,6 +117,7 @@ export default function TerminalHost({
       // view never keeps showing bytes from a run it is no longer attached
       // to.
       term.reset();
+      searchRef.current?.invalidate();
       for (const chunk of attachment.chunks) {
         term.write(decodeBase64(chunk.data));
       }
@@ -155,6 +174,13 @@ export default function TerminalHost({
   }, [canType, focusRequest]);
 
   useEffect(() => {
+    if (search.open) {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }
+  }, [search.open]);
+
+  useEffect(() => {
     if (!live) {
       return;
     }
@@ -191,6 +217,11 @@ export default function TerminalHost({
     term.open(container);
     term.options.disableStdin = !canTypeRef.current;
     termRef.current = term;
+    const sessionId = session.config.id;
+    const searchController = new TerminalBufferSearch(term, (state) => {
+      setSearchReport({ sessionId, runId, state });
+    });
+    searchRef.current = searchController;
 
     // Only reached when the pane takes input at all (`disableStdin` above);
     // when it opens, every keystroke it forwards is one the backend accepts.
@@ -219,6 +250,8 @@ export default function TerminalHost({
       refitRef.current = null;
       observer.disconnect();
       input.dispose();
+      searchController.dispose();
+      searchRef.current = null;
       term.dispose();
       termRef.current = null;
     };
@@ -238,13 +271,114 @@ export default function TerminalHost({
     stream.error ??
     (running ? "connected" : session.runtime.status);
 
+  const openSearch = () => {
+    searchRef.current?.open();
+    searchInputRef.current?.focus();
+    searchInputRef.current?.select();
+  };
+  const closeSearch = () => {
+    searchRef.current?.close();
+    termRef.current?.focus();
+  };
+
   return (
-    <div className="terminal-host">
+    <div
+      className="terminal-host"
+      onKeyDownCapture={(event) => {
+        if (!live) return;
+        const action = terminalSearchShortcut(event.nativeEvent, search.open);
+        if (action === null) return;
+        // Capture before xterm's textarea handles the key. No other key is
+        // intercepted here, including Ctrl+C and Escape with search closed.
+        event.preventDefault();
+        event.stopPropagation();
+        if (action === "open") openSearch();
+        else closeSearch();
+      }}
+    >
       <div className="terminal-host__chrome">
         <p className="terminal-host__mode">{ptyChromeLabel(session.config, session.runtime)}</p>
-        <p className="terminal-host__state" title={stream.error ?? undefined}>
-          {stateText}
-        </p>
+        <div className="terminal-host__chrome-actions">
+          {live && (
+            <button
+              type="button"
+              className="terminal-host__search-button"
+              aria-label="查找终端输出（Ctrl+F）"
+              aria-expanded={search.open}
+              title="查找终端输出（Ctrl+F）"
+              onClick={openSearch}
+            >
+              <Search size={13} aria-hidden="true" />
+              查找
+            </button>
+          )}
+          <p className="terminal-host__state" title={stream.error ?? undefined}>
+            {stateText}
+          </p>
+        </div>
+        {live && search.open && (
+          <div className="terminal-host__search" role="search" aria-label="终端查找">
+            <div className="terminal-host__search-row">
+              <input
+                ref={searchInputRef}
+                className="terminal-host__search-input"
+                aria-label="在当前保留缓冲中查找（不区分大小写）"
+                placeholder="查找终端输出"
+                value={search.query}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => searchRef.current?.find(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  searchRef.current?.move(event.shiftKey ? -1 : 1);
+                }}
+              />
+              <span className="terminal-host__search-count" role="status" aria-live="polite">
+                {!search.query
+                  ? ""
+                  : search.total === 0
+                    ? "无匹配"
+                    : search.active < 0
+                      ? `${search.total}${search.limited ? "+" : ""} 处`
+                      : `${search.active + 1} / ${search.total}${search.limited ? "+" : ""}`}
+              </span>
+              <button
+                type="button"
+                className="terminal-host__search-button"
+                aria-label="上一处匹配（Shift+Enter）"
+                title="上一处（Shift+Enter）"
+                disabled={search.total === 0}
+                onClick={() => searchRef.current?.move(-1)}
+              >
+                <ArrowUp size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="terminal-host__search-button"
+                aria-label="下一处匹配（Enter）"
+                title="下一处（Enter）"
+                disabled={search.total === 0}
+                onClick={() => searchRef.current?.move(1)}
+              >
+                <ArrowDown size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="terminal-host__search-button"
+                aria-label="关闭查找并返回终端（Esc）"
+                title="关闭查找（Esc）"
+                onClick={closeSearch}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+            <p className="terminal-host__search-scope">仅当前保留缓冲 · 不区分大小写 · 高亮当前匹配</p>
+            {search.limited && (
+              <p className="terminal-host__search-scope">仅显示前 {search.total} 处，请缩小关键词</p>
+            )}
+          </div>
+        )}
       </div>
 
       {live ? (
@@ -252,6 +386,7 @@ export default function TerminalHost({
           className="terminal-host__body terminal-host__body--xterm"
           ref={containerRef}
           data-testid="terminal-surface"
+          onPointerDownCapture={() => searchRef.current?.releaseSelection()}
         />
       ) : (
         <div className="terminal-host__body" ref={previewRef}>

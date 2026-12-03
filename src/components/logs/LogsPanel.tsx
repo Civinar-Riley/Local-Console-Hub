@@ -1,4 +1,6 @@
-import { CirclePlay, CircleStop, Copy, FolderOpen, Save, ScrollText, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { CirclePlay, CircleStop, Copy, FolderOpen, Save, ScrollText, Search, Trash2 } from "lucide-react";
+import LogContentViewer from "./LogContentViewer";
 import { logSourceLabel, loggingHeadline, runOutcomeBadge } from "../../state/derivations";
 import {
   bufferNote,
@@ -56,9 +58,10 @@ export default function LogsPanel({ session, onNotice, active = true }: LogsPane
   const current = currentLogFile(status);
   const currentActions = fileActions(current);
   const ordered = runsNewestFirst(logs.runs);
+  const [viewing, setViewing] = useState<{ runId?: string; label: string; current: boolean } | null>(null);
 
   return (
-    <div className="logs-panel">
+    <div className={`logs-panel${viewing ? " logs-panel--reading" : ""}`}>
       <div className="logs-panel__policy">
         <div className="logs-panel__badges">
           <span className={`badge badge--${logStateTone(status.state)}`}>
@@ -111,6 +114,15 @@ export default function LogsPanel({ session, onNotice, active = true }: LogsPane
         )}
 
         <div className="logs-panel__actions">
+          <button
+            type="button"
+            className="btn btn--secondary btn--sm"
+            disabled={!currentActions.open || provenance !== "live"}
+            onClick={() => setViewing({ label: "当前日志", current: true })}
+          >
+            <Search size={14} />
+            查看与搜索
+          </button>
           <button
             type="button"
             className="btn btn--secondary btn--sm"
@@ -173,6 +185,17 @@ export default function LogsPanel({ session, onNotice, active = true }: LogsPane
         </div>
       </div>
 
+      {viewing && (
+        <LogContentViewer
+          key={`${session.config.id}:${viewing.current ? session.runtime.runId ?? "current" : viewing.runId}`}
+          sessionId={session.config.id}
+          runId={viewing.runId}
+          label={viewing.label}
+          active={active && viewing.current}
+          onClose={() => setViewing(null)}
+        />
+      )}
+
       <div className="logs-panel__history">
         <div className="logs-panel__history-head">
           <p className="logs-panel__history-title">运行历史</p>
@@ -231,6 +254,7 @@ export default function LogsPanel({ session, onNotice, active = true }: LogsPane
                 key={run.runId}
                 run={run}
                 onOpen={actions.openFile}
+                onView={provenance === "live" ? (runId) => setViewing({ runId, label: `run-${runId}`, current: false }) : undefined}
                 onFolder={actions.openFolder}
                 onCopy={actions.copyPath}
               />
@@ -245,6 +269,7 @@ export default function LogsPanel({ session, onNotice, active = true }: LogsPane
 interface RunRowProps {
   run: RunHistoryEntryDto;
   onOpen: (runId?: string) => void;
+  onView?: (runId: string) => void;
   onFolder: (runId?: string) => void;
   onCopy: (path: string) => void;
 }
@@ -264,7 +289,7 @@ interface RunRowProps {
  * application has not written yet, and naming a cause it did not observe would
  * be the kind of invention the rest of the tab avoids.
  */
-function RunRow({ run, onOpen, onFolder, onCopy }: RunRowProps) {
+function RunRow({ run, onOpen, onView, onFolder, onCopy }: RunRowProps) {
   const outcome = runOutcomeBadge(run);
   const file = run.logFile;
   const available = fileActions(runLogFile(run));
@@ -279,6 +304,17 @@ function RunRow({ run, onOpen, onFolder, onCopy }: RunRowProps) {
           <span className="logs-panel__run-time">{formatClock(run.startedAt)}</span>
           {available.folder && (
             <div className="logs-panel__run-actions">
+              {available.open && onView && (
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon-sm"
+                  title="在 Hub 内查看与搜索"
+                  aria-label={`查看 run-${run.runId} 的日志`}
+                  onClick={() => onView(run.runId)}
+                >
+                  <Search size={14} />
+                </button>
+              )}
               {available.open && (
                 <button
                   type="button"

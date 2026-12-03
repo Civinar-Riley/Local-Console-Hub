@@ -23,7 +23,7 @@
 
 use tauri::State;
 
-use crate::logging::{CleanupReport, LogStatus, RunHistory};
+use crate::logging::{CleanupReport, LogContent, LogStatus, RunHistory, DEFAULT_CONTENT_BYTES};
 use crate::session::core::{SessionCore, SessionError};
 use crate::shell;
 
@@ -53,6 +53,27 @@ pub fn get_log_info(
 #[tauri::command(async)]
 pub fn get_run_history(core: State<'_, SessionCore>, session_id: String) -> RunHistory {
     core.run_history(&session_id)
+}
+
+/// Read one bounded page of the current or a named run's log inside the Hub.
+/// Paths are resolved by Core, as for `open_log_file`; callers supply no path.
+/// Offsets are file bytes. A page preserves ANSI and complete UTF-8 characters;
+/// `nextOffset` is the cursor for another page or a refresh at the observed EOF.
+/// An offset beyond the current size restarts at zero with `reset: true`.
+#[tauri::command(async)]
+pub fn read_log_content(
+    core: State<'_, SessionCore>,
+    session_id: String,
+    run_id: Option<String>,
+    offset: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<LogContent, SessionError> {
+    core.read_log_content(
+        &session_id,
+        run_id.as_deref(),
+        offset.unwrap_or(0),
+        max_bytes.unwrap_or(DEFAULT_CONTENT_BYTES),
+    )
 }
 
 /// Commit the current run's `on_error` log now, instead of waiting to see how
@@ -253,6 +274,35 @@ mod tests {
             "the entry nested the record: {run}"
         );
         assert!(value.get("unreadable").is_some(), "{value}");
+    }
+
+    #[test]
+    fn the_log_content_payload_is_the_camel_case_byte_range_contract() {
+        let page = LogContent {
+            session_id: "svc".to_owned(),
+            run_id: None,
+            path: "C:/application/output.log".to_owned(),
+            text: "中\u{1b}[0m".to_owned(),
+            start_offset: 10,
+            next_offset: 17,
+            total_bytes: 1024,
+            end_of_file: false,
+            reset: false,
+        };
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            serde_json::json!({
+                "sessionId": "svc",
+                "runId": null,
+                "path": "C:/application/output.log",
+                "text": "中\u{1b}[0m",
+                "startOffset": 10,
+                "nextOffset": 17,
+                "totalBytes": 1024,
+                "endOfFile": false,
+                "reset": false
+            })
+        );
     }
 
     #[test]

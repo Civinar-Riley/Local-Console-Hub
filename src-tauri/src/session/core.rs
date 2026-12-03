@@ -3292,6 +3292,22 @@ impl SessionCore {
         self.log_file_target(session_id, run_id, OPERATION)
     }
 
+    /// Read a bounded display page from a file this session/run owns. Resolve
+    /// under the session lock, then release it before touching the log file so
+    /// a large log read cannot hold up output capture or lifecycle operations.
+    pub fn read_log_content(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<logging::LogContent, SessionError> {
+        const OPERATION: &str = "read_log_content";
+        let (path, resolved_run) = self.resolve_log_file(session_id, run_id, OPERATION)?;
+        logging::read_content(session_id, resolved_run, &path, offset, max_bytes)
+            .map_err(|error| SessionError::failed(session_id, OPERATION, error.to_string(), None))
+    }
+
     /// The folder "open the containing folder" should hand to the OS.
     ///
     /// The same resolution as [`SessionCore::log_file_path`], followed by the
@@ -3317,24 +3333,26 @@ impl SessionCore {
             })
     }
 
-    /// Resolve one log action to a file, or explain why there is none.
-    ///
-    /// The three answers, in order (`docs/LOGGING.md` §1.4 — the UI must never
-    /// have to infer persistence from the presence of a file):
-    ///
-    /// 1. an `external` session points at the application's own log, whatever
-    ///    run was asked for: the Hub linked that file rather than copying it
-    ///    (D-005), and the application owns its own retention;
-    /// 2. a named run resolves through *that run's* record, which is the only
-    ///    place that knows which file the run produced;
-    /// 3. no run named means the session's current answer: the file being
-    ///    written now, or the one the last run left behind.
     fn log_file_target(
         &self,
         session_id: &str,
         run_id: Option<&str>,
         operation: &str,
     ) -> Result<PathBuf, SessionError> {
+        self.resolve_log_file(session_id, run_id, operation)
+            .map(|(path, _run)| path)
+    }
+
+    /// Resolve a file and its run together, before any reading or OS handoff.
+    /// An explicit historical run keeps its recorded file even if the session
+    /// has since changed logging source or external path. Without a run id the
+    /// current configured external log, or current/last Hub file, is used.
+    fn resolve_log_file(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        operation: &str,
+    ) -> Result<(PathBuf, Option<String>), SessionError> {
         let handle = self
             .handle(session_id)
             .ok_or_else(|| SessionError::unknown_session(session_id, operation))?;
@@ -3346,65 +3364,64 @@ impl SessionCore {
             )
         };
 
-        // 1. The application's own log. Linked, never written by the Hub.
-        //
-        // `external_log` is copied out of the config, and the config layer is
-        // what validates that a path only ever travels with `source: external`.
-        // Core does not borrow that promise: it asks the source itself, so the
-        // two cannot drift if a config reaches the registry another way.
-        if status.source == LogSource::External {
-            if let Some(external) = status.external_log {
-                return Ok(PathBuf::from(external));
-            }
-        }
-
-        // 2. A named run.
         if let Some(wanted) = run_id {
-            // A run that is still in flight has no metadata on disk yet, and its
-            // file is the one the status is already naming.
+            // A live run has no metadata on disk yet. Its status includes the
+            // live Hub file or the external path saved in that run's record,
+            // even if the configuration was changed after the run ended.
             if current_run.as_deref() == Some(wanted) {
-                if let Some(path) = status.log_file {
-                    return Ok(PathBuf::from(path));
-                }
+                return match &status.log_file {
+                    Some(path) => Ok((PathBuf::from(path), Some(wanted.to_owned()))),
+                    None => Err(SessionError::failed(
+                        session_id,
+                        operation,
+                        format!(
+                            "run `{wanted}` of session `{session_id}` has no log file available — {}",
+                            policy_reason(&status)
+                        ),
+                        None,
+                    )),
+                };
             }
             let history = self.run_history(session_id);
-            let Some(entry) = history
-                .runs
-                .iter()
-                .find(|entry| entry.run.run_id.as_str() == wanted)
-            else {
+            let Some(entry) = history.runs.iter().find(|entry| {
+                entry.run.session_id == session_id && entry.run.run_id.as_str() == wanted
+            }) else {
                 return Err(SessionError::failed(
                     session_id,
                     operation,
                     format!(
-                        "session `{session_id}` has no run `{wanted}` in its history — the list \
-                         may have been cleaned up, or the id may be from another session"
+                        "session `{session_id}` has no run `{wanted}` in its readable history \
+                         — refresh the history; the id may belong to another session"
                     ),
                     None,
                 ));
             };
             return match &entry.run.log_file {
-                Some(path) => Ok(PathBuf::from(path)),
+                Some(path) => Ok((PathBuf::from(path), Some(wanted.to_owned()))),
                 None => Err(SessionError::failed(
                     session_id,
                     operation,
-                    format!(
-                        "run `{wanted}` of session `{session_id}` left no log file — {}",
-                        policy_reason(&status)
-                    ),
+                    format!("run `{wanted}` of session `{session_id}` left no log file"),
                     None,
                 )),
             };
         }
 
-        // 3. The session's current file.
-        match status.log_file {
-            Some(path) => Ok(PathBuf::from(path)),
+        // Application-owned files stay linked, never copied or written here.
+        let file = match status.source {
+            LogSource::External => status.external_log.as_ref(),
+            _ => status.log_file.as_ref(),
+        };
+        let external_changed =
+            status.source == LogSource::External && status.external_log != status.log_file;
+        let resolved_run = if external_changed { None } else { current_run };
+        match file {
+            Some(path) => Ok((PathBuf::from(path), resolved_run)),
             None => Err(SessionError::failed(
                 session_id,
                 operation,
                 format!(
-                    "session `{session_id}` has no log file to open — {}",
+                    "session `{session_id}` has no log file available — {}",
                     policy_reason(&status)
                 ),
                 None,
@@ -4289,6 +4306,191 @@ mod tests {
         config.command = Some(command.to_owned());
         core.register(config).expect("registration succeeds");
         (core, sink)
+    }
+
+    mod log_content_tests {
+        use super::*;
+        use crate::logging::test_support::TempDir;
+        use std::fs;
+
+        fn core_at(dir: &TempDir) -> SessionCore {
+            let core = SessionCore::without_listener().with_log_roots(LogRoots {
+                logs_dir: dir.join("logs"),
+                metadata_dir: dir.join("metadata"),
+            });
+            core.register(service("svc")).unwrap();
+            core.register(service("other")).unwrap();
+            core
+        }
+
+        fn record(session_id: &str, path: Option<&Path>) -> RunRecord {
+            RunRecord {
+                run_id: RunId::mint(),
+                session_id: session_id.to_owned(),
+                started_at: Timestamp::now(),
+                ended_at: Some(Timestamp::now()),
+                exit_code: Some(0),
+                pid: None,
+                log_mode: EffectiveLogMode::Always,
+                log_source: LogSource::Captured,
+                log_file: path.map(|path| path.display().to_string()),
+            }
+        }
+
+        fn file_run(dir: &TempDir, run: &RunRecord) {
+            crate::logging::write_run(&dir.join("metadata"), run, 0).unwrap();
+        }
+
+        #[test]
+        fn log_content_selects_the_named_history_or_current_run_without_metadata() {
+            let dir = TempDir::new();
+            let core = core_at(&dir);
+            let old_path = dir.join("old.log");
+            let current_path = dir.join("current.log");
+            fs::write(&old_path, b"old run").unwrap();
+            fs::write(&current_path, b"current run").unwrap();
+            let old = record("svc", Some(&old_path));
+            file_run(&dir, &old);
+            let mut current = record("svc", Some(&current_path));
+            current.ended_at = None;
+            lock(&core.handle("svc").unwrap()).record = Some(current.clone());
+
+            let history = core
+                .read_log_content("svc", Some(old.run_id.as_str()), 0, 64)
+                .unwrap();
+            assert_eq!(history.text, "old run");
+            assert_eq!(history.run_id.as_deref(), Some(old.run_id.as_str()));
+            assert_eq!(history.path, old_path.display().to_string());
+            for run in [None, Some(current.run_id.as_str())] {
+                let page = core.read_log_content("svc", run, 0, 64).unwrap();
+                assert_eq!(page.text, "current run");
+                assert_eq!(page.run_id.as_deref(), Some(current.run_id.as_str()));
+            }
+            assert_eq!(core.run_history("svc").runs.len(), 1);
+        }
+
+        #[test]
+        fn log_content_named_runs_keep_their_files_after_external_configuration_changes() {
+            let dir = TempDir::new();
+            let core = core_at(&dir);
+            let captured_path = dir.join("captured.log");
+            let old_external_path = dir.join("old-external.log");
+            let new_external_path = dir.join("new-external.log");
+            fs::write(&captured_path, b"captured history").unwrap();
+            fs::write(&old_external_path, b"old external").unwrap();
+            fs::write(&new_external_path, b"configured external").unwrap();
+            let captured = record("svc", Some(&captured_path));
+            file_run(&dir, &captured);
+            let mut external = record("svc", Some(&old_external_path));
+            external.log_source = LogSource::External;
+            file_run(&dir, &external);
+            let handle = core.handle("svc").unwrap();
+            {
+                let mut state = lock(&handle);
+                state.config.logging.source = LogSource::External;
+                state.config.logging.external_path = Some(new_external_path.display().to_string());
+            }
+            let configured = core.read_log_content("svc", None, 0, 64).unwrap();
+            assert_eq!(configured.text, "configured external");
+            assert_eq!(configured.run_id, None);
+            let old = core
+                .read_log_content("svc", Some(captured.run_id.as_str()), 0, 64)
+                .unwrap();
+            assert_eq!(old.text, "captured history");
+            let old_external = core
+                .read_log_content("svc", Some(external.run_id.as_str()), 0, 64)
+                .unwrap();
+            assert_eq!(old_external.text, "old external");
+
+            // The last run can still be in memory after completion and a
+            // configuration edit. Naming it must keep the recorded path too.
+            lock(&handle).record = Some(external.clone());
+            let last = core
+                .read_log_content("svc", Some(external.run_id.as_str()), 0, 64)
+                .unwrap();
+            assert_eq!(last.text, "old external");
+            let configured = core.read_log_content("svc", None, 0, 64).unwrap();
+            assert_eq!(configured.text, "configured external");
+            assert_eq!(configured.run_id, None);
+            assert_eq!(
+                core.log_file_path("svc", Some(captured.run_id.as_str()))
+                    .unwrap(),
+                captured_path
+            );
+        }
+
+        #[test]
+        fn log_content_refuses_other_sessions_runs_even_for_external_logs() {
+            let dir = TempDir::new();
+            let core = core_at(&dir);
+            let path = dir.join("external.log");
+            fs::write(&path, b"external").unwrap();
+            let other = record("other", Some(&path));
+            file_run(&dir, &other);
+            let handle = core.handle("svc").unwrap();
+            {
+                let mut state = lock(&handle);
+                state.config.logging.source = LogSource::External;
+                state.config.logging.external_path = Some(path.display().to_string());
+            }
+            for run_id in [other.run_id.as_str(), "unknown-run", "../external.log"] {
+                let error = core
+                    .read_log_content("svc", Some(run_id), 0, 64)
+                    .unwrap_err();
+                assert_eq!(error.operation, "read_log_content");
+                assert_eq!(error.kind, SessionErrorKind::Failed);
+                assert!(error.message.contains(run_id));
+            }
+            let unknown = core.read_log_content("absent", None, 0, 64).unwrap_err();
+            assert_eq!(unknown.kind, SessionErrorKind::UnknownSession);
+            assert_eq!(unknown.operation, "read_log_content");
+        }
+
+        #[test]
+        fn log_content_missing_files_keep_the_run_and_name_the_unavailable_file() {
+            let dir = TempDir::new();
+            let core = core_at(&dir);
+            let path = dir.join("removed.log");
+            fs::write(&path, b"removed output").unwrap();
+            let missing = record("svc", Some(&path));
+            file_run(&dir, &missing);
+            fs::remove_file(&path).unwrap();
+            let error = core
+                .read_log_content("svc", Some(missing.run_id.as_str()), 0, 64)
+                .unwrap_err();
+            assert_eq!(error.session_id, "svc");
+            assert_eq!(error.operation, "read_log_content");
+            assert!(error.message.contains("removed.log"));
+            assert!(error.message.contains("not on disk"));
+            assert!(error.message.contains("cleaned up"));
+            assert_eq!(core.run_history("svc").runs.len(), 1);
+            assert!(!core.run_history("svc").runs[0].log_file_present);
+        }
+
+        #[test]
+        fn log_content_unpersisted_runs_never_fall_back_to_an_external_file() {
+            let dir = TempDir::new();
+            let core = core_at(&dir);
+            let unpersisted = record("svc", None);
+            file_run(&dir, &unpersisted);
+            let path = dir.join("external.log");
+            fs::write(&path, b"unrelated current file").unwrap();
+            let handle = core.handle("svc").unwrap();
+            {
+                let mut state = lock(&handle);
+                state.config.logging.source = LogSource::External;
+                state.config.logging.external_path = Some(path.display().to_string());
+            }
+            let error = core
+                .read_log_content("svc", Some(unpersisted.run_id.as_str()), 0, 64)
+                .unwrap_err();
+            assert!(error.message.contains("left no log file"));
+            lock(&handle).record = Some(unpersisted.clone());
+            let error = core
+                .read_log_content("svc", Some(unpersisted.run_id.as_str()), 0, 64)
+                .unwrap_err();
+            assert!(error.message.contains("no log file available"));
+        }
     }
 
     #[test]

@@ -57,6 +57,7 @@
 
 pub mod buffer;
 pub mod clock;
+pub mod content;
 pub mod error;
 pub mod layout;
 pub mod metadata;
@@ -76,6 +77,7 @@ pub use buffer::{
     BufferLimits, BufferSummary, BufferedChunk, Stream, TerminalBuffer, DEFAULT_BUFFER_LIMITS,
     DEFAULT_PRE_FAILURE_LIMITS,
 };
+pub use content::{read_content, LogContent, DEFAULT_CONTENT_BYTES};
 pub use error::LogError;
 pub use layout::{session_run_files, RunFile};
 pub use metadata::{read_run, run_history, write_run, RunHistory, RunHistoryEntry};

@@ -11,13 +11,16 @@ const harness = vi.hoisted(() => ({
   refs: [] as Array<{ current: unknown }>,
   effects: [] as Array<{ deps: readonly unknown[]; cleanup?: () => void }>,
   pending: [] as Array<() => void>,
+  states: [] as unknown[],
   refIndex: 0,
+  stateIndex: 0,
   effectIndex: 0,
   handlers: null as TerminalStreamHandlers | null,
   terminals: [] as Array<{
     pending: string[];
     rendered: string;
     disposed: boolean;
+    focus: ReturnType<typeof vi.fn>;
     flush(): void;
   }>,
 }));
@@ -31,6 +34,11 @@ vi.mock("react", async (importOriginal) => {
       return (harness.refs[index] ??= {
         current: index === 0 ? { clientWidth: 640, clientHeight: 480 } : initial,
       });
+    },
+    useState: (initial: unknown) => {
+      const index = harness.stateIndex++;
+      if (!(index in harness.states)) harness.states[index] = initial;
+      return [harness.states[index], (value: unknown) => (harness.states[index] = value)];
     },
     useEffect: (create: () => void | (() => void), deps: readonly unknown[]) => {
       const index = harness.effectIndex++;
@@ -78,7 +86,17 @@ vi.mock("@xterm/xterm", () => ({
     }
     loadAddon() {}
     open() {}
-    focus() {}
+    focus = vi.fn();
+    buffer = { onBufferChange: () => ({ dispose() {} }) };
+    onWriteParsed() {
+      return { dispose() {} };
+    }
+    onResize() {
+      return { dispose() {} };
+    }
+    onSelectionChange() {
+      return { dispose() {} };
+    }
     onData() {
       return { dispose() {} };
     }
@@ -101,6 +119,7 @@ beforeEach(() => {
   harness.refs = [];
   harness.effects = [];
   harness.pending = [];
+  harness.states = [];
   harness.terminals = [];
   harness.handlers = null;
   vi.stubGlobal(
@@ -119,6 +138,7 @@ afterEach(() => {
 
 function render(session: SessionView) {
   harness.refIndex = 0;
+  harness.stateIndex = 0;
   harness.effectIndex = 0;
   TerminalHost({ session, live: true, onStart: vi.fn() });
   for (const effect of harness.pending.splice(0)) effect();
