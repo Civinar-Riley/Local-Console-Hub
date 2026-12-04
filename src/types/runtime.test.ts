@@ -4,6 +4,10 @@ import {
   isAppSummaryDto,
   isBufferSummaryDto,
   isCreatedSessionDto,
+  isLaunchRuntimeDto,
+  isServiceMemberDto,
+  isRuntimeEffectiveLoggingDto,
+  isSessionStateChangedDto,
   isRunRecordDto,
   isServiceHealthDto,
   isSessionConfigEventDto,
@@ -11,6 +15,7 @@ import {
   isSessionRuntimeDto,
   type AppSummaryDto,
   type BufferSummaryDto,
+  type LaunchRuntimeDto,
   type RunRecordDto,
   type ServiceHealthDto,
   type SessionRuntimeDto,
@@ -58,6 +63,7 @@ function wireSnapshot(overrides: Record<string, unknown> = {}): Record<string, u
     exitCode: null,
     ptyAttached: false,
     external: false,
+    launch: null,
     logging: { mode: "off", source: "none", external_path: null },
     buffer: { bytes: 0, lines: 0, droppedBytes: 0 },
     health: null,
@@ -110,6 +116,135 @@ describe("the wire's nulls", () => {
       isSessionRuntimeDto(wireSnapshot({ health: { processAlive: true, portOpen: false } })),
     ).toBe(true);
   });
+});
+
+function launchSnapshot(overrides: Partial<LaunchRuntimeDto> = {}): LaunchRuntimeDto {
+  return {
+    entryPid: 700,
+    entryExitCode: 0,
+    entryEnded: true,
+    serviceState: "confirmed",
+    members: [
+      { pid: 701, createdAt: "134091720000000001", program: "C:/app/worker.exe", owned: true },
+    ],
+    reason: "已确认本次启动的 1 个服务进程",
+    waitSeconds: 30,
+    ...overrides,
+  };
+}
+
+describe("launcher runtime wire contract", () => {
+  it.each(["waiting", "confirmed", "unconfirmed", "exited"] as const)(
+    "accepts the Rust camelCase launch block in state %s",
+    (serviceState) => {
+      const launch = launchSnapshot({ serviceState });
+      expect(isLaunchRuntimeDto(launch)).toBe(true);
+      expect(isSessionRuntimeDto(wireSnapshot({ launch }))).toBe(true);
+      expect(launch.members[0].createdAt).toBe("134091720000000001");
+    },
+  );
+
+  it("accepts null entry values, absent launch blocks and verified outside members", () => {
+    const launch = launchSnapshot({ entryPid: null, entryExitCode: null });
+    expect(isLaunchRuntimeDto(launch)).toBe(true);
+    expect(isServiceMemberDto({ ...launch.members[0], owned: false })).toBe(true);
+    expect(isSessionRuntimeDto(wireSnapshot({ launch: undefined }))).toBe(true);
+    expect(isSessionRuntimeDto(wireSnapshot({ launch: null }))).toBe(true);
+  });
+
+  it("requires every field of a present launch block, including nullable entry results", () => {
+    for (const key of Object.keys(launchSnapshot())) {
+      const launch: Record<string, unknown> = { ...launchSnapshot() };
+      delete launch[key];
+      expect(isLaunchRuntimeDto(launch), key).toBe(false);
+      expect(isSessionRuntimeDto(wireSnapshot({ launch })), key).toBe(false);
+    }
+  });
+
+  it.each([
+    { entryPid: "700" },
+    { entryPid: 0 },
+    { entryPid: -1 },
+    { entryPid: 1.5 },
+    { entryPid: 2 ** 32 },
+    { entryExitCode: -1 },
+    { entryExitCode: 2 ** 32 },
+    { entryExitCode: "0" },
+    { entryEnded: 1 },
+    { serviceState: "running" },
+    { serviceState: "Waiting" },
+    { reason: null },
+    { members: {} },
+    { members: [null] },
+    { waitSeconds: -1 },
+    { waitSeconds: 0.5 },
+    { waitSeconds: Infinity },
+    { waitSeconds: NaN },
+    { waitSeconds: 2 ** 32 },
+    { waitSeconds: "30" },
+  ])("rejects malformed launch fields %j instead of accepting the whole snapshot", (invalid) => {
+    const runtime = wireSnapshot({ launch: { ...launchSnapshot(), ...invalid } });
+    expect(isSessionRuntimeDto(runtime)).toBe(false);
+    expect(isSessionStateChangedDto({ sessionId: "sillytavern", runtime })).toBe(false);
+  });
+
+  it.each([
+    { pid: 0 },
+    { pid: -1 },
+    { pid: 1.5 },
+    { pid: 2 ** 32 },
+    { pid: "701" },
+    { createdAt: Number("134091720000000001") },
+    { createdAt: "" },
+    { createdAt: "1.5" },
+    { createdAt: "-1" },
+    { program: null },
+    { owned: "true" },
+  ])("rejects incomplete or lossy member identities %j", (invalid) => {
+    const member = { ...launchSnapshot().members[0], ...invalid };
+    expect(isServiceMemberDto(member)).toBe(false);
+    expect(
+      isSessionRuntimeDto(wireSnapshot({ launch: { ...launchSnapshot(), members: [member] } })),
+    ).toBe(false);
+  });
+
+  it("rejects a missing identity field even when the member still has a PID", () => {
+    for (const key of ["pid", "createdAt", "program", "owned"]) {
+      const member: Record<string, unknown> = { ...launchSnapshot().members[0] };
+      delete member[key];
+      expect(isServiceMemberDto(member), key).toBe(false);
+    }
+  });
+});
+
+describe("runtime viewer logging fields", () => {
+  it("accepts command/cwd strings and wire nulls", () => {
+    expect(
+      isRuntimeEffectiveLoggingDto({
+        mode: "off",
+        source: "command",
+        command: "viewer --follow",
+        cwd: "C:/app",
+      }),
+    ).toBe(true);
+    expect(
+      isRuntimeEffectiveLoggingDto({
+        mode: "off",
+        source: "none",
+        command: null,
+        cwd: null,
+      }),
+    ).toBe(true);
+  });
+
+  it.each([{ command: 42 }, { command: {} }, { cwd: false }, { cwd: [] }])(
+    "rejects malformed viewer logging fields %j",
+    (invalid) => {
+      const logging = { mode: "off", source: "command", command: "viewer", ...invalid };
+      expect(isRuntimeEffectiveLoggingDto(logging)).toBe(false);
+      expect(isSessionRuntimeDto(wireSnapshot({ logging }))).toBe(false);
+    },
+  );
 });
 
 describe("isServiceHealthDto", () => {

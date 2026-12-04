@@ -13,7 +13,9 @@
 import type { EffectiveLoggingDto, SessionConfigDto } from "../types/config";
 import type {
   HttpProbeDto,
+  LaunchRuntimeDto,
   RunRecordDto,
+  ServiceMemberDto,
   RuntimeEffectiveLoggingDto,
   SessionRuntimeDto,
   SessionStatusValue,
@@ -58,6 +60,31 @@ export function statusLabel(status: SessionStatusValue, busy = false, ready = fa
   }
 }
 
+/** A launcher is not its service, even while its lifecycle job is Running. */
+function hasConfirmedService(launch: LaunchRuntimeDto): boolean {
+  return launch.serviceState === "confirmed" && launch.members.length > 0;
+}
+
+/** Selected header and sidebar badge: service truth without changing lifecycle rules. */
+export function sessionStatusBadge(
+  runtime: SessionRuntimeDto,
+  busy = false,
+  ready = isReady(runtime),
+): { label: string; tone: StatusTone } {
+  const launch = runtime.launch;
+  if (runtime.status === "running" && isPresent(launch)) {
+    if (launch.serviceState === "waiting") return { label: "等待服务", tone: "warn" };
+    if (launch.serviceState === "exited") return { label: "服务已退出", tone: "idle" };
+    if (!hasConfirmedService(launch)) return { label: "服务未确认", tone: "warn" };
+    // A stale ready prop, entry PTY or successful exit is not a service check.
+    ready = ready && isReady(runtime);
+  }
+  return {
+    label: statusLabel(runtime.status, busy, ready),
+    tone: statusTone(runtime.status, busy),
+  };
+}
+
 /** `Service` / `Terminal`. */
 export function typeLabel(type: SessionConfigDto["sessionType"]): string {
   return type === "service" ? "Service" : "Terminal";
@@ -82,6 +109,14 @@ export function typeLabel(type: SessionConfigDto["sessionType"]): string {
 export function isReady(runtime: SessionRuntimeDto): boolean {
   if (runtime.status !== "running") {
     return false;
+  }
+  if (isPresent(runtime.launch)) {
+    return (
+      hasConfirmedService(runtime.launch) &&
+      isPresent(runtime.health) &&
+      runtime.health.processAlive &&
+      runtime.health.portOpen
+    );
   }
   // A reading is the service's answer; without one (a terminal run, or a
   // service with no port) attachment is the only readiness there is to report.
@@ -118,7 +153,13 @@ export function healthReading(runtime: SessionRuntimeDto): string | undefined {
   const health = runtime.health;
   if (!isPresent(health)) return undefined;
   const listening = health.portOpen ? "监听中" : "未监听";
-  const tcp = health.processAlive ? listening : `${listening} · 本会话进程已退出`;
+  const launch = runtime.launch;
+  const tcp =
+    isPresent(launch) && !hasConfirmedService(launch)
+      ? `${listening} · ${launch.serviceState === "exited" ? "实际服务已退出" : "服务尚未确认"}`
+      : health.processAlive
+        ? listening
+        : `${listening} · 本会话进程已退出`;
   const http = httpClause(health.http);
   return http === undefined ? tcp : `${tcp} · ${http}`;
 }
@@ -138,6 +179,42 @@ export interface ServiceStatusDetails {
   http: string;
   wait?: string;
   reason: string;
+  ownership?: string;
+  launch?: {
+    entry: string;
+    ownership: string;
+    members: Array<ServiceMemberDto & { ownership: string }>;
+  };
+}
+
+/** Keep the entry's PID/result explicitly attached to the entry. */
+function launcherEntry(runtime: SessionRuntimeDto, launch: LaunchRuntimeDto): string {
+  const pid = isPresent(launch.entryPid) ? ` · PID ${launch.entryPid}` : "";
+  if (launch.entryEnded) {
+    const result = isPresent(launch.entryExitCode)
+      ? `退出码 ${launch.entryExitCode}`
+      : "退出码未知";
+    return `已结束 · ${result}${pid}（仅启动器结果）`;
+  }
+  const state =
+    runtime.status === "starting"
+      ? "启动中"
+      : runtime.status === "running"
+        ? "运行中"
+        : runtime.status === "stopping"
+          ? "正在停止"
+          : "结束结果待确认";
+  return `${state}${pid}`;
+}
+
+/** Elapsed discovery time and its configured budget; expiration is backend truth. */
+function launchWait(runtime: SessionRuntimeDto, launch: LaunchRuntimeDto, now: Date): string {
+  const started = isPresent(runtime.startedAt) ? Date.parse(runtime.startedAt) : NaN;
+  if (!Number.isFinite(started)) return `— / ${launch.waitSeconds}s`;
+  const elapsed = Math.max(0, Math.floor((now.getTime() - started) / 1000));
+  return `${Math.min(elapsed, launch.waitSeconds)}s / ${launch.waitSeconds}s${
+    elapsed >= launch.waitSeconds ? "（等待状态更新）" : ""
+  }`;
 }
 
 /** Separate process, TCP and HTTP facts for the selected service header. */
@@ -147,7 +224,10 @@ export function serviceStatusDetails(
   now: Date,
 ): ServiceStatusDetails | null {
   if (config.sessionType !== "service") return null;
-  const active = runtime.status === "starting" || runtime.status === "running";
+  const active =
+    (runtime.status === "starting" || runtime.status === "running") &&
+    runtime.launch?.serviceState !== "unconfirmed" &&
+    runtime.launch?.serviceState !== "exited";
   // The backend probes captured service runs only; standalone and associated
   // instances never produce a reading (Session Core's health_port).
   const supportsChecks = config.display === "internal" && !runtime.external;
@@ -219,7 +299,7 @@ export function serviceStatusDetails(
     (!health ||
       (health.processAlive &&
         (!health.portOpen || (config.url !== undefined && !health.http?.ok))));
-  return {
+  const details: ServiceStatusDetails = {
     process,
     tcp,
     http,
@@ -230,7 +310,58 @@ export function serviceStatusDetails(
           : "—"
         : undefined,
     reason,
+    ...(runtime.external ? { ownership: "已有关联实例（Hub 不管理启停）" } : {}),
   };
+  const launch = runtime.launch;
+  if (!isPresent(launch)) return details;
+
+  const confirmed = hasConfirmedService(launch);
+  if (launch.serviceState === "exited") {
+    details.process = runtime.status === "stopped" ? "已停止" : "已退出";
+  } else if (runtime.status === "error") {
+    details.process = "状态异常，服务待确认";
+  } else if (active) {
+    details.process = confirmed
+      ? health && !health.processAlive
+        ? "检查时已退出（等待成员更新）"
+        : `存活（${launch.members.length} 个进程）`
+      : launch.serviceState === "waiting"
+        ? "等待确认"
+        : "尚未确认";
+  } else if (runtime.status === "running") {
+    details.process = "尚未确认";
+  }
+  details.wait =
+    active && launch.serviceState === "waiting"
+      ? launchWait(runtime, launch, now)
+      : confirmed
+        ? details.wait
+        : undefined;
+  details.reason = [
+    launch.reason,
+    confirmed ? reason : health?.portOpen ? "端口可达不代表已确认服务归属" : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  details.launch = {
+    entry: launcherEntry(runtime, launch),
+    ownership: runtime.external
+      ? "已有关联实例（Hub 不管理启停）"
+      : confirmed
+        ? launch.members.some((member) => !member.owned)
+          ? "本次启动（含已确认树外服务）"
+          : "本次启动"
+        : launch.serviceState === "exited"
+          ? "本次启动（已结束）"
+          : "尚未确认",
+    members: launch.members.map((member) => ({
+      ...member,
+      ownership: `${confirmed ? "" : "上次确认 · "}${
+        member.owned ? "本次进程组" : "PID 文件已确认（树外）"
+      }`,
+    })),
+  };
+  return details;
 }
 
 /** Elapsed run duration in the reference's vocabulary. */
@@ -406,19 +537,43 @@ export function availableActions(
   // a refusal is the "看起来能用的按钮" this header's rules exist to avoid.
   const managed = config.lifecycle === "managed";
   const owned = managed && !runtime.external;
+  const launch = runtime.launch;
+  const uncertain =
+    isPresent(launch) &&
+    (launch.serviceState === "waiting" ||
+      launch.serviceState === "unconfirmed" ||
+      (launch.serviceState === "confirmed" && !hasConfirmedService(launch)));
+  // Failed stops retain their run. Offer that stop barrier again, not Start.
+  const launcherRecovery =
+    isPresent(launch) &&
+    runtime.status === "error" &&
+    isPresent(runtime.runId) &&
+    runtime.runId !== "" &&
+    (runtime.lastError?.operation === "stop" ||
+      runtime.lastError?.operation === "force_stop" ||
+      launch.serviceState !== "exited" ||
+      launch.members.length > 0 ||
+      !launch.entryEnded);
+  const canStop = owned && (isLive(runtime.status) || launcherRecovery);
   return {
-    start: idle,
-    stop: owned && isLive(runtime.status),
+    start: idle && !uncertain && !launcherRecovery,
+    stop: canStop,
     managed,
     associated: runtime.external,
-    stopDisabled: runtime.status === "stopping",
-    restart: owned && settled,
+    stopDisabled:
+      runtime.status === "stopping" || (isPresent(launch) && runtime.status === "starting"),
+    restart: owned && settled && !uncertain && !launcherRecovery,
     openUrl: config.sessionType === "service" ? config.url : undefined,
     directory: hasDirectory,
     copyPath: hasDirectory,
-    forceStop: owned && isLive(runtime.status),
+    forceStop: canStop,
     saveConfig: config.temporary === true,
-    edit: config.temporary !== true && config.sessionType === "service" && idle,
+    edit:
+      config.temporary !== true &&
+      config.sessionType === "service" &&
+      idle &&
+      !uncertain &&
+      !launcherRecovery,
     remove:
       config.temporary === true && (runtime.status === "stopped" || runtime.status === "exited"),
   };
@@ -594,6 +749,18 @@ export function headerCallout(
             note: TERMINAL_TREE_NOTE,
           };
     }
+    if (isPresent(runtime.launch) && config.lifecycle === "managed" && !runtime.external) {
+      return {
+        kind: "impact",
+        title: "关闭影响",
+        text: config.closeImpact ?? "停止将结束本次拥有的进程组和已确认的服务。",
+        note: hasConfirmedService(runtime.launch)
+          ? "停止仅处理本次进程组和已确认的 PID 文件服务；重启会先等待它们结束。"
+          : runtime.launch.serviceState === "exited"
+            ? "实际服务已退出；停止会清理本次进程组中剩余的进程。"
+            : "服务尚未确认；停止只清理本次拥有的进程组，不会结束未确认的候选进程。",
+      };
+    }
     return { kind: "impact", title: "关闭影响", text: config.closeImpact ?? "—" };
   }
   if (isPresent(runtime.lastError)) {
@@ -644,12 +811,15 @@ export function logSourceLabel(source: RuntimeEffectiveLoggingDto["source"]): st
       return "Hub captured";
     case "external":
       return "External";
+    case "command":
+      return "独立日志命令";
   }
 }
 
 /** One-line answer to "is this being logged?" (Logs pane headline). */
 export function loggingHeadline(logging: RuntimeEffectiveLoggingDto | EffectiveLoggingDto): string {
   if (logging.source === "external") return "关联应用日志，不重复捕获";
+  if (logging.source === "command") return "通过独立命令查看应用日志，不代表服务状态";
   if (logging.mode === "off") return "仅内存缓冲，不写磁盘";
   if (logging.mode === "always") return "每次运行都保存 stdout/stderr";
   if (logging.mode === "on_error") return "异常退出时才落盘";
@@ -668,13 +838,25 @@ export function metadataPairs(
       ? "buffer only"
       : logging.source === "external"
         ? "external"
-        : logModeToken(logging.mode);
-  const pairs: Array<{ label: string; value: string }> = [
-    { label: "PID", value: isPresent(runtime.pid) ? String(runtime.pid) : "—" },
-  ];
+        : logging.source === "command"
+          ? "独立日志命令"
+          : logModeToken(logging.mode);
+  const launch = runtime.launch;
+  // Launcher service PIDs live with their verified member/ownership rows.
+  // In particular, never fall back to the old entry's runtime.pid here.
+  const pairs: Array<{ label: string; value: string }> = isPresent(launch)
+    ? []
+    : [{ label: "PID", value: isPresent(runtime.pid) ? String(runtime.pid) : "—" }];
   if (config.port !== undefined) pairs.push({ label: "port", value: `:${config.port}` });
-  if (isPresent(runtime.startedAt) && runtime.status === "running") {
-    pairs.push({ label: "up", value: formatDuration(runtime.startedAt, now) });
+  if (
+    isPresent(runtime.startedAt) &&
+    runtime.status === "running" &&
+    (!isPresent(launch) || hasConfirmedService(launch))
+  ) {
+    pairs.push({
+      label: isPresent(launch) ? "启动后" : "up",
+      value: formatDuration(runtime.startedAt, now),
+    });
   }
   pairs.push({ label: "cwd", value: config.cwd ?? "—" });
   pairs.push({ label: "log", value: logValue });
@@ -715,6 +897,8 @@ export function sidebarRowMeta(session: SessionView): RowMetaChip[] {
     chips.push({ text: logModeLabel(logging.mode) });
   } else if (logging.source === "external") {
     chips.push({ text: "External" });
+  } else if (logging.source === "command") {
+    chips.push({ text: "独立日志命令" });
   }
   return chips;
 }

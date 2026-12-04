@@ -194,6 +194,19 @@ impl IndependentProcess {
         self.shared.identity
     }
 
+    /// The entry's exit, independent of any descendants still in the Job.
+    /// Launcher sessions report this separately from their actual services.
+    pub fn entry_exit_status(&self) -> Option<ExitStatus> {
+        let recorded = *lock(&self.shared.own_exit);
+        if recorded.is_some() {
+            return recorded;
+        }
+        match lock(&self.shared.child).try_wait() {
+            Ok(Some(status)) => Some(observe_exit(status)),
+            _ => None,
+        }
+    }
+
     /// Whether anything of the run is still alive.
     pub fn is_running(&self) -> bool {
         self.exit_status().is_none()

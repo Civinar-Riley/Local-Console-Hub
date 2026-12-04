@@ -980,6 +980,7 @@ fn an_added_application_joins_a_real_config_and_opens_once() {
             // Hub-internal, Hub-managed entry every config had before them.
             display: None,
             lifecycle: None,
+            launch: None,
             logging: None,
         },
     )

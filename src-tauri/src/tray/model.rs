@@ -173,10 +173,13 @@ mod tests {
             initial_command: None,
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
+            launch: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         }
     }
@@ -188,6 +191,8 @@ mod tests {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         );
         runtime.status = status;

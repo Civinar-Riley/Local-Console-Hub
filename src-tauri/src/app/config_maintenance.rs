@@ -1299,6 +1299,7 @@ mod tests {
                         url: None,
                         display: None,
                         lifecycle: None,
+                        launch: None,
                         logging: None,
                     },
                 )

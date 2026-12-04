@@ -58,6 +58,13 @@ impl Timestamp {
             .map(|secs| Timestamp(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)))
     }
 
+    /// Exact creation-clock boundary for a launcher start (Windows FILETIME).
+    pub(crate) fn filetime_ticks(&self) -> Option<u64> {
+        let elapsed = self.0.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        let ticks = elapsed.as_nanos() / 100 + 116_444_736_000_000_000;
+        u64::try_from(ticks).ok()
+    }
+
     /// Whole seconds since the Unix epoch, as the config path helpers take.
     /// `None` only for a time before the epoch, which no run can have.
     pub fn unix_secs(&self) -> Option<i64> {
@@ -154,6 +161,39 @@ pub struct SessionErrorInfo {
     pub message: String,
 }
 
+/// The service handoff of a short-lived launcher, independent of its entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceState {
+    Waiting,
+    Confirmed,
+    Unconfirmed,
+    Exited,
+}
+
+/// A verified service process. Creation ticks stay a string to preserve all
+/// Windows FILETIME bits when this snapshot reaches JavaScript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMember {
+    pub pid: u32,
+    pub created_at: String,
+    pub program: String,
+    pub owned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchRuntime {
+    pub entry_pid: Option<u32>,
+    pub entry_exit_code: Option<u32>,
+    pub entry_ended: bool,
+    pub service_state: ServiceState,
+    pub members: Vec<ServiceMember>,
+    pub reason: String,
+    pub wait_seconds: u32,
+}
+
 /// Everything the UI needs to render one session right now
 /// (`docs/MVP_IMPLEMENTATION_SPEC.md` §4).
 ///
@@ -193,6 +233,9 @@ pub struct SessionRuntime {
     /// this one is only *reported* by the Hub. Nothing that acts on a run may
     /// act on it, and a surface that says "stop this" has to be able to tell.
     pub external: bool,
+    /// Present only for this run's explicit launcher behavior. `started_at`
+    /// remains the entry's start time; service members have their own identity.
+    pub launch: Option<LaunchRuntime>,
     pub logging: EffectiveLogging,
     /// The in-memory scrollback this session is holding (`docs/LOGGING.md`
     /// §8). Present whatever the logging policy is: `mode: off` decides what
@@ -228,6 +271,7 @@ impl SessionRuntime {
             exit_code: None,
             pty_attached: false,
             external: false,
+            launch: None,
             logging,
             buffer: BufferSummary::default(),
             health: None,
@@ -324,6 +368,8 @@ mod tests {
             mode: EffectiveLogMode::Always,
             source: LogSource::Captured,
             external_path: None,
+            command: None,
+            cwd: None,
         }
     }
 
@@ -425,6 +471,38 @@ mod tests {
         // "We did not check" and "we checked and nothing was listening" are
         // different claims, and the UI is built on the difference (T08 §12).
         assert!(value["health"].is_null(), "health should be null: {value}");
+    }
+
+    #[test]
+    fn launcher_snapshot_separates_entry_result_and_exact_service_identity() {
+        let mut runtime = SessionRuntime::stopped("service", captured_logging());
+        runtime.launch = Some(LaunchRuntime {
+            entry_pid: Some(10),
+            entry_exit_code: Some(0),
+            entry_ended: true,
+            service_state: ServiceState::Confirmed,
+            members: vec![ServiceMember {
+                pid: 11,
+                created_at: "134405568001234567".to_owned(),
+                program: "C:/app/service.exe".to_owned(),
+                owned: true,
+            }],
+            reason: "confirmed service".to_owned(),
+            wait_seconds: 30,
+        });
+        let value = serde_json::to_value(runtime).unwrap();
+        assert_eq!(
+            value["launch"],
+            serde_json::json!({
+                "entryPid": 10,
+                "entryExitCode": 0,
+                "entryEnded": true,
+                "serviceState": "confirmed",
+                "members": [{"pid": 11, "createdAt": "134405568001234567", "program": "C:/app/service.exe", "owned": true}],
+                "reason": "confirmed service",
+                "waitSeconds": 30,
+            })
+        );
     }
 
     /// The reading the UI reads: both facts, in the casing the frontend mirror

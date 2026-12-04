@@ -512,6 +512,46 @@ pub fn open_external(identity: super::ProcessIdentity) -> Result<usize, super::P
     Ok(handle)
 }
 
+/// Terminate only a PID-file service whose exact identity and executable
+/// still agree. The caller keeps its observation handle for the exit barrier.
+pub(super) fn terminate_confirmed(
+    identity: super::ProcessIdentity,
+    image: &std::path::Path,
+) -> Result<(), super::ProcessError> {
+    use windows_sys::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+
+    let failed = |reason| super::ProcessError::Supervision {
+        operation: "stopping a confirmed PID-file service",
+        reason,
+    };
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            0,
+            identity.pid(),
+        )
+    } as usize;
+    if handle == 0 {
+        return Err(failed(last_error("OpenProcess")));
+    }
+    let opened = ScopedHandle(handle);
+    if process_times(opened.0) != Some(identity.created_at())
+        || !image_path_of(opened.0).is_some_and(|actual| super::same_image_path(&actual, image))
+    {
+        return Err(failed(format!(
+            "process {} no longer has the confirmed creation time and executable path; nothing was signalled",
+            identity.pid()
+        )));
+    }
+    if wait_for_handle_timeout(opened.0, std::time::Duration::ZERO) {
+        return Ok(());
+    }
+    if unsafe { TerminateProcess(opened.0 as _, 1) } == 0 {
+        return Err(failed(last_error("TerminateProcess")));
+    }
+    Ok(())
+}
+
 /// Wait up to `timeout` for an opened process to end. `true` means it has.
 pub fn wait_for_handle_timeout(handle: usize, timeout: std::time::Duration) -> bool {
     // `INFINITE` is `u32::MAX` and is not what a bounded wait means; a timeout
@@ -580,7 +620,7 @@ fn one_process_snapshot() -> Option<Vec<PROCESSENTRY32W>> {
 
 /// One process' image path, command line and creation time, as far as this
 /// process may look (#67).
-fn read_process(pid: u32, file_name: String) -> super::ProcessReading {
+pub(super) fn read_process(pid: u32, file_name: String) -> super::ProcessReading {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) } as usize;
     if handle == 0 {
         return super::ProcessReading {
@@ -591,11 +631,21 @@ fn read_process(pid: u32, file_name: String) -> super::ProcessReading {
             command_line: None,
         };
     }
+    let image_path = image_path_of(handle);
+    let file_name = if file_name.is_empty() {
+        image_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        file_name
+    };
     let reading = super::ProcessReading {
         pid,
         created_at: process_times(handle),
         file_name,
-        image_path: image_path_of(handle),
+        image_path,
         command_line: command_line_of(handle),
     };
     unsafe { CloseHandle(handle as _) };

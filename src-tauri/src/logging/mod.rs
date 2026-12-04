@@ -64,6 +64,7 @@ pub mod metadata;
 pub mod plan;
 pub mod retention;
 pub mod run_log;
+pub mod viewer;
 
 // Visible to the whole crate in test builds: the session layer's tests write
 // real log files too, and every one of them needs a scratch root that is not
@@ -77,7 +78,10 @@ pub use buffer::{
     BufferLimits, BufferSummary, BufferedChunk, Stream, TerminalBuffer, DEFAULT_BUFFER_LIMITS,
     DEFAULT_PRE_FAILURE_LIMITS,
 };
-pub use content::{read_content, LogContent, DEFAULT_CONTENT_BYTES};
+pub use content::{
+    read_content, read_live_file, LiveLogChunk, LiveLogCursor, LiveLogSource, LiveLogState,
+    LogContent, DEFAULT_CONTENT_BYTES,
+};
 pub use error::LogError;
 pub use layout::{session_run_files, RunFile};
 pub use metadata::{read_run, run_history, write_run, RunHistory, RunHistoryEntry};

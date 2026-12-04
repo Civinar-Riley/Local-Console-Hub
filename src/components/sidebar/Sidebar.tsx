@@ -2,10 +2,8 @@ import { useState } from "react";
 import { ChevronRight, FolderPlus, Plus, Search, Terminal } from "lucide-react";
 import {
   formatDuration,
-  isReady,
+  sessionStatusBadge,
   sidebarRowMeta,
-  statusLabel,
-  statusTone,
   type SessionGroup,
 } from "../../state/derivations";
 import {
@@ -376,16 +374,18 @@ interface SessionRowProps {
 /** One session row: status pip and name, never a decorative app icon. */
 function SessionRow({ item, selected, now, onSelect }: SessionRowProps) {
   const { config, runtime } = item;
-  const live = runtime.status === "running";
-  const tone = statusTone(runtime.status, item.busy ?? false);
+  const live =
+    runtime.status === "running" &&
+    (!runtime.launch ||
+      (runtime.launch.serviceState === "confirmed" && runtime.launch.members.length > 0));
+  const badge = sessionStatusBadge(runtime, item.busy ?? false);
+  const tone = badge.tone;
   const pulse =
     runtime.status === "starting" ||
     runtime.status === "stopping" ||
     (runtime.status === "running" && (item.busy ?? false));
   const tail =
-    live && isPresent(runtime.startedAt)
-      ? formatDuration(runtime.startedAt, now)
-      : statusLabel(runtime.status, item.busy ?? false, isReady(runtime));
+    live && isPresent(runtime.startedAt) ? formatDuration(runtime.startedAt, now) : badge.label;
   const meta = sidebarRowMeta(item);
   return (
     <li>

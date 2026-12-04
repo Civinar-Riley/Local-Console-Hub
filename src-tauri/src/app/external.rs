@@ -36,12 +36,11 @@
 //!
 //! ## Which entries this applies to
 //!
-//! Entries that keep the application's own window ([`DisplayMode::Window`]).
-//! A Hub-hosted entry is displayed *inside* the Hub, from a process the Hub
-//! started with pipes and a job object of its own; a process already running
-//! outside has neither, so "associating" it would put a row on screen with
-//! nothing behind it. What the user asks for when they click a window entry —
-//! 唤起已有窗口 — is also only meaningful there.
+//! Entries that keep the application's own window ([`DisplayMode::Window`]),
+//! and explicit launchers whose service target may outlive their entry. A
+//! launcher is compared against its service program and argument prefix, even
+//! when displayed inside the Hub. Associating an existing service still grants
+//! no ownership of its process or output streams.
 //!
 //! ## The three answers
 //!
@@ -55,7 +54,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{DisplayMode, SessionConfig, SessionType};
+use crate::config::{DisplayMode, LaunchBehavior, SessionConfig, SessionType};
 use crate::process::{self, ProcessIdentity, ProcessReading};
 use crate::session::core::split_command;
 use crate::window::{self, TopLevelWindow};
@@ -146,7 +145,12 @@ impl Candidate {
 
 /// Whether this entry can be associated with an instance the Hub did not start.
 pub fn applies_to(config: &SessionConfig) -> bool {
-    config.session_type == SessionType::Service && config.display == DisplayMode::Window
+    config.session_type == SessionType::Service
+        && (config.display == DisplayMode::Window
+            || config
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.behavior == LaunchBehavior::Launcher))
 }
 
 /// Look for the configured application outside the Hub (#67).
@@ -242,15 +246,27 @@ struct Target {
     file_names: Vec<String>,
     /// The arguments the configuration passes to the program.
     args: Vec<String>,
+    /// Launcher service targets specify a prefix; ordinary commands stay exact.
+    args_prefix: bool,
 }
 
 impl Target {
     fn of(config: &SessionConfig) -> Option<Target> {
-        let command = config.command.as_deref()?.trim();
-        if command.is_empty() {
-            return None;
-        }
-        let (token, args) = split_command(command).ok()?;
+        let launcher = config
+            .launch
+            .as_ref()
+            .filter(|launch| launch.behavior == LaunchBehavior::Launcher);
+        let (token, args, args_prefix) = if let Some(launch) = launcher {
+            let target = launch.target.as_ref()?;
+            (PathBuf::from(&target.program), target.args.clone(), true)
+        } else {
+            let command = config.command.as_deref()?.trim();
+            if command.is_empty() {
+                return None;
+            }
+            let (token, args) = split_command(command).ok()?;
+            (token, args, false)
+        };
         let cwd = config
             .cwd
             .as_deref()
@@ -269,6 +285,7 @@ impl Target {
             program,
             file_names,
             args,
+            args_prefix,
         })
     }
 }
@@ -309,9 +326,20 @@ fn verdict(target: &Target, reading: &ProcessReading) -> Verdict {
     };
 
     if confirms_target {
-        return Verdict::Match {
-            arguments: arguments(target, reading),
-        };
+        let arguments = arguments(target, reading);
+        if target.args_prefix && arguments == Arguments::Disagree {
+            // A launcher names the service itself. Another use of the same
+            // executable (in particular its log viewer) is not an instance the
+            // user can associate as that service.
+            return if reading.command_line.is_none() {
+                Verdict::Unknown {
+                    reason: "无法读取服务参数，尚未确认它符合配置的参数前缀".to_owned(),
+                }
+            } else {
+                Verdict::No
+            };
+        }
+        return Verdict::Match { arguments };
     }
     match reading.image_path {
         // Read, and it is a different file — which is exactly the "同名" case
@@ -419,7 +447,13 @@ fn arguments(target: &Target, reading: &ProcessReading) -> Arguments {
     }) else {
         return Arguments::Disagree;
     };
-    if tokens[index + 1..] != target.args[..] {
+    let actual = &tokens[index + 1..];
+    let agree = if target.args_prefix {
+        actual.starts_with(&target.args)
+    } else {
+        actual == target.args.as_slice()
+    };
+    if !agree {
         return Arguments::Disagree;
     }
     if target.args.iter().any(|argument| relative_entry(argument)) {
@@ -703,6 +737,7 @@ mod tests {
             program,
             file_names,
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            args_prefix: false,
         }
     }
 
@@ -998,18 +1033,119 @@ mod tests {
         ));
     }
 
-    /// Only an entry that keeps its own window can be associated, because only
-    /// there is "唤起已有窗口" something the Hub can do (#67, decision 11).
     #[test]
-    fn only_window_entries_are_associated() {
-        let mut config = config_for();
-        assert!(!applies_to(&config), "the default display is Hub-internal");
+    fn window_services_and_embedded_launchers_use_existing_instance_confirmation() {
+        use crate::config::{LaunchConfig, ServiceTarget};
 
+        let mut config = config_for();
+        assert!(!applies_to(&config));
         config.display = DisplayMode::Window;
         assert!(applies_to(&config));
-
+        config.display = DisplayMode::Internal;
+        config.launch = Some(LaunchConfig {
+            behavior: LaunchBehavior::Launcher,
+            target: Some(ServiceTarget {
+                program: "service.exe".to_owned(),
+                args: Vec::new(),
+                pid_file: None,
+            }),
+            wait_seconds: 5,
+        });
+        assert!(applies_to(&config));
+        config.launch.as_mut().unwrap().behavior = LaunchBehavior::Persistent;
+        assert!(!applies_to(&config));
+        config.launch.as_mut().unwrap().behavior = LaunchBehavior::Launcher;
         config.session_type = SessionType::Terminal;
-        assert!(!applies_to(&config), "a terminal has no window of its own");
+        assert!(!applies_to(&config));
+    }
+
+    #[test]
+    fn launcher_target_uses_service_program_and_token_prefix_instead_of_entry() {
+        use crate::config::{LaunchConfig, ServiceTarget};
+
+        let mut config = config_for();
+        let program = std::env::current_exe().unwrap();
+        config.command = Some("an-already-exited-launcher.cmd".to_owned());
+        config.launch = Some(LaunchConfig {
+            behavior: LaunchBehavior::Launcher,
+            target: Some(ServiceTarget {
+                program: program.display().to_string(),
+                args: vec![
+                    "service".to_owned(),
+                    "--profile".to_owned(),
+                    "one".to_owned(),
+                ],
+                pid_file: None,
+            }),
+            wait_seconds: 5,
+        });
+        let target = Target::of(&config).expect("resolve the actual service");
+        assert!(same_path(&target.program, &program));
+        assert_eq!(
+            target.file_names,
+            vec![program.file_name().unwrap().to_string_lossy().into_owned()]
+        );
+        let image = program.to_str().unwrap();
+        let first = reading(
+            7,
+            Some(image),
+            Some(&format!("\"{image}\" service --profile one --worker 1")),
+        );
+        let second = reading(
+            8,
+            Some(image),
+            Some(&format!("\"{image}\" service --profile one --worker 2")),
+        );
+        assert_eq!(
+            certain(&classify(&target, std::slice::from_ref(&first)))
+                .identity
+                .pid(),
+            7
+        );
+        let group = classify(&target, &[first, second]);
+        let choices = &ambiguous(&group).candidates;
+        assert_eq!(choices.len(), 2);
+        assert!(choices
+            .iter()
+            .all(|candidate| candidate.associable() && candidate.arguments_agree == Some(true)));
+        let wrong = reading(
+            9,
+            Some(image),
+            Some(&format!("\"{image}\" service --profile one-more")),
+        );
+        assert_eq!(classify(&target, &[wrong]), Outside::None);
+        let viewer = reading(
+            10,
+            Some(image),
+            Some(&format!("\"{image}\" viewer --profile one")),
+        );
+        assert_eq!(
+            classify(&target, std::slice::from_ref(&viewer)),
+            Outside::None
+        );
+        let service = reading(
+            11,
+            Some(image),
+            Some(&format!("\"{image}\" service --profile one --worker 3")),
+        );
+        assert_eq!(
+            certain(&classify(&target, &[viewer, service]))
+                .identity
+                .pid(),
+            11
+        );
+        let unreadable = reading(12, Some(image), None);
+        let found = classify(&target, &[unreadable]);
+        let candidate = &ambiguous(&found).candidates[0];
+        assert!(
+            !candidate.associable(),
+            "unreadable service arguments grant no association"
+        );
+        config.launch.as_mut().unwrap().target = None;
+        assert!(
+            Target::of(&config).is_none(),
+            "never fall back to the short entry"
+        );
     }
 
     /// A service entry that validates, built through the config layer so the
@@ -1029,6 +1165,7 @@ mod tests {
             initial_command: None,
             display: None,
             lifecycle: None,
+            launch: None,
             logging: None,
         };
         validate_entry(0, &raw).expect("the fixture validates")
@@ -1188,6 +1325,7 @@ pub(crate) mod native_tests {
                 initial_command: None,
                 display: Some(DisplayMode::Window),
                 lifecycle: Some(LifecycleOwner::Managed),
+                launch: None,
                 logging: None,
             };
             validate_entry(0, &raw).expect("the fixture entry validates")
@@ -1361,29 +1499,62 @@ pub(crate) mod native_tests {
     /// directly and never went through the filter in front of it.
     #[test]
     fn a_batch_script_running_under_a_shell_is_found() {
-        let fixture = Fixture::new("batch");
+        let fixture = Fixture::new("batch with spaces");
         let script = fixture.write(
             "stay.cmd",
-            "@echo off
-ping -n 120 127.0.0.1 > NUL
-",
+            "@echo off\r\n> \"%~dp0ready.txt\" echo ready\r\nping -n 120 127.0.0.1 > NUL\r\n",
         );
+        let ready = script.with_file_name("ready.txt");
+        let stderr = script.with_file_name("shell.stderr");
+        // This is a command, not a bare path: keep a spaced temp directory
+        // inside one token, just as a real entry must.
+        let config = fixture.config_for(format!("\"{}\"", script.display()));
+        let target = Target::of(&config).expect("the quoted batch command resolves");
+        assert!(same_path(&target.program, &script));
+        assert!(target.args.is_empty());
+
         // The process the search must find is the shell, not the script.
-        let child = start_listed("cmd.exe", || {
+        let mut child = start_listed("cmd.exe", || {
             Command::new("cmd.exe")
                 .args(["/d", "/c"])
                 .arg(&script)
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(std::fs::File::create(&stderr).expect("the shell error log opens"))
                 .spawn()
                 .expect("the shell starts")
         });
+        // A listed cmd.exe only proves that Windows created the shell. The
+        // marker proves it actually reached this script before discovery.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let status = child.0.try_wait().expect("the shell is waitable");
+            assert!(
+                status.is_none(),
+                "batch shell {} exited before discovery: {status:?}; script={script:?}; stderr={:?}",
+                child.pid(),
+                std::fs::read_to_string(&stderr)
+            );
+            if std::fs::read_to_string(&ready).is_ok_and(|text| text.trim() == "ready") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch shell {} did not execute {script:?}; stderr={:?}",
+                child.pid(),
+                std::fs::read_to_string(&stderr)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
 
-        let found = find(&fixture.config_for(script.to_string_lossy().into_owned()));
+        let found = find(&config);
 
         let instance = match &found {
             Outside::Certain(instance) => instance,
-            other => panic!("expected the running launcher, got {other:?}"),
+            other => panic!(
+                "expected the running launcher, got {other:?}; script={script:?}; shell={:?}; readings={:?}",
+                child.0.try_wait(),
+                process::processes_named(&target.file_names)
+            ),
         };
         assert_eq!(
             instance.identity.pid(),

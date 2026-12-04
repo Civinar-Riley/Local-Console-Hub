@@ -85,6 +85,15 @@ describe("AddApplicationDialog", () => {
     }
   });
 
+  it("starts with persistent behavior and reveals service identity only for a launcher", () => {
+    const markup = render();
+    expect(markup).toContain("启动后入口会一直运行还是退出");
+    expect(markup).toMatch(/value="persistent"[^>]*selected/);
+    expect(markup).not.toContain('id="application-target-program"');
+    expect(markup).not.toContain('id="application-log-command"');
+    expect(markup).toContain("独立日志命令（仅查看，不写磁盘）");
+  });
+
   it("offers the optional fields the spec names, and no invented ones", () => {
     const markup = render();
 
@@ -154,6 +163,36 @@ describe("errorPlacement", () => {
     expect(errorPlacement(error, "on_error")).toBeNull();
   });
 
+  it("maps camelCase and backend snake_case launch fields to their visible inputs", () => {
+    const fields = [
+      ["launch.behavior", "launch.behavior"],
+      ["launch.target.program", "launch.target.program"],
+      ["launch.target.args", "launch.target.args"],
+      ["launch.target.pidFile", "launch.target.pidFile"],
+      ["launch.target.pid_file", "launch.target.pidFile"],
+      ["launch.waitSeconds", "launch.waitSeconds"],
+      ["launch.wait_seconds", "launch.waitSeconds"],
+    ];
+    for (const [field, placed] of fields) {
+      expect(errorPlacement({ field, message: "no" }, "cmd", "launcher")).toBe(placed);
+      if (field !== "launch.behavior")
+        expect(errorPlacement({ field, message: "no" }, "cmd", "persistent")).toBeNull();
+    }
+    expect(
+      errorPlacement({ field: "launch.target.future", message: "no" }, "cmd", "launcher"),
+    ).toBeNull();
+  });
+
+  it("keeps command refusals visible after their inputs are hidden", () => {
+    for (const field of ["logging.command", "logging.cwd"]) {
+      expect(errorPlacement({ field, message: "no" }, "cmd")).toBe(field);
+      expect(errorPlacement({ field, message: "no" }, "external")).toBeNull();
+    }
+    expect(
+      errorPlacement({ field: "lifecycle", message: "no" }, "", "persistent", "internal"),
+    ).toBeNull();
+  });
+
   /// The two #66 fields are placed like every other one: the config layer names
   /// `lifecycle` or `logging.source`, and the form has inputs for both.
   it("places the display-related refusals on the controls they belong to", () => {
@@ -170,7 +209,7 @@ describe("logPoliciesFor", () => {
     const policies = logPoliciesFor("window");
     const values = policies.map((option) => option.value);
 
-    expect(values).toEqual(["", "off", "external"]);
+    expect(values).toEqual(["", "off", "external", "cmd"]);
     // And the unspecified one says what it means *here*: this mode's default is
     // "record nothing", not the service default it names for a Hub-hosted entry.
     expect(policies[0].label).toContain("不捕获输出");
@@ -185,6 +224,7 @@ describe("logPoliciesFor", () => {
       "always",
       "manual",
       "external",
+      "cmd",
     ]);
   });
 });
@@ -202,7 +242,7 @@ describe("legalPolicyFor", () => {
   });
 
   it("keeps every policy a standalone entry can carry", () => {
-    for (const legal of ["", "off", "external"]) {
+    for (const legal of ["", "off", "external", "cmd"]) {
       expect(legalPolicyFor("window", legal)).toBe(legal);
     }
   });
@@ -266,6 +306,23 @@ describe("loggingFor", () => {
       source: "external",
       path: "D:/Tools/App/access.log",
     });
+  });
+
+  it("submits the viewer command and optional cwd verbatim, with persistence off", () => {
+    const command = '  python "log viewer.py" --token=$APP_TOKEN  ';
+    const cwd = " D:/app/viewer ";
+    expect(loggingFor("cmd", "D:/unused.log", command, cwd)).toEqual({
+      source: "command",
+      mode: "off",
+      command,
+      cwd,
+    });
+    expect(loggingFor("cmd", "", command, "   ")).toEqual({
+      source: "command",
+      mode: "off",
+      command,
+    });
+    expect(loggingFor("off", "", command, cwd)).toEqual({ mode: "off", source: "none" });
   });
 
   it("never emits a contradictory pair", () => {
@@ -335,6 +392,37 @@ describe("edit mode", () => {
     expect(markup).toContain('value="D:/Tools/ComfyUI/app.log"');
   });
 
+  it("backfills launcher identity and a standalone log viewer in the same edit form", () => {
+    const markup = renderEdit(
+      saved({
+        launch: {
+          behavior: "launcher",
+          target: {
+            program: "D:/app/pythonw.exe",
+            args: ["server.py", "--port", "9000"],
+            pidFile: "run/service.pid",
+          },
+          waitSeconds: 45,
+        },
+        logging: {
+          mode: "off",
+          source: "command",
+          command: "python tail.py",
+          cwd: "D:/app/viewer",
+        },
+      }),
+    );
+    expect(markup).toContain('value="D:/app/pythonw.exe"');
+    expect(markup).toContain("server.py\n--port\n9000");
+    expect(markup).toContain('value="run/service.pid"');
+    expect(markup).toContain('value="45"');
+    expect(markup).toContain('value="python tail.py"');
+    expect(markup).toContain('value="D:/app/viewer"');
+    expect(markup).toContain("启动入口结束、日志查看器退出不代表服务结束");
+    expect(markup).toContain("允许启动后才生成");
+    expect(markup).not.toContain('id="application-log"');
+  });
+
   /// The saved display choice belongs to the user: the form shows it as the
   /// active one, and the recommendation does not get to move it (that is what
   /// `displayTouched` starting true means).
@@ -368,6 +456,7 @@ describe("edit mode", () => {
     expect(policyForLogging({ mode: "on_error", source: "captured" })).toBe("on_error");
     expect(policyForLogging({ mode: "always", source: "captured" })).toBe("always");
     expect(policyForLogging({ mode: "manual", source: "captured" })).toBe("manual");
+    expect(policyForLogging({ mode: "off", source: "command", command: "tail.exe" })).toBe("cmd");
     // The path-bearing policy wins over the mode it stores.
     expect(
       policyForLogging({ mode: "always", source: "external", externalPath: "D:/app.log" }),

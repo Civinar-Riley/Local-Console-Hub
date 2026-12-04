@@ -23,6 +23,7 @@
 pub mod core;
 pub mod event;
 pub mod runtime;
+mod service_tracking;
 pub mod state;
 pub mod tauri_sink;
 pub mod temporary;

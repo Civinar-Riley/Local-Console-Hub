@@ -327,6 +327,36 @@ impl ProcessReading {
     }
 }
 
+/// Read only the requested process, without scanning the system. Missing
+/// fields mean identity could not be confirmed, never permission to manage it.
+pub fn read_process(pid: u32) -> ProcessReading {
+    #[cfg(windows)]
+    {
+        win::read_process(pid, String::new())
+    }
+    #[cfg(not(windows))]
+    {
+        ProcessReading {
+            pid,
+            created_at: None,
+            file_name: String::new(),
+            image_path: None,
+            command_line: None,
+        }
+    }
+}
+
+/// Compare full executable paths using the Windows image-path spelling.
+pub(crate) fn same_image_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    fn normalized(path: &std::path::Path) -> String {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+            .to_ascii_lowercase()
+    }
+    normalized(left) == normalized(right)
+}
+
 /// Every process whose executable file name is one of `names` (#67).
 ///
 /// A name-shaped filter rather than the whole table: reading a process' image
@@ -508,6 +538,16 @@ pub struct ExternalProcess {
     handle: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_CONFIRMED_STOP_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_confirmed_stop_for_test() {
+    FAIL_CONFIRMED_STOP_FOR_TEST.with(|fail| fail.set(true));
+}
+
 impl ExternalProcess {
     /// Open the process an identity describes, or say why it could not be.
     pub fn open(identity: ProcessIdentity) -> Result<Self, ProcessError> {
@@ -517,6 +557,44 @@ impl ExternalProcess {
     /// Wait up to `timeout` for the process to end. `true` means it has.
     pub fn wait(&self, timeout: Duration) -> bool {
         backend::wait_for_handle_timeout(self.handle, timeout)
+    }
+
+    /// End exactly the confirmed PID-file target and wait for its process
+    /// object. The caller owns no permission to terminate unrelated trees.
+    pub(crate) fn stop_confirmed(
+        &self,
+        identity: ProcessIdentity,
+        image: &std::path::Path,
+        timeout: Duration,
+    ) -> Result<(), ProcessError> {
+        if self.wait(Duration::ZERO) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if FAIL_CONFIRMED_STOP_FOR_TEST.with(|fail| fail.replace(false)) {
+            return Err(ProcessError::Supervision {
+                operation: "stopping a confirmed PID-file service",
+                reason: "injected confirmed-stop failure".to_owned(),
+            });
+        }
+        #[cfg(windows)]
+        win::terminate_confirmed(identity, image)?;
+        #[cfg(not(windows))]
+        {
+            let _ = (identity, image, timeout);
+            return Err(ProcessError::UnsupportedPlatform {
+                operation: "stopping a confirmed PID-file service",
+            });
+        }
+        #[cfg(windows)]
+        if self.wait(timeout) {
+            Ok(())
+        } else {
+            Err(ProcessError::Supervision {
+                operation: "waiting for the confirmed PID-file service to exit",
+                reason: format!("process {} has not exited", identity.pid()),
+            })
+        }
     }
 
     /// The code the process ended with, once it has ended.
@@ -637,6 +715,8 @@ struct Shared {
     /// The run's piped streams, until [`ManagedProcess::take_output`] claims
     /// them. `None` for a run that was not started with capture.
     output: Mutex<Option<ProcessOutput>>,
+    #[cfg(all(test, windows))]
+    fail_next_force_stop: std::sync::atomic::AtomicBool,
 }
 
 /// One supervised run.
@@ -732,6 +812,8 @@ impl ManagedProcess {
             exit: Mutex::new(None),
             exited: Condvar::new(),
             output: Mutex::new(output),
+            #[cfg(all(test, windows))]
+            fail_next_force_stop: std::sync::atomic::AtomicBool::new(false),
         });
         if let Err(source) = watch_exit(&shared) {
             let _ = backend::terminate_tree(&shared.tree);
@@ -848,12 +930,30 @@ impl ManagedProcess {
         })
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn fail_next_force_stop_for_test(&self) {
+        self.shared
+            .fail_next_force_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Terminate the managed tree without a graceful request.
     ///
     /// On return with `Ok`, the managed tree is gone. Calling it on a run that
     /// has completely ended — own process and descendants — is a no-op that
     /// reports [`StopOutcome::AlreadyExited`].
     pub fn force_stop(&self) -> Result<StopReport, ProcessError> {
+        #[cfg(all(test, windows))]
+        if self
+            .shared
+            .fail_next_force_stop
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(ProcessError::Supervision {
+                operation: "terminating the managed process tree",
+                reason: "injected force-stop failure".to_owned(),
+            });
+        }
         let already = self.exit_status();
         // An empty tree is the supervisor's definition of "already gone": the
         // run's own process is assigned to the job for as long as it exists, so

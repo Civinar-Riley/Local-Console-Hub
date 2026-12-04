@@ -69,6 +69,8 @@ export interface RuntimeEffectiveLoggingDto {
    * file note above — config DTOs use `externalPath`, runtime embeds the
    * config-layer struct verbatim). `null` when the session has none. */
   external_path?: string | null;
+  command?: string | null;
+  cwd?: string | null;
 }
 
 /** Bounded in-memory scrollback summary; the content is read on demand. */
@@ -120,6 +122,32 @@ export interface ServiceHealthDto {
   http?: HttpProbeDto | null;
 }
 
+/** The actual service handoff, independent of the launcher's own exit. */
+export type ServiceStateValue = "waiting" | "confirmed" | "unconfirmed" | "exited";
+
+/** One identity verified by the backend, not a PID inferred from a port. */
+export interface ServiceMemberDto {
+  pid: number;
+  /** Decimal Windows FILETIME; keep the string's full precision. */
+  createdAt: string;
+  program: string;
+  /** In this start's Job. False means an explicitly verified PID-file target,
+   * not an associated pre-existing instance (`SessionRuntimeDto.external`). */
+  owned: boolean;
+}
+
+/** Wire mirror of `session/runtime.rs::LaunchRuntime` (camelCase). */
+export interface LaunchRuntimeDto {
+  entryPid: number | null;
+  entryExitCode: number | null;
+  entryEnded: boolean;
+  serviceState: ServiceStateValue;
+  members: ServiceMemberDto[];
+  reason: string;
+  /** Discovery budget, not elapsed time. */
+  waitSeconds: number;
+}
+
 /** Everything the UI needs to render one session right now. */
 export interface SessionRuntimeDto {
   sessionId: string;
@@ -142,6 +170,8 @@ export interface SessionRuntimeDto {
    * run has to be able to tell (§59 decision 11).
    */
   external: boolean;
+  /** Explicit launcher behavior only; null for persistent services and terminals. */
+  launch?: LaunchRuntimeDto | null;
   logging: RuntimeEffectiveLoggingDto;
   buffer: BufferSummaryDto;
   /** The last health reading, for a service that names a port and has a run in
@@ -273,7 +303,45 @@ export function isRuntimeEffectiveLoggingDto(value: unknown): value is RuntimeEf
     LOG_MODES.includes(candidate.mode as EffectiveLogModeValue) &&
     typeof candidate.source === "string" &&
     LOG_SOURCES.includes(candidate.source as LogSourceValue) &&
-    optionalString(candidate, "external_path")
+    optionalString(candidate, "external_path") &&
+    optionalString(candidate, "command") &&
+    optionalString(candidate, "cwd")
+  );
+}
+
+/** Rust's u32, without accepting fractions, infinities or lossy numbers. */
+function isUint32(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+}
+
+/** Every member carries the exact identity the backend verified. */
+export function isServiceMemberDto(value: unknown): value is ServiceMemberDto {
+  if (!isObject(value) || Array.isArray(value)) return false;
+  return (
+    isUint32(value.pid) &&
+    value.pid > 0 &&
+    typeof value.createdAt === "string" &&
+    /^\d+$/.test(value.createdAt) &&
+    typeof value.program === "string" &&
+    typeof value.owned === "boolean"
+  );
+}
+
+/** A present launch block must be complete; only its Option<u32> values may be null. */
+export function isLaunchRuntimeDto(value: unknown): value is LaunchRuntimeDto {
+  if (!isObject(value) || Array.isArray(value)) return false;
+  return (
+    (value.entryPid === null || (isUint32(value.entryPid) && value.entryPid > 0)) &&
+    (value.entryExitCode === null || isUint32(value.entryExitCode)) &&
+    typeof value.entryEnded === "boolean" &&
+    (value.serviceState === "waiting" ||
+      value.serviceState === "confirmed" ||
+      value.serviceState === "unconfirmed" ||
+      value.serviceState === "exited") &&
+    Array.isArray(value.members) &&
+    value.members.every(isServiceMemberDto) &&
+    typeof value.reason === "string" &&
+    isUint32(value.waitSeconds)
   );
 }
 
@@ -312,6 +380,9 @@ export function isSessionRuntimeDto(value: unknown): value is SessionRuntimeDto 
     optionalInteger(candidate, "exitCode") &&
     typeof candidate.ptyAttached === "boolean" &&
     typeof candidate.external === "boolean" &&
+    (candidate.launch === undefined ||
+      candidate.launch === null ||
+      isLaunchRuntimeDto(candidate.launch)) &&
     isRuntimeEffectiveLoggingDto(candidate.logging) &&
     isBufferSummaryDto(candidate.buffer) &&
     isServiceHealthDtoOrAbsent(candidate.health) &&

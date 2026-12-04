@@ -19,6 +19,7 @@ pub mod discovery;
 pub mod external;
 pub mod form;
 pub mod launch;
+pub mod log_viewer;
 pub mod recommend;
 pub mod terminals;
 pub mod ui_preferences;

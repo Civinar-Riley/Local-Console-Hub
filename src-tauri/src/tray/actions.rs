@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use crate::config::SessionConfig;
 use crate::session::core::{SessionEntry, SessionError};
-use crate::session::runtime::SessionRuntime;
+use crate::session::runtime::{ServiceState, SessionRuntime};
 use crate::session::state::SessionStatus;
 
 /// The sessions whose lifecycle the Hub owns (#66).
@@ -54,15 +54,29 @@ pub fn restart_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -
 
 /// Sessions "Stop All" asks Session Core to stop.
 ///
-/// Running sessions and failed stops that still hold their run's PID.
-/// Starting and Stopping already have a lifecycle operation in flight.
+/// Running sessions and failed stops that still hold an owned run, including
+/// launchers without a confirmed service PID. Starting and Stopping are busy.
 pub fn stop_targets(snapshots: &[SessionRuntime], entries: &[SessionEntry]) -> Vec<String> {
     targets(snapshots, entries, accepts_stop)
 }
 
 pub(super) fn accepts_stop(runtime: &SessionRuntime) -> bool {
+    let launcher_recovery = !runtime.external
+        && runtime
+            .run_id
+            .as_ref()
+            .is_some_and(|run_id| !run_id.as_str().is_empty())
+        && runtime.launch.as_ref().is_some_and(|launch| {
+            runtime
+                .last_error
+                .as_ref()
+                .is_some_and(|error| matches!(error.operation.as_str(), "stop" | "force_stop"))
+                || launch.service_state != ServiceState::Exited
+                || !launch.members.is_empty()
+                || !launch.entry_ended
+        });
     runtime.status == SessionStatus::Running
-        || (runtime.status == SessionStatus::Error && runtime.pid.is_some())
+        || (runtime.status == SessionStatus::Error && (runtime.pid.is_some() || launcher_recovery))
 }
 
 /// Sessions Exit and the updater must stop before leaving the Hub.
@@ -236,6 +250,8 @@ mod tests {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         );
         runtime.status = status;
@@ -259,10 +275,13 @@ mod tests {
             initial_command: None,
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
+            launch: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         }
     }
@@ -309,6 +328,88 @@ mod tests {
     #[test]
     fn restart_failed_targets_error_sessions_only() {
         assert_eq!(restart_targets(&every_status(), &[]), vec!["error"]);
+    }
+
+    #[test]
+    fn failed_launcher_stop_without_service_pid_can_be_retried_from_the_tray() {
+        use crate::session::runtime::{LaunchRuntime, RunId};
+
+        let mut failed = snapshot("launcher", SessionStatus::Error);
+        failed.run_id = Some(RunId::mint());
+        failed.launch = Some(LaunchRuntime {
+            entry_pid: Some(42),
+            entry_exit_code: Some(0),
+            entry_ended: true,
+            service_state: ServiceState::Unconfirmed,
+            members: Vec::new(),
+            reason: "stop did not finish".to_owned(),
+            wait_seconds: 1,
+        });
+        assert!(failed.pid.is_none());
+        assert!(accepts_stop(&failed));
+        assert_eq!(
+            stop_targets(std::slice::from_ref(&failed), &[]),
+            vec!["launcher"]
+        );
+        assert!(super::super::model::build(&[], std::slice::from_ref(&failed)).can_stop);
+        assert!(stop_targets(std::slice::from_ref(&failed), &[independent("launcher")]).is_empty());
+        failed.external = true;
+        assert!(!accepts_stop(&failed));
+        assert!(stop_targets(std::slice::from_ref(&failed), &[]).is_empty());
+        failed.external = false;
+        failed.run_id = None;
+        assert!(!accepts_stop(&failed));
+        failed.run_id = Some(RunId::mint());
+        failed.launch.as_mut().unwrap().service_state = ServiceState::Exited;
+        assert!(
+            !accepts_stop(&failed),
+            "an ended service error is not a retained stop"
+        );
+        failed.launch = None;
+        assert!(
+            !accepts_stop(&failed),
+            "ordinary failed sessions still require a PID"
+        );
+    }
+
+    #[test]
+    fn failed_job_cleanup_after_service_exit_keeps_tray_stop_available() {
+        use crate::session::runtime::{LaunchRuntime, RunId, SessionErrorInfo};
+
+        let mut failed = snapshot("launcher", SessionStatus::Error);
+        failed.run_id = Some(RunId::mint());
+        failed.launch = Some(LaunchRuntime {
+            entry_pid: Some(42),
+            entry_exit_code: Some(0),
+            entry_ended: true,
+            service_state: ServiceState::Exited,
+            members: Vec::new(),
+            reason: "service exited; job cleanup is incomplete".to_owned(),
+            wait_seconds: 1,
+        });
+        for operation in ["stop", "force_stop"] {
+            failed.last_error = Some(SessionErrorInfo {
+                operation: operation.to_owned(),
+                message: "job cleanup failed".to_owned(),
+            });
+            assert!(failed.pid.is_none());
+            assert_eq!(
+                stop_targets(std::slice::from_ref(&failed), &[]),
+                vec!["launcher"]
+            );
+            assert!(super::super::model::build(&[], std::slice::from_ref(&failed)).can_stop);
+            assert!(
+                stop_targets(std::slice::from_ref(&failed), &[independent("launcher")]).is_empty()
+            );
+            failed.external = true;
+            assert!(stop_targets(std::slice::from_ref(&failed), &[]).is_empty());
+            failed.external = false;
+        }
+        failed.last_error.as_mut().unwrap().operation = "run".to_owned();
+        assert!(stop_targets(std::slice::from_ref(&failed), &[]).is_empty());
+        failed.last_error.as_mut().unwrap().operation = "force_stop".to_owned();
+        failed.run_id = None;
+        assert!(!accepts_stop(&failed));
     }
 
     /// An ended Error has no run to stop; a failed stop retains its PID.

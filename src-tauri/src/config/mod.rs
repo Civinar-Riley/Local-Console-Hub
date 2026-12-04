@@ -14,13 +14,14 @@ mod save;
 mod validate;
 
 pub use dto::{
-    ConfigFileStatusDto, ConfigReportDto, EffectiveLoggingDto, SessionConfigDto,
-    SessionConfigErrorDto,
+    ConfigFileStatusDto, ConfigReportDto, EffectiveLoggingDto, LaunchConfigDto, ServiceTargetDto,
+    SessionConfigDto, SessionConfigErrorDto,
 };
 pub use maintenance::{inspect_document, ConfigDocument};
 pub use model::{
-    DisplayMode, EffectiveLogMode, EffectiveLogging, LifecycleOwner, LogMode, LogSource,
-    LoggingConfig, RawConfigFile, RawSessionConfig, SessionConfig, SessionType,
+    DisplayMode, EffectiveLogMode, EffectiveLogging, LaunchBehavior, LaunchConfig, LifecycleOwner,
+    LogMode, LogSource, LoggingConfig, RawConfigFile, RawLaunchConfig, RawSessionConfig,
+    ServiceTarget, SessionConfig, SessionType,
 };
 pub use paths::{
     is_filesystem_safe_component, local_utc_offset_secs, run_file_name, run_log_filename,
@@ -213,6 +214,15 @@ fn deserialization_error_field(
 ) -> Option<String> {
     let message = error.to_string();
     if let Some(field) = quoted_error_field(&message, "missing field") {
+        if field == "program"
+            && mapping_value(entry, "launch")
+                .and_then(|launch| mapping_value(launch, "target"))
+                .is_some_and(|target| {
+                    target.is_mapping() && mapping_value(target, "program").is_none()
+                })
+        {
+            return Some("launch.target.program".to_owned());
+        }
         return Some(field);
     }
     if let Some(field) = quoted_error_field(&message, "unknown field") {
@@ -234,6 +244,7 @@ fn deserialization_error_field(
         ("initial_command", FieldShape::OptionalString),
         ("display", FieldShape::OptionalDisplay),
         ("lifecycle", FieldShape::OptionalLifecycle),
+        ("launch", FieldShape::OptionalMapping),
         ("logging", FieldShape::OptionalMapping),
     ] {
         let Some(value) = fields.get(serde_yaml::Value::String(name.to_owned())) else {
@@ -244,17 +255,45 @@ fn deserialization_error_field(
         }
     }
 
-    let logging = mapping_value(entry, "logging")?.as_mapping()?;
-    for (name, expected) in [
-        ("mode", FieldShape::OptionalLogMode),
-        ("source", FieldShape::OptionalLogSource),
-        ("path", FieldShape::OptionalString),
-    ] {
-        let Some(value) = logging.get(serde_yaml::Value::String(name.to_owned())) else {
-            continue;
-        };
-        if !expected.matches(value) {
-            return Some(format!("logging.{name}"));
+    if let Some(launch) = mapping_value(entry, "launch") {
+        for (name, expected) in [
+            ("behavior", FieldShape::OptionalLaunchBehavior),
+            ("target", FieldShape::OptionalMapping),
+            ("wait_seconds", FieldShape::OptionalSeconds),
+        ] {
+            if let Some(value) = mapping_value(launch, name) {
+                if !expected.matches(value) {
+                    return Some(format!("launch.{name}"));
+                }
+            }
+        }
+        if let Some(target) = mapping_value(launch, "target") {
+            for (name, expected) in [
+                ("program", FieldShape::String),
+                ("args", FieldShape::Strings),
+                ("pid_file", FieldShape::OptionalString),
+            ] {
+                if let Some(value) = mapping_value(target, name) {
+                    if !expected.matches(value) {
+                        return Some(format!("launch.target.{name}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(logging) = mapping_value(entry, "logging") {
+        for (name, expected) in [
+            ("mode", FieldShape::OptionalLogMode),
+            ("source", FieldShape::OptionalLogSource),
+            ("path", FieldShape::OptionalString),
+            ("command", FieldShape::OptionalString),
+            ("cwd", FieldShape::OptionalString),
+        ] {
+            if let Some(value) = mapping_value(logging, name) {
+                if !expected.matches(value) {
+                    return Some(format!("logging.{name}"));
+                }
+            }
         }
     }
     None
@@ -271,8 +310,26 @@ fn unknown_session_field_path(entry: &serde_yaml::Value) -> Option<String> {
             if let Some(logging) = value.as_mapping() {
                 for (logging_key, _) in logging {
                     let logging_name = logging_key.as_str()?;
-                    if !matches!(logging_name, "mode" | "source" | "path") {
+                    if !matches!(logging_name, "mode" | "source" | "path" | "command" | "cwd") {
                         return Some(format!("logging.{logging_name}"));
+                    }
+                }
+            }
+        } else if name == "launch" {
+            if let Some(launch) = value.as_mapping() {
+                for (launch_key, launch_value) in launch {
+                    let launch_name = launch_key.as_str()?;
+                    if launch_name == "target" {
+                        if let Some(target) = launch_value.as_mapping() {
+                            for (target_key, _) in target {
+                                let target_name = target_key.as_str()?;
+                                if !matches!(target_name, "program" | "args" | "pid_file") {
+                                    return Some(format!("launch.target.{target_name}"));
+                                }
+                            }
+                        }
+                    } else if !matches!(launch_name, "behavior" | "wait_seconds") {
+                        return Some(format!("launch.{launch_name}"));
                     }
                 }
             }
@@ -456,11 +513,14 @@ fn entry_at(text: &str, offset: usize) -> Option<usize> {
 #[derive(Clone, Copy)]
 enum FieldShape {
     String,
+    Strings,
     OptionalString,
     OptionalPort,
+    OptionalSeconds,
     OptionalMapping,
     OptionalDisplay,
     OptionalLifecycle,
+    OptionalLaunchBehavior,
     OptionalLogMode,
     OptionalLogSource,
 }
@@ -470,6 +530,19 @@ impl FieldShape {
         use serde_yaml::Value;
         match self {
             FieldShape::String => matches!(value, Value::String(_)),
+            FieldShape::Strings => value
+                .as_sequence()
+                .is_some_and(|items| items.iter().all(|item| matches!(item, Value::String(_)))),
+            FieldShape::OptionalSeconds => {
+                matches!(value, Value::Null)
+                    || value
+                        .as_u64()
+                        .is_some_and(|seconds| seconds <= u32::MAX as u64)
+            }
+            FieldShape::OptionalLaunchBehavior => {
+                matches!(value, Value::Null)
+                    || matches!(value.as_str(), Some("persistent" | "launcher"))
+            }
             FieldShape::OptionalString => matches!(value, Value::Null | Value::String(_)),
             FieldShape::OptionalPort => {
                 matches!(value, Value::Null)
@@ -493,7 +566,10 @@ impl FieldShape {
             }
             FieldShape::OptionalLogSource => {
                 matches!(value, Value::Null)
-                    || matches!(value.as_str(), Some("none" | "captured" | "external"))
+                    || matches!(
+                        value.as_str(),
+                        Some("none" | "captured" | "external" | "command")
+                    )
             }
         }
     }
@@ -1015,6 +1091,229 @@ mod tests {
                 loaded.errors
             );
         }
+    }
+
+    #[test]
+    fn launch_defaults_keep_old_entries_absent_and_accept_literal_service_identity() {
+        let old = load_from_str(&config(&[session_yaml("old", "service", "command: run")]));
+        assert!(old.errors.is_empty());
+        assert_eq!(old.sessions[0].launch, None);
+        for block in ["launch: {}", "launch: {behavior: persistent}"] {
+            let loaded = load_from_str(&config(&[session_yaml(
+                "persistent",
+                "service",
+                &format!("command: run\n{block}"),
+            )]));
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            let launch = loaded.sessions[0].launch.as_ref().unwrap();
+            assert_eq!(launch.behavior, LaunchBehavior::Persistent);
+            assert_eq!(launch.wait_seconds, 30);
+            assert!(launch.target.is_none());
+        }
+        for program in [
+            "pythonw.exe",
+            "./bin/service.exe",
+            "C:/Tools/App/service.exe",
+        ] {
+            let loaded = load_from_str(&config(&[session_yaml(
+                "launcher", "service",
+                &format!("command: run\nlaunch:\n  behavior: launcher\n  target:\n    program: {program}\n    pid_file: run/not-created-yet.pid"),
+            )]));
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            let launch = loaded.sessions[0].launch.as_ref().unwrap();
+            assert_eq!(launch.wait_seconds, 30);
+            let target = launch.target.as_ref().unwrap();
+            assert_eq!(target.program, program);
+            assert!(target.args.is_empty());
+            assert_eq!(target.pid_file.as_deref(), Some("run/not-created-yet.pid"));
+        }
+    }
+
+    #[test]
+    fn launcher_wait_is_bounded_and_requires_a_distinct_service_target() {
+        for seconds in [1, 30, 600] {
+            let loaded = load_from_str(&config(&[session_yaml(
+                "app", "service",
+                &format!("command: run\nlaunch: {{behavior: launcher, target: {{program: node}}, wait_seconds: {seconds}}}"),
+            )]));
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert_eq!(
+                loaded.sessions[0].launch.as_ref().unwrap().wait_seconds,
+                seconds
+            );
+        }
+        for (block, field) in [
+            ("{behavior: launcher}", "launch.target.program"),
+            (
+                "{behavior: launcher, target: {program: '  '}}",
+                "launch.target.program",
+            ),
+            (
+                "{behavior: launcher, target: {program: node, pid_file: ' '}}",
+                "launch.target.pid_file",
+            ),
+            (
+                "{behavior: launcher, target: {program: node}, wait_seconds: 0}",
+                "launch.wait_seconds",
+            ),
+            (
+                "{behavior: launcher, target: {program: node}, wait_seconds: 601}",
+                "launch.wait_seconds",
+            ),
+            (
+                "{behavior: persistent, target: {program: node}}",
+                "launch.target",
+            ),
+            (
+                "{behavior: persistent, wait_seconds: 30}",
+                "launch.wait_seconds",
+            ),
+            ("{target: {program: node}}", "launch.target"),
+        ] {
+            let loaded = load_from_str(&config(&[
+                session_yaml("bad", "service", &format!("command: run\nlaunch: {block}")),
+                session_yaml("ok", "service", "command: run"),
+            ]));
+            assert_eq!(loaded.sessions.len(), 1, "{block}");
+            assert_eq!(loaded.errors.len(), 1, "{block}");
+            assert_eq!(loaded.errors[0].field.as_deref(), Some(field), "{block}");
+        }
+        let terminal = load_from_str(&config(&[session_yaml(
+            "term",
+            "terminal",
+            "shell: pwsh\nlaunch: {}",
+        )]));
+        assert_eq!(terminal.errors[0].field.as_deref(), Some("launch"));
+    }
+
+    #[test]
+    fn launch_and_command_shape_errors_name_the_full_field_path() {
+        for (extra, field) in [
+            ("launch: []", "launch"),
+            ("launch: {behavior: unknown}", "launch.behavior"),
+            ("launch: {wait_seconds: forever}", "launch.wait_seconds"),
+            ("launch: {wait_seconds: -1}", "launch.wait_seconds"),
+            ("launch: {wait_seconds: 4294967296}", "launch.wait_seconds"),
+            ("launch: {target: []}", "launch.target"),
+            ("launch: {target: {args: []}}", "launch.target.program"),
+            ("launch: {target: {program: []}}", "launch.target.program"),
+            (
+                "launch: {target: {program: node, args: text}}",
+                "launch.target.args",
+            ),
+            (
+                "launch: {target: {program: node, args: [null]}}",
+                "launch.target.args",
+            ),
+            (
+                "launch: {target: {program: node, pid_file: []}}",
+                "launch.target.pid_file",
+            ),
+            ("launch: {waitSeconds: 30}", "launch.waitSeconds"),
+            (
+                "launch: {target: {program: node, pidFile: a.pid}}",
+                "launch.target.pidFile",
+            ),
+            ("logging: {source: command, command: []}", "logging.command"),
+            (
+                "logging: {source: command, command: logs, cwd: []}",
+                "logging.cwd",
+            ),
+            (
+                "logging: {source: command, command: logs, extra: value}",
+                "logging.extra",
+            ),
+        ] {
+            let loaded = load_from_str(&config(&[session_yaml(
+                "bad",
+                "service",
+                &format!("command: run\n{extra}"),
+            )]));
+            assert_eq!(loaded.errors.len(), 1, "{extra}: {:?}", loaded.errors);
+            assert_eq!(loaded.errors[0].field.as_deref(), Some(field), "{extra}");
+        }
+    }
+
+    #[test]
+    fn command_logging_resolves_to_off_in_both_display_modes() {
+        let dir = TempDir::new("command-cwd");
+        for display in ["internal", "window"] {
+            for mode in ["", "\n  mode: off", "\n  mode: auto"] {
+                let entry = session_yaml(
+                    "app", "service",
+                    &format!("command: run\ncwd: '{}'\ndisplay: {display}\nlogging:\n  source: command\n  command: python console_tail.py{mode}", dir.0.display()),
+                );
+                let loaded = load_from_str(&config(&[entry]));
+                assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+                let logging = &loaded.sessions[0].logging;
+                assert_eq!(logging.source, LogSource::Command);
+                assert_eq!(logging.mode, EffectiveLogMode::Off);
+                assert_eq!(logging.command.as_deref(), Some("python console_tail.py"));
+                assert_eq!(
+                    logging.cwd, None,
+                    "omission inherits the session cwd at runtime"
+                );
+                assert_eq!(logging.external_path, None);
+            }
+        }
+        let cwd = dir.0.to_string_lossy().into_owned();
+        let loaded = load_from_str(&config(&[session_yaml(
+            "app",
+            "service",
+            &format!("command: run\nlogging:\n  source: command\n  command: logs\n  cwd: '{cwd}'"),
+        )]));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(
+            loaded.sessions[0].logging.cwd.as_deref(),
+            Some(cwd.as_str())
+        );
+    }
+
+    #[test]
+    fn command_logging_refuses_persistence_and_invalid_blocks() {
+        for display in ["internal", "window"] {
+            for mode in ["always", "manual", "on_error"] {
+                let loaded = load_from_str(&config(&[session_yaml(
+                    "app", "service",
+                    &format!("command: run\ndisplay: {display}\nlogging: {{source: command, command: logs, mode: {mode}}}"),
+                )]));
+                assert_eq!(loaded.errors[0].field.as_deref(), Some("logging.mode"));
+                assert!(loaded.errors[0].message.contains("only `mode: off`"));
+            }
+        }
+        for (block, field) in [
+            ("{source: command}", "logging.command"),
+            ("{source: command, command: '  '}", "logging.command"),
+            ("{source: command, command: logs, cwd: ''}", "logging.cwd"),
+            (
+                "{source: command, command: logs, cwd: Z:/missing/lch-f08}",
+                "logging.cwd",
+            ),
+            (
+                "{source: command, command: logs, path: app.log}",
+                "logging.path",
+            ),
+            ("{source: captured, command: logs}", "logging.command"),
+            ("{source: external, path: app.log, cwd: .}", "logging.cwd"),
+            (
+                "{source: none, mode: off, command: logs}",
+                "logging.command",
+            ),
+        ] {
+            let loaded = load_from_str(&config(&[session_yaml(
+                "app",
+                "service",
+                &format!("command: run\nlogging: {block}"),
+            )]));
+            assert_eq!(loaded.errors.len(), 1, "{block}");
+            assert_eq!(loaded.errors[0].field.as_deref(), Some(field), "{block}");
+        }
+        let loaded = load_from_str(&config(&[session_yaml(
+            "term",
+            "terminal",
+            "shell: pwsh\nlogging: {source: command, command: logs}",
+        )]));
+        assert_eq!(loaded.errors[0].field.as_deref(), Some("logging.source"));
     }
 
     #[test]

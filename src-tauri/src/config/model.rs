@@ -124,6 +124,78 @@ impl LifecycleOwner {
     }
 }
 
+/// Whether the entry remains the service process or only starts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchBehavior {
+    Persistent,
+    Launcher,
+}
+
+impl LaunchBehavior {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LaunchBehavior::Persistent => "persistent",
+            LaunchBehavior::Launcher => "launcher",
+        }
+    }
+}
+
+pub(crate) fn default_launch_wait_seconds() -> u32 {
+    30
+}
+
+/// Identifies the service separately from a launcher, log viewer or pause shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTarget {
+    /// Absolute path, path relative to the session cwd, or a program on PATH.
+    pub program: String,
+    /// Command-line token prefix after the executable; matching is owned by process.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Literal absolute path or path relative to the session cwd; may appear later.
+    pub pid_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchConfig {
+    pub behavior: LaunchBehavior,
+    pub target: Option<ServiceTarget>,
+    #[serde(default = "default_launch_wait_seconds")]
+    pub wait_seconds: u32,
+}
+
+/// Retains omissions so validation can reject launcher-only fields on persistent entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawLaunchConfig {
+    pub behavior: Option<LaunchBehavior>,
+    #[serde(default, deserialize_with = "optional_config_mapping")]
+    pub target: Option<ServiceTarget>,
+    pub wait_seconds: Option<u32>,
+}
+
+/// Serde can read structs from positional sequences. The launch contract uses
+/// named YAML fields, so `launch: []` must not become a persistent entry.
+fn optional_config_mapping<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    match value {
+        serde_yaml::Value::Null => Ok(None),
+        serde_yaml::Value::Mapping(_) => serde_yaml::from_value(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom(
+            "expected a mapping with named configuration fields",
+        )),
+    }
+}
+
 /// Persistence policy for a session (`docs/LOGGING.md` §3).
 ///
 /// `Auto` is resolved away during validation; it never survives into
@@ -160,6 +232,7 @@ pub enum LogSource {
     None,
     Captured,
     External,
+    Command,
 }
 
 /// A log mode after `auto` resolution: the only values the rest of the
@@ -196,6 +269,7 @@ impl LogSource {
             LogSource::None => "none",
             LogSource::Captured => "captured",
             LogSource::External => "external",
+            LogSource::Command => "command",
         }
     }
 }
@@ -213,6 +287,10 @@ pub struct LoggingConfig {
     /// Application-owned log file; only valid together with
     /// `source: external` (`docs/LOGGING.md` §11).
     pub path: Option<String>,
+    /// Independent log-viewing command; only valid with `source: command`.
+    pub command: Option<String>,
+    /// Command working directory; absent inherits the session working directory.
+    pub cwd: Option<String>,
 }
 
 /// One unparsed-but-shape-checked session entry.
@@ -255,6 +333,9 @@ pub struct RawSessionConfig {
     /// `independent`. Absent means [`LifecycleOwner::default_for`] the display
     /// mode.
     pub lifecycle: Option<LifecycleOwner>,
+    /// Service only; absence preserves the existing persistent-entry behavior.
+    #[serde(default, deserialize_with = "optional_config_mapping")]
+    pub launch: Option<RawLaunchConfig>,
     /// Logging policy; defaults are derived per session type.
     pub logging: Option<LoggingConfig>,
 }
@@ -279,6 +360,12 @@ pub struct EffectiveLogging {
     /// `source: external`.
     #[serde(default)]
     pub external_path: Option<String>,
+    /// Independent viewing command, never a service identity or persistence writer.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Explicit command cwd; absent inherits the session cwd at launch time.
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 /// A fully validated session configuration.
@@ -312,6 +399,8 @@ pub struct SessionConfig {
     pub display: DisplayMode,
     /// Service only; whether the Hub's stop rules apply to a run (#66).
     pub lifecycle: LifecycleOwner,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<LaunchConfig>,
     pub logging: EffectiveLogging,
 }
 

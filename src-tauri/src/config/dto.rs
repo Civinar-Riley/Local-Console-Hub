@@ -6,9 +6,12 @@
 //! `"service"`, ...) deliberately keep the YAML vocabulary so config,
 //! backend and UI share one set of words.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::model::{EffectiveLogging, SessionConfig};
+use super::model::{
+    default_launch_wait_seconds, EffectiveLogging, LaunchBehavior, LaunchConfig, RawLaunchConfig,
+    ServiceTarget, SessionConfig,
+};
 use super::validate::SessionConfigError;
 
 /// How the application found the user's config file at startup.
@@ -26,6 +29,83 @@ pub enum ConfigFileStatusDto {
     Unavailable,
 }
 
+/// Service identity on the IPC surface; YAML keeps its snake_case keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceTargetDto {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchConfigDto {
+    pub behavior: LaunchBehavior,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<ServiceTargetDto>,
+    #[serde(default = "default_launch_wait_seconds")]
+    pub wait_seconds: u32,
+}
+
+impl From<&ServiceTarget> for ServiceTargetDto {
+    fn from(target: &ServiceTarget) -> Self {
+        Self {
+            program: target.program.clone(),
+            args: target.args.clone(),
+            pid_file: target.pid_file.clone(),
+        }
+    }
+}
+
+impl From<&ServiceTargetDto> for ServiceTarget {
+    fn from(target: &ServiceTargetDto) -> Self {
+        Self {
+            program: target.program.clone(),
+            args: target.args.clone(),
+            pid_file: target.pid_file.clone(),
+        }
+    }
+}
+
+impl From<&LaunchConfig> for LaunchConfigDto {
+    fn from(launch: &LaunchConfig) -> Self {
+        Self {
+            behavior: launch.behavior,
+            target: launch.target.as_ref().map(ServiceTargetDto::from),
+            wait_seconds: launch.wait_seconds,
+        }
+    }
+}
+
+impl From<&RawLaunchConfig> for LaunchConfigDto {
+    fn from(launch: &RawLaunchConfig) -> Self {
+        Self {
+            behavior: launch.behavior.unwrap_or(LaunchBehavior::Persistent),
+            target: launch.target.as_ref().map(ServiceTargetDto::from),
+            wait_seconds: launch
+                .wait_seconds
+                .unwrap_or_else(default_launch_wait_seconds),
+        }
+    }
+}
+
+impl From<&LaunchConfigDto> for RawLaunchConfig {
+    fn from(launch: &LaunchConfigDto) -> Self {
+        Self {
+            behavior: Some(launch.behavior),
+            target: launch.target.as_ref().map(ServiceTarget::from),
+            // The effective DTO always includes its default. Persistent YAML
+            // has no wait setting; a non-default value remains an error.
+            wait_seconds: (launch.behavior == LaunchBehavior::Launcher
+                || launch.wait_seconds != default_launch_wait_seconds())
+            .then_some(launch.wait_seconds),
+        }
+    }
+}
+
 /// Effective logging state of a session after `auto` resolution — the
 /// thing the UI must display ("is persistence active, and where does it
 /// write?", `docs/LOGGING.md` §1.4).
@@ -34,11 +114,15 @@ pub enum ConfigFileStatusDto {
 pub struct EffectiveLoggingDto {
     /// `"off" | "always" | "on_error" | "manual"` — `auto` never appears.
     pub mode: String,
-    /// `"none" | "captured" | "external"`.
+    /// `"none" | "captured" | "external" | "command"`.
     pub source: String,
     /// Application-owned log path; present only for `source: "external"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// One validated session as exposed to the frontend.
@@ -79,6 +163,8 @@ pub struct SessionConfigDto {
     pub display: String,
     /// `"managed" | "independent"` — who ends this entry's run (#66).
     pub lifecycle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<LaunchConfigDto>,
     pub logging: EffectiveLoggingDto,
     /// Whether this session lives only in memory (#62): created from the
     /// window rather than loaded from the config file, removable once it has
@@ -138,6 +224,8 @@ impl From<&EffectiveLogging> for EffectiveLoggingDto {
             mode: logging.mode.as_str().to_owned(),
             source: logging.source.as_str().to_owned(),
             external_path: logging.external_path.clone(),
+            command: logging.command.clone(),
+            cwd: logging.cwd.clone(),
         }
     }
 }
@@ -161,6 +249,7 @@ impl From<&SessionConfig> for SessionConfigDto {
             initial_command: config.initial_command.clone(),
             display: config.display.as_str().to_owned(),
             lifecycle: config.lifecycle.as_str().to_owned(),
+            launch: config.launch.as_ref().map(LaunchConfigDto::from),
             logging: EffectiveLoggingDto::from(&config.logging),
             // Provenance is the registry's to state, not the configuration's:
             // a config loaded from the file is never a temporary session, and
@@ -203,12 +292,77 @@ mod tests {
             initial_command: None,
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
+            launch: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::OnError,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         }
+    }
+
+    #[test]
+    fn launch_dto_keeps_camel_case_and_converts_explicitly_to_yaml_fields() {
+        let raw: RawLaunchConfig = serde_yaml::from_str(
+            "behavior: launcher\ntarget:\n  program: pythonw.exe\n  args: [server.py, '--port', '8000']\n  pid_file: run/server.pid\nwait_seconds: 45\n",
+        ).unwrap();
+        let dto = LaunchConfigDto::from(&raw);
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["waitSeconds"], 45);
+        assert_eq!(json["target"]["pidFile"], "run/server.pid");
+        assert_eq!(json["target"]["args"][2], "8000");
+        assert!(json.get("wait_seconds").is_none());
+        assert!(json["target"].get("pid_file").is_none());
+        let received: LaunchConfigDto = serde_json::from_value(json).unwrap();
+        assert_eq!(RawLaunchConfig::from(&received), raw);
+
+        let mut session = sample_session();
+        session.launch = Some(LaunchConfig {
+            behavior: LaunchBehavior::Launcher,
+            target: raw.target,
+            wait_seconds: 45,
+        });
+        assert_eq!(SessionConfigDto::from(&session).launch, Some(dto));
+    }
+
+    #[test]
+    fn launch_dto_and_model_default_to_thirty_seconds_and_empty_args() {
+        let dto: LaunchConfigDto = serde_json::from_value(serde_json::json!({
+            "behavior": "launcher", "target": {"program": "node"}
+        }))
+        .unwrap();
+        assert_eq!(dto.wait_seconds, 30);
+        assert!(dto.target.as_ref().unwrap().args.is_empty());
+        assert_eq!(dto.target.as_ref().unwrap().pid_file, None);
+        let model: LaunchConfig =
+            serde_yaml::from_str("behavior: launcher\ntarget: {program: node}").unwrap();
+        assert_eq!(LaunchConfigDto::from(&model), dto);
+        let old = serde_json::to_value(SessionConfigDto::from(&sample_session())).unwrap();
+        assert!(old.get("launch").is_none());
+    }
+
+    #[test]
+    fn command_logging_and_legacy_records_use_the_same_dto_fields() {
+        let logging = EffectiveLogging {
+            mode: EffectiveLogMode::Off,
+            source: LogSource::Command,
+            external_path: None,
+            command: Some("python console_tail.py".to_owned()),
+            cwd: Some("D:/Tools/app".to_owned()),
+        };
+        let json = serde_json::to_value(EffectiveLoggingDto::from(&logging)).unwrap();
+        assert_eq!(json["source"], "command");
+        assert_eq!(json["command"], "python console_tail.py");
+        assert_eq!(json["cwd"], "D:/Tools/app");
+        assert!(json.get("externalPath").is_none());
+        let old: EffectiveLogging = serde_json::from_value(serde_json::json!({
+            "mode": "on_error", "source": "captured"
+        }))
+        .unwrap();
+        assert_eq!(old.command, None);
+        assert_eq!(old.cwd, None);
     }
 
     #[test]
@@ -282,6 +436,8 @@ mod tests {
             mode: EffectiveLogMode::Always,
             source: LogSource::External,
             external_path: Some("D:/Tools/app/data/access.log".to_owned()),
+            command: None,
+            cwd: None,
         };
         let value =
             serde_json::to_value(EffectiveLoggingDto::from(&logging)).expect("dto serializes");

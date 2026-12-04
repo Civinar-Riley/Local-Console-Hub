@@ -23,7 +23,11 @@
 
 use tauri::State;
 
-use crate::logging::{CleanupReport, LogContent, LogStatus, RunHistory, DEFAULT_CONTENT_BYTES};
+use crate::app::log_viewer::LogViewerState;
+use crate::logging::{
+    CleanupReport, LiveLogChunk, LiveLogCursor, LogContent, LogStatus, RunHistory,
+    DEFAULT_CONTENT_BYTES,
+};
 use crate::session::core::{SessionCore, SessionError};
 use crate::shell;
 
@@ -74,6 +78,39 @@ pub fn read_log_content(
         offset.unwrap_or(0),
         max_bytes.unwrap_or(DEFAULT_CONTENT_BYTES),
     )
+}
+
+/// Follow a file or read an already-open auxiliary command. This never starts
+/// a service or a viewer; the returned cursor is passed back unchanged.
+#[tauri::command(async)]
+pub fn read_live_log(
+    viewers: State<'_, LogViewerState>,
+    session_id: String,
+    cursor: Option<LiveLogCursor>,
+    max_bytes: Option<usize>,
+) -> Result<LiveLogChunk, SessionError> {
+    viewers.read(
+        &session_id,
+        cursor.as_ref(),
+        max_bytes.unwrap_or(DEFAULT_CONTENT_BYTES),
+    )
+}
+
+#[tauri::command(async)]
+pub fn open_log_viewer(
+    viewers: State<'_, LogViewerState>,
+    session_id: String,
+) -> Result<LiveLogChunk, SessionError> {
+    viewers.open(&session_id)
+}
+
+#[tauri::command(async)]
+pub fn close_log_viewer(
+    viewers: State<'_, LogViewerState>,
+    session_id: String,
+    viewer_run_id: String,
+) -> Result<(), SessionError> {
+    viewers.close(&session_id, &viewer_run_id)
 }
 
 /// Commit the current run's `on_error` log now, instead of waiting to see how
@@ -303,6 +340,52 @@ mod tests {
                 "reset": false
             })
         );
+    }
+
+    #[test]
+    fn live_log_payload_keeps_the_cursor_and_omits_absent_optionals() {
+        let cursor = LiveLogCursor {
+            offset: 27,
+            file_id: Some("volume-file".to_owned()),
+            anchor: Some("eA==".to_owned()),
+            viewer_run_id: None,
+        };
+        let page = LiveLogChunk {
+            session_id: "svc".to_owned(),
+            source: crate::logging::LiveLogSource::File,
+            viewer_run_id: None,
+            text: "x".to_owned(),
+            start_offset: 26,
+            next_offset: 27,
+            total_bytes: 27,
+            has_more: false,
+            reset: true,
+            state: crate::logging::LiveLogState::Connected,
+            message: None,
+            cursor,
+        };
+        let value = serde_json::to_value(page).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "sessionId": "svc", "source": "file", "text": "x",
+                "startOffset": 26, "nextOffset": 27, "totalBytes": 27,
+                "hasMore": false, "reset": true, "state": "connected",
+                "cursor": { "offset": 27, "fileId": "volume-file", "anchor": "eA==" }
+            })
+        );
+        let cursor: LiveLogCursor = serde_json::from_value(value["cursor"].clone()).unwrap();
+        assert_eq!(cursor.offset, 27);
+        let mut command = crate::logging::viewer::ViewerOutput::new("viewer-1".to_owned());
+        command.connected();
+        let value = serde_json::to_value(command.read("svc", None, 64).unwrap()).unwrap();
+        assert_eq!(value["source"], "command");
+        assert_eq!(value["viewerRunId"], "viewer-1");
+        assert_eq!(
+            value["cursor"],
+            serde_json::json!({"offset": 0, "viewerRunId": "viewer-1"})
+        );
+        assert!(value.get("startedAt").is_none());
     }
 
     #[test]

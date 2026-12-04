@@ -17,8 +17,8 @@ export type SessionTypeValue = "service" | "terminal";
 /** Log mode after `auto` resolution; `auto` never reaches the frontend. */
 export type EffectiveLogModeValue = "off" | "always" | "on_error" | "manual";
 
-/** Where persisted log content comes from. */
-export type LogSourceValue = "none" | "captured" | "external";
+/** Where a session's log content comes from. */
+export type LogSourceValue = "none" | "captured" | "external" | "command";
 
 /** Startup state of the config file, distinct from an empty valid file. */
 export type ConfigFileStatusValue = "missing" | "loaded" | "unreadable" | "unavailable";
@@ -41,6 +41,23 @@ export type DisplayModeValue = "internal" | "window";
  */
 export type LifecycleOwnerValue = "managed" | "independent";
 
+/** Whether the entry keeps running or hands off to a separately tracked service. */
+export type LaunchBehaviorValue = "persistent" | "launcher";
+
+export interface ServiceTargetDto {
+  program: string;
+  args: string[];
+  /** Literal path to a PID file; the file may be created after launch. */
+  pidFile?: string;
+}
+
+export interface LaunchConfigDto {
+  behavior: LaunchBehaviorValue;
+  target?: ServiceTargetDto;
+  /** 1–600 seconds; the backend resolves the default to 30. */
+  waitSeconds: number;
+}
+
 /** Effective logging state of a session (LOGGING.md §1.4: the UI must
  * reveal whether persistence is active and where it writes). */
 export interface EffectiveLoggingDto {
@@ -48,6 +65,10 @@ export interface EffectiveLoggingDto {
   source: LogSourceValue;
   /** Application-owned log path; only present for source "external". */
   externalPath?: string;
+  /** Independent viewer command; only present for source "command". */
+  command?: string;
+  /** Viewer working directory; absent inherits the application's cwd. */
+  cwd?: string;
 }
 
 /** One validated session configuration. */
@@ -74,6 +95,8 @@ export interface SessionConfigDto {
   display: DisplayModeValue;
   /** Who ends this entry's run (#66). Always present. */
   lifecycle: LifecycleOwnerValue;
+  /** Service sessions only; omission retains the existing persistent entry behavior. */
+  launch?: LaunchConfigDto;
   logging: EffectiveLoggingDto;
   /**
    * Whether this session was created from the window rather than loaded from
@@ -129,12 +152,17 @@ export interface NewApplicationFormDto {
   display?: DisplayModeValue;
   /** Who ends the run (#66); only meaningful together with `display: "window"`. */
   lifecycle?: LifecycleOwnerValue;
+  launch?: LaunchConfigDto;
   logging?: {
     /** `auto` is accepted and resolved by the config layer. */
     mode?: "off" | "always" | "on_error" | "manual" | "auto";
     source?: LogSourceValue;
     /** Application-owned log file; only with `source: "external"`. */
     path?: string;
+    /** Viewer command, submitted verbatim; only with `source: "command"`. */
+    command?: string;
+    /** Optional viewer cwd; omission inherits the application's directory. */
+    cwd?: string;
   };
 }
 
@@ -246,7 +274,7 @@ const CONFIG_FILE_STATUSES: readonly ConfigFileStatusValue[] = [
 export const LOG_MODES: readonly EffectiveLogModeValue[] = ["off", "always", "on_error", "manual"];
 
 /** Every valid log source, for runtime guards on both sides of the contract. */
-export const LOG_SOURCES: readonly LogSourceValue[] = ["none", "captured", "external"];
+export const LOG_SOURCES: readonly LogSourceValue[] = ["none", "captured", "external", "command"];
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -294,20 +322,70 @@ export function isSessionConfigDto(value: unknown): value is SessionConfigDto {
   if (candidate.temporary !== undefined && typeof candidate.temporary !== "boolean") {
     return false;
   }
-  return isEffectiveLoggingDto(candidate.logging);
-}
-
-/** Runtime guard for the effective logging block. */
-export function isEffectiveLoggingDto(value: unknown): value is EffectiveLoggingDto {
-  if (!isObject(value)) {
+  if (
+    candidate.launch !== undefined &&
+    (candidate.sessionType !== "service" || !isLaunchConfigDto(candidate.launch))
+  ) {
     return false;
   }
-  const candidate = value as Record<string, unknown>;
+  if (!isEffectiveLoggingDto(candidate.logging)) return false;
+  return candidate.sessionType === "service" || candidate.logging.source !== "command";
+}
+
+/** Runtime guard for the service identity used after an entry hands off. */
+export function isLaunchConfigDto(value: unknown): value is LaunchConfigDto {
+  if (!isObject(value) || Array.isArray(value)) return false;
+  if (
+    typeof value.waitSeconds !== "number" ||
+    !Number.isInteger(value.waitSeconds) ||
+    value.waitSeconds < 1 ||
+    value.waitSeconds > 600
+  ) {
+    return false;
+  }
+  if (value.behavior === "persistent") {
+    return value.target === undefined && value.waitSeconds === 30;
+  }
+  if (value.behavior !== "launcher" || !isObject(value.target) || Array.isArray(value.target)) {
+    return false;
+  }
+  const target = value.target;
   return (
-    LOG_MODES.includes(candidate.mode as EffectiveLogModeValue) &&
-    LOG_SOURCES.includes(candidate.source as LogSourceValue) &&
-    optionalString(candidate, "externalPath")
+    typeof target.program === "string" &&
+    target.program.trim() !== "" &&
+    Array.isArray(target.args) &&
+    target.args.every((arg) => typeof arg === "string") &&
+    optionalString(target, "pidFile") &&
+    (target.pidFile === undefined || (target.pidFile as string).trim() !== "")
   );
+}
+
+/** Runtime guard for the effective logging block, including source-owned fields. */
+export function isEffectiveLoggingDto(value: unknown): value is EffectiveLoggingDto {
+  if (!isObject(value) || Array.isArray(value)) return false;
+  if (
+    !LOG_MODES.includes(value.mode as EffectiveLogModeValue) ||
+    !LOG_SOURCES.includes(value.source as LogSourceValue) ||
+    !optionalString(value, "externalPath") ||
+    !optionalString(value, "command") ||
+    !optionalString(value, "cwd")
+  ) {
+    return false;
+  }
+  if (value.source === "command") {
+    return (
+      value.mode === "off" &&
+      typeof value.command === "string" &&
+      value.command.trim() !== "" &&
+      value.externalPath === undefined &&
+      (value.cwd === undefined || (value.cwd as string).trim() !== "")
+    );
+  }
+  if (value.command !== undefined || value.cwd !== undefined) return false;
+  if (value.source === "external") {
+    return typeof value.externalPath === "string" && value.externalPath.trim() !== "";
+  }
+  return value.externalPath === undefined;
 }
 
 /** Runtime guard for a whole config report. */

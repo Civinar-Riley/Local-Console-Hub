@@ -332,6 +332,7 @@ const fieldLabels: Record<string, string> = {
   initialCommand: "初始命令",
   display: "展示方式",
   lifecycle: "生命周期",
+  launch: "启动行为与实际服务",
   logging: "日志策略",
 };
 function fieldValue(config: ConfigImportEntry["current"], field: string): string {

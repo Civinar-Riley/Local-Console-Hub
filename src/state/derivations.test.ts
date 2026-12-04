@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import type { EffectiveLoggingDto, SessionConfigDto } from "../types/config";
-import type { RunRecordDto, RuntimeEffectiveLoggingDto, SessionRuntimeDto } from "../types/runtime";
+import type {
+  LaunchRuntimeDto,
+  RunRecordDto,
+  RuntimeEffectiveLoggingDto,
+  SessionRuntimeDto,
+} from "../types/runtime";
 import {
   availableActions,
   bufferDiscardNotice,
@@ -13,6 +18,7 @@ import {
   headerCallout,
   healthReading,
   serviceStatusDetails,
+  sessionStatusBadge,
   initialSelectedSessionId,
   isLive,
   isReady,
@@ -670,6 +676,298 @@ describe("serviceStatusDetails", () => {
   });
 });
 
+function launchRuntime(overrides: Partial<LaunchRuntimeDto> = {}): LaunchRuntimeDto {
+  return {
+    entryPid: 700,
+    entryExitCode: 0,
+    entryEnded: true,
+    serviceState: "waiting",
+    members: [],
+    reason: "正在等待服务程序和参数得到确认",
+    waitSeconds: 30,
+    ...overrides,
+  };
+}
+
+const SERVICE_MEMBER = {
+  pid: 701,
+  createdAt: "134091720000000001",
+  program: "C:/app/worker.exe",
+  owned: true,
+};
+
+describe("launcher and actual service derivations", () => {
+  it.each(["waiting", "unconfirmed", "exited"] as const)(
+    "does not let a live launcher, PTY, successful exit or open port claim %s service readiness",
+    (serviceState) => {
+      const state = runtime({
+        launch: launchRuntime({ serviceState }),
+        health: { processAlive: true, portOpen: true, http: { ok: true, status: 200 } },
+      });
+      expect(isReady(state)).toBe(false);
+      expect(sessionStatusBadge(state, true, true)).toEqual({
+        label:
+          serviceState === "waiting"
+            ? "等待服务"
+            : serviceState === "exited"
+              ? "服务已退出"
+              : "服务未确认",
+        tone: serviceState === "exited" ? "idle" : "warn",
+      });
+      expect(healthReading(state)).toContain(
+        serviceState === "exited" ? "实际服务已退出" : "服务尚未确认",
+      );
+    },
+  );
+
+  it("requires confirmed members for running/ready and never substitutes the entry PTY", () => {
+    const launch = launchRuntime({ serviceState: "confirmed" });
+    const state = runtime({ launch, health: { processAlive: true, portOpen: true } });
+    expect(isReady(state)).toBe(false);
+    expect(sessionStatusBadge(state, false, true)).toEqual({ label: "服务未确认", tone: "warn" });
+    const confirmed = runtime({ launch: { ...launch, members: [SERVICE_MEMBER] }, health: null });
+    expect(isReady(confirmed)).toBe(false);
+    expect(sessionStatusBadge(confirmed, false, true)).toEqual({ label: "Running", tone: "run" });
+    const checked = { ...confirmed, health: { processAlive: true, portOpen: true } };
+    expect(isReady(checked)).toBe(true);
+    expect(sessionStatusBadge(checked)).toEqual({ label: "Ready", tone: "run" });
+  });
+
+  it("keeps actual service and launcher exit results independent", () => {
+    const state = runtime({
+      launch: launchRuntime({
+        entryExitCode: 1,
+        serviceState: "confirmed",
+        members: [SERVICE_MEMBER, { ...SERVICE_MEMBER, pid: 702, owned: false }],
+      }),
+      health: null,
+    });
+    const details = serviceStatusDetails(config(), state, NOW);
+    expect(details?.process).toBe("存活（2 个进程）");
+    expect(details?.launch?.entry).toContain("退出码 1");
+    expect(details?.launch?.entry).toContain("仅启动器结果");
+    expect(details?.launch?.ownership).toBe("本次启动（含已确认树外服务）");
+    expect(details?.launch?.members.map((member) => [member.pid, member.ownership])).toEqual([
+      [701, "本次进程组"],
+      [702, "PID 文件已确认（树外）"],
+    ]);
+    expect(sessionStatusBadge(state)).toEqual({ label: "Running", tone: "run" });
+  });
+
+  it("shows discovery progress even without configured checks or a live entry", () => {
+    const details = serviceStatusDetails(
+      config({ port: undefined, url: undefined, display: "window" }),
+      runtime({ launch: launchRuntime(), startedAt: "2026-09-28T08:14:18Z", health: null }),
+      NOW,
+    );
+    expect(details).toMatchObject({
+      process: "等待确认",
+      wait: "12s / 30s",
+      tcp: "未配置",
+      http: "未配置",
+      launch: { ownership: "尚未确认", members: [] },
+    });
+    expect(details?.launch?.entry).toContain("已结束 · 退出码 0");
+    expect(details?.reason).toBe("正在等待服务程序和参数得到确认");
+  });
+
+  it("waits for backend timeout truth instead of inventing confirmation or a timeout", () => {
+    const state = runtime({ launch: launchRuntime(), startedAt: "2026-09-28T08:13:00Z" });
+    expect(serviceStatusDetails(config(), state, NOW)?.wait).toBe("30s / 30s（等待状态更新）");
+    expect(sessionStatusBadge(state).label).toBe("等待服务");
+    expect(serviceStatusDetails(config(), { ...state, startedAt: null }, NOW)?.wait).toBe(
+      "— / 30s",
+    );
+    expect(serviceStatusDetails(config(), { ...state, startedAt: "invalid" }, NOW)?.wait).toBe(
+      "— / 30s",
+    );
+  });
+
+  it("shows unconfirmed diagnostics and marks frozen probes as last readings", () => {
+    const details = serviceStatusDetails(
+      config(),
+      runtime({
+        launch: launchRuntime({ serviceState: "unconfirmed", reason: "等待超时，程序路径未匹配" }),
+        health: { processAlive: false, portOpen: true, http: { ok: true, status: 200 } },
+      }),
+      NOW,
+    );
+    expect(details).toMatchObject({
+      process: "尚未确认",
+      wait: undefined,
+      tcp: "上次检查：监听中",
+      http: "上次检查：HTTP 200",
+    });
+    expect(details?.reason).toContain("等待超时，程序路径未匹配");
+    expect(details?.reason).toContain("端口可达不代表已确认服务归属");
+  });
+
+  it("does not mistake a remaining pause shell or log viewer for an actual service", () => {
+    const state = runtime({ launch: launchRuntime({ serviceState: "exited" }), pid: 700 });
+    expect(serviceStatusDetails(config(), state, NOW)?.process).toBe("已退出");
+    expect(sessionStatusBadge(state)).toEqual({ label: "服务已退出", tone: "idle" });
+    expect(metadataPairs(config(), state, NOW).some((pair) => pair.value === "700")).toBe(false);
+  });
+
+  it("keeps entry PID out of generic metadata and labels elapsed time as since launch", () => {
+    const state = runtime({
+      pid: 700,
+      launch: launchRuntime({ serviceState: "confirmed", members: [SERVICE_MEMBER] }),
+    });
+    const pairs = metadataPairs(config(), state, NOW);
+    expect(pairs.some((pair) => pair.label === "PID" || pair.label === "up")).toBe(false);
+    expect(pairs).toContainEqual({ label: "启动后", value: "3h 14m" });
+    expect(serviceStatusDetails(config(), state, NOW)?.launch?.members[0].pid).toBe(701);
+  });
+
+  it.each(["starting", "stopping", "error", "stopped", "exited"] as const)(
+    "does not replace the %s lifecycle badge with a success badge",
+    (status) => {
+      const state = runtime({
+        status,
+        launch: launchRuntime({ serviceState: "confirmed", members: [SERVICE_MEMBER] }),
+      });
+      expect(sessionStatusBadge(state, true, true)).toEqual({
+        label: statusLabel(status),
+        tone: statusTone(status),
+      });
+    },
+  );
+
+  it("keeps terminal readiness, ordinary service readiness and lifecycle job counts unchanged", () => {
+    expect(sessionStatusBadge(runtime(), false, true)).toEqual({ label: "Ready", tone: "run" });
+    expect(isReady(runtime({ launch: null, ptyAttached: true, health: null }))).toBe(true);
+    expect(
+      isReady(runtime({ launch: undefined, health: { processAlive: true, portOpen: true } })),
+    ).toBe(true);
+    expect(liveCounts([fixture({ runtime: runtime({ launch: launchRuntime() }) })])).toEqual({
+      total: 1,
+      running: 1,
+      busy: 0,
+    });
+  });
+});
+
+describe("launcher management boundaries", () => {
+  it.each(["waiting", "unconfirmed"] as const)(
+    "allows stopping only this owned run but withholds start/restart while %s",
+    (serviceState) => {
+      const state = runtime({ launch: launchRuntime({ serviceState }), pid: null });
+      expect(availableActions(config(), state)).toMatchObject({
+        start: false,
+        stop: true,
+        forceStop: true,
+        restart: false,
+      });
+      expect(headerCallout(config(), state)?.note).toContain("不会结束未确认的候选进程");
+      for (const cfg of [config({ lifecycle: "independent" }), config()]) {
+        const unowned = availableActions(cfg, { ...state, external: cfg.lifecycle === "managed" });
+        expect(unowned).toMatchObject({ stop: false, forceStop: false, restart: false });
+      }
+    },
+  );
+
+  it("allows management of a confirmed PID-file member without treating it as an associated instance", () => {
+    const state = runtime({
+      launch: launchRuntime({
+        serviceState: "confirmed",
+        members: [{ ...SERVICE_MEMBER, owned: false }],
+      }),
+    });
+    expect(availableActions(config(), state)).toMatchObject({
+      associated: false,
+      stop: true,
+      forceStop: true,
+      restart: true,
+    });
+  });
+
+  it("retains a recovery stop after failed stopping without a service PID", () => {
+    const state = runtime({
+      status: "error",
+      pid: null,
+      runId: "launcher-run",
+      launch: launchRuntime({ serviceState: "unconfirmed" }),
+    });
+    expect(availableActions(config(), state)).toMatchObject({
+      start: false,
+      stop: true,
+      forceStop: true,
+      restart: false,
+      edit: false,
+    });
+    expect(availableActions(config(), { ...state, external: true })).toMatchObject({
+      stop: false,
+      forceStop: false,
+      restart: false,
+    });
+    expect(availableActions(config({ lifecycle: "independent" }), state)).toMatchObject({
+      stop: false,
+      forceStop: false,
+      restart: false,
+    });
+    expect(availableActions(config(), { ...state, runId: null }).stop).toBe(false);
+    expect(availableActions(config(), { ...state, launch: null })).toMatchObject({
+      start: true,
+      stop: false,
+      forceStop: false,
+    });
+  });
+
+  it.each(["stop", "force_stop"])(
+    "keeps %s recovery when only the launcher's job still needs cleanup",
+    (operation) => {
+      const state = runtime({
+        status: "error",
+        pid: null,
+        runId: "launcher-run",
+        launch: launchRuntime({ serviceState: "exited", entryEnded: true, members: [] }),
+        lastError: { operation, message: "未能确认进程组已结束" },
+      });
+      expect(availableActions(config(), state)).toMatchObject({
+        start: false,
+        stop: true,
+        stopDisabled: false,
+        forceStop: true,
+        restart: false,
+        edit: false,
+      });
+      expect(availableActions(config(), { ...state, external: true }).stop).toBe(false);
+      expect(availableActions(config({ lifecycle: "independent" }), state).stop).toBe(false);
+    },
+  );
+
+  it("withholds restart for a failed stop even with previously confirmed members", () => {
+    expect(
+      availableActions(
+        config(),
+        runtime({
+          status: "error",
+          launch: launchRuntime({ serviceState: "confirmed", members: [SERVICE_MEMBER] }),
+        }),
+      ),
+    ).toMatchObject({ start: false, stop: true, forceStop: true, restart: false });
+  });
+
+  it("allows a new start after the old launcher and service are confirmed ended", () => {
+    expect(
+      availableActions(
+        config(),
+        runtime({
+          status: "exited",
+          launch: launchRuntime({ serviceState: "exited" }),
+        }),
+      ),
+    ).toMatchObject({ start: true, stop: false, forceStop: false, restart: true, edit: true });
+  });
+
+  it("does not offer an active stop while a launcher is still Starting", () => {
+    expect(
+      availableActions(config(), runtime({ status: "starting", launch: launchRuntime() })),
+    ).toMatchObject({ start: false, stopDisabled: true, restart: false });
+  });
+});
+
 describe("acceptsTerminalInput", () => {
   it("lets a running interactive terminal take typing", () => {
     expect(
@@ -892,6 +1190,24 @@ describe("logging labels", () => {
   it("labels modes and sources", () => {
     expect(logModeLabel("on_error")).toBe("On error");
     expect(logSourceLabel("captured")).toBe("Hub captured");
+  });
+
+  it("describes command logging before the off mode and keeps its source visible", () => {
+    const logging: RuntimeEffectiveLoggingDto = {
+      mode: "off",
+      source: "command",
+      command: "viewer --follow",
+      cwd: "C:/app",
+    };
+    expect(logSourceLabel("command")).toBe("独立日志命令");
+    expect(loggingHeadline(logging)).toBe("通过独立命令查看应用日志，不代表服务状态");
+    expect(metadataPairs(config(), runtime({ logging }), NOW)).toContainEqual({
+      label: "log",
+      value: "独立日志命令",
+    });
+    expect(sidebarRowMeta(fixture({ runtime: runtime({ logging }) }))).toContainEqual({
+      text: "独立日志命令",
+    });
   });
 
   it("spells the metadata line's mode word lowercase", () => {

@@ -205,6 +205,7 @@ fn saved_entry(config: &SessionConfig, form: &SaveTerminal) -> Result<RawSession
         // always meant.
         display: None,
         lifecycle: None,
+        launch: None,
         // Never: the terminal default is what a saved terminal should keep, and
         // writing `logging: {}` would freeze a policy nobody chose.
         logging: None,

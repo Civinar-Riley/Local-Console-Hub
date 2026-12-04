@@ -51,7 +51,8 @@ use super::event::{
     AppSummary, AppSummaryChanged, RunRecordUpdated, SessionCreated, SessionEvent, SessionRemoved,
     SessionSaved, SessionStateChanged, TerminalOutput,
 };
-use super::runtime::{RunId, RunRecord, SessionErrorInfo, SessionRuntime, Timestamp};
+use super::runtime::{RunId, RunRecord, ServiceState, SessionErrorInfo, SessionRuntime, Timestamp};
+use super::service_tracking::ServiceTracking;
 use super::state::SessionStatus;
 use super::temporary::{self, ShellLookup};
 use super::terminal::{
@@ -231,6 +232,8 @@ struct SessionState {
     /// The current run, shared with its watcher so the watcher can wait on it
     /// without holding this lock.
     run: Option<Run>,
+    /// Service identity and exact handles for this launcher's generation.
+    service: Option<Arc<Mutex<ServiceTracking>>>,
     /// An instance of this session's application that the user was already
     /// running, which the Hub associated rather than starting a second copy
     /// (#67).
@@ -361,6 +364,22 @@ impl Run {
             Run::Process(run) => run.exit_status(),
             Run::Terminal(pty) => pty.exit_status(),
             Run::Standalone(run) => run.exit_status(),
+        }
+    }
+
+    /// Entry-only status: standalone runs normally wait for the whole Job.
+    fn entry_exit_status(&self) -> Option<ExitStatus> {
+        match self {
+            Run::Standalone(run) => run.entry_exit_status(),
+            _ => self.exit_status(),
+        }
+    }
+
+    fn tree_pids(&self) -> Result<Vec<u32>, String> {
+        match self {
+            Run::Process(run) => run.tree_pids().map_err(|error| error.to_string()),
+            Run::Terminal(pty) => pty.tree_pids().map_err(|error| error.to_string()),
+            Run::Standalone(run) => run.tree_pids().map_err(|error| error.to_string()),
         }
     }
 
@@ -874,6 +893,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// listed without the session lock.
 enum ListeningHold {
     Run(Run),
+    Launcher(Run, Arc<Mutex<ServiceTracking>>),
     /// An instance the Hub did not start. There is no job to ask (#67).
     Adopted(ProcessIdentity),
 }
@@ -887,6 +907,30 @@ enum ListeningHold {
 /// [`tree_pids`](crate::process::ManagedProcess::tree_pids) stays `None`.
 fn listening_process(id: String, hold: ListeningHold) -> Option<crate::listen::SessionProcess> {
     match hold {
+        ListeningHold::Launcher(run, service) => {
+            let members = lock(&service).live_identities();
+            let Some(identity) = members.first().copied() else {
+                // Unconfirmed Job members remain owned and protected from the
+                // external-occupant stop path, without claiming service health.
+                return run
+                    .holds_live_process()
+                    .then(|| listening_process(id, ListeningHold::Run(run)))
+                    .flatten();
+            };
+            let tree = run
+                .tree_pids()
+                .ok()
+                .and_then(recorded_members)
+                .map(|mut tree| {
+                    for member in members {
+                        if !tree.contains(&member) {
+                            tree.push(member);
+                        }
+                    }
+                    tree
+                });
+            Some(crate::listen::SessionProcess { id, identity, tree })
+        }
         ListeningHold::Adopted(identity) => {
             // No job. The parent-pid walk is the tree attribution already
             // accepts for a process the Hub did not start. `descendants`
@@ -1074,6 +1118,7 @@ impl SessionCore {
                 temporary,
                 runtime: runtime.clone(),
                 run: None,
+                service: None,
                 adopted: None,
                 generation: 0,
                 record: None,
@@ -1139,6 +1184,8 @@ impl SessionCore {
                 let state = lock(&handle);
                 if let Some(adopted) = &state.adopted {
                     ListeningHold::Adopted(adopted.identity)
+                } else if let (Some(run), Some(service)) = (&state.run, &state.service) {
+                    ListeningHold::Launcher(run.clone(), Arc::clone(service))
                 } else if let Some(run) = state.run.clone().filter(|run| run.holds_live_process()) {
                     ListeningHold::Run(run)
                 } else {
@@ -1278,9 +1325,19 @@ impl SessionCore {
         // Copy the URL and drop the lock before either probe. Both can wait
         // out `health::PROBE_TIMEOUT`, and this thread must not hold the
         // session lock across that.
-        let url = lock(handle).config.url.clone();
-        let reading =
-            health::ServiceHealth::read(run.exit_status().is_none(), port, url.as_deref());
+        let (url, service) = {
+            let state = lock(handle);
+            (state.config.url.clone(), state.service.clone())
+        };
+        let alive = service.as_ref().map_or_else(
+            || run.exit_status().is_none(),
+            |service| lock(service).is_live(),
+        );
+        let mut reading = health::ServiceHealth::read(alive, port, url.as_deref());
+        // A TCP/HTTP probe may outlive the last service member.
+        if let Some(service) = service {
+            reading.process_alive = lock(&service).is_live();
+        }
         // The probe takes time and holds no lock, so the session may have moved
         // on while it was in flight; recording it under the session's own lock
         // is what decides whether this reading is still about anything.
@@ -1339,7 +1396,7 @@ impl SessionCore {
         // session: `Starting -> Starting` and `Starting -> Stopping` are both
         // outside the table, so a concurrent start or stop is refused rather
         // than interleaved with the spawn.
-        let (spec, planned) = {
+        let (spec, planned, mut service) = {
             let mut state = lock(&handle);
 
             let from = state.runtime.status;
@@ -1355,7 +1412,7 @@ impl SessionCore {
             // A failed stop can leave a run alive even though its status is
             // Error. No startable status may replace a live ownership handle;
             // only the stop barrier may settle it first.
-            if state.run.as_ref().is_some_and(Run::holds_live_process) {
+            if state.holds_owned_run() {
                 return Err(SessionError::failed(
                     session_id,
                     "start",
@@ -1377,9 +1434,11 @@ impl SessionCore {
             // started has not "tried to start".
             let spec = start_spec(&state.config, state.terminal_size, session_id, &planned)?;
 
+            let service = ServiceTracking::prepare(&state.config, planned.started_at);
             state.runtime.status = SessionStatus::Starting;
             state.runtime.last_error = None;
-            (spec, planned)
+            state.runtime.launch = service.as_ref().map(ServiceTracking::snapshot);
+            (spec, planned, service)
         };
         drop(sessions);
         // The listener sees the start in flight, which is what a UI needs to
@@ -1446,7 +1505,12 @@ impl SessionCore {
                     let buffer = lock(&state.buffer).summary();
                     state.runtime.buffer = buffer;
 
-                    state.runtime.pid = Some(pid);
+                    if let Some(service) = service.as_mut() {
+                        service.set_entry(pid);
+                    }
+                    state.runtime.launch = service.as_ref().map(ServiceTracking::snapshot);
+                    state.service = service.take().map(|service| Arc::new(Mutex::new(service)));
+                    state.runtime.pid = state.runtime.launch.is_none().then_some(pid);
                     state.runtime.run_id = Some(planned.run_id.clone());
                     state.runtime.started_at = Some(started_at);
                     state.runtime.exit_code = None;
@@ -1465,12 +1529,10 @@ impl SessionCore {
                             // pumping threads are started once this lock is
                             // released, and an untaken pipe would leave a
                             // chatty service blocked on its own output.
-                            let output = planned
-                                .plan
-                                .persistence
-                                .captures_output()
-                                .then(|| run.take_output())
-                                .flatten();
+                            let output = (state.config.logging.source != LogSource::Command
+                                && planned.plan.persistence.captures_output())
+                            .then(|| run.take_output())
+                            .flatten();
                             state.run = Some(Run::Process(Arc::new(run)));
                             state.runtime.pty_attached = false;
                             Started::Process {
@@ -1532,6 +1594,8 @@ impl SessionCore {
                     state.runtime.run_id = None;
                     state.runtime.pty_attached = false;
                     state.runtime.health = None;
+                    state.runtime.launch = None;
+                    state.service = None;
                     state.run = None;
                     state.record = None;
                     state.log = None;
@@ -1590,6 +1654,14 @@ impl SessionCore {
                 }
                 let runtime = {
                     let mut state = lock(&handle);
+                    if let (Some(service), Some(run)) = (state.service.clone(), state.run.clone()) {
+                        let snapshot = {
+                            let mut tracking = lock(&service);
+                            tracking.refresh(run.tree_pids(), run.entry_exit_status());
+                            tracking.snapshot()
+                        };
+                        state.update_launch(snapshot);
+                    }
                     state.runtime.status = SessionStatus::Running;
                     state.runtime.clone()
                 };
@@ -1745,7 +1817,7 @@ impl SessionCore {
     /// is replenishable; a lost log is not), and a batch the UI missed is
     /// recoverable from the scrollback on the next attach.
     fn take_output_batch(&self, session_id: &str, generation: u64, stream: Stream, bytes: &[u8]) {
-        let batch = {
+        let (batch, flush_unconfirmed) = {
             let Some(handle) = self.handle(session_id) else {
                 return;
             };
@@ -1767,11 +1839,23 @@ impl SessionCore {
             // offset an attachment reads at the same moment the scrollback
             // takes these bytes, and a sink must not be able to deadlock
             // against the operation that produced its event.
-            state.relay.push(generation, bytes, Instant::now())
+            let flush_unconfirmed = state
+                .runtime
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.service_state == ServiceState::Unconfirmed);
+            (
+                state.relay.push(generation, bytes, Instant::now()),
+                flush_unconfirmed,
+            )
         };
 
         if let Some(batch) = batch {
             self.publish_output(session_id, &batch);
+        }
+        // Keep an unconfirmed launcher's diagnostic output immediately visible.
+        if flush_unconfirmed {
+            self.flush_output(session_id, generation, true);
         }
     }
 
@@ -1864,10 +1948,20 @@ impl SessionCore {
         // too: the same stop before the replacement every restart performs.
         let (status, live_run) = {
             let state = lock(&handle);
-            (
-                state.runtime.status,
-                state.run.as_ref().is_some_and(Run::holds_live_process),
-            )
+            if state.runtime.launch.as_ref().is_some_and(|launch| {
+                matches!(
+                    launch.service_state,
+                    ServiceState::Waiting | ServiceState::Unconfirmed
+                )
+            }) {
+                return Err(SessionError::failed(
+                    session_id,
+                    "restart",
+                    "服务归属尚未确认；请先手动停止本次拥有的运行，再重新启动，避免重复拉起服务",
+                    Some(state.runtime.status),
+                ));
+            }
+            (state.runtime.status, state.holds_owned_run())
         };
         let unsettled = status == SessionStatus::Error && live_run;
         if status == SessionStatus::Running || unsettled {
@@ -1908,14 +2002,42 @@ impl SessionCore {
             .unwrap_or(false)
     }
 
+    /// The exact live instance currently associated, without granting control
+    /// over its service process or inventing a Hub run id.
+    pub(crate) fn external_identity(&self, session_id: &str) -> Option<ProcessIdentity> {
+        let handle = self.handle(session_id)?;
+        let state = lock(&handle);
+        if state.runtime.status != SessionStatus::Running || !state.runtime.external {
+            return None;
+        }
+        let adopted = state.adopted.as_ref()?;
+        (!adopted.process.wait(std::time::Duration::ZERO)).then_some(adopted.identity)
+    }
+
     /// Whether this entry still owns a process or any live member of its job.
     /// Error alone does not mean it is safe to look for an outside instance.
     pub(crate) fn owns_live_run(&self, session_id: &str) -> bool {
+        self.handle(session_id)
+            .is_some_and(|handle| lock(&handle).holds_owned_run())
+    }
+
+    /// Whether there is a confirmed live service for an independently managed
+    /// log viewer. Waiting/unconfirmed launchers never count as service success.
+    pub fn is_service_live(&self, session_id: &str) -> bool {
         self.handle(session_id).is_some_and(|handle| {
-            lock(&handle)
-                .run
-                .as_ref()
-                .is_some_and(Run::holds_live_process)
+            let state = lock(&handle);
+            state.runtime.status == SessionStatus::Running
+                && match &state.service {
+                    Some(service) => {
+                        state
+                            .runtime
+                            .launch
+                            .as_ref()
+                            .is_some_and(|launch| launch.service_state == ServiceState::Confirmed)
+                            && lock(service).is_live()
+                    }
+                    None => state.runtime.launch.is_none(),
+                }
         })
     }
 
@@ -1969,7 +2091,7 @@ impl SessionCore {
                 ));
             }
 
-            if state.run.as_ref().is_some_and(Run::holds_live_process) {
+            if state.holds_owned_run() {
                 return Err(SessionError::failed(
                     session_id,
                     OPERATION,
@@ -2012,6 +2134,17 @@ impl SessionCore {
                 .and_then(Timestamp::from_unix_secs);
             state.runtime.exit_code = None;
             state.runtime.external = true;
+            // Association cannot capture somebody else's stdout. Application
+            // logs and separately owned log viewers keep their configured source.
+            state.runtime.logging = state.config.logging.clone();
+            if state.runtime.logging.source == LogSource::Captured {
+                state.runtime.logging.mode = EffectiveLogMode::Off;
+                state.runtime.logging.source = LogSource::None;
+                state.runtime.logging.command = None;
+                state.runtime.logging.cwd = None;
+            }
+            state.runtime.launch = None;
+            state.service = None;
             state.runtime.health = None;
             state.runtime.last_error = None;
 
@@ -2055,6 +2188,7 @@ impl SessionCore {
             state.runtime.pid = None;
             state.runtime.started_at = None;
             state.runtime.external = false;
+            state.runtime.logging = state.config.logging.clone();
             state.runtime.health = None;
         }
         self.publish_state_and_summary(session_id);
@@ -2102,6 +2236,7 @@ impl SessionCore {
                 let code = process.exit_code();
                 state.adopted = None;
                 state.runtime.external = false;
+                state.runtime.logging = state.config.logging.clone();
                 state.runtime.pid = None;
                 state.runtime.started_at = None;
                 state.runtime.status = SessionStatus::Exited;
@@ -2303,7 +2438,7 @@ impl SessionCore {
         // is recorded in D-015. What §6 requires of the ordering is unchanged:
         // request gracefully, wait, escalate against the managed tree, and only
         // report a terminal state once the tree is confirmed gone.
-        let (run, generation) = {
+        let (run, service, generation) = {
             let mut state = lock(&handle);
 
             let from = state.runtime.status;
@@ -2317,7 +2452,7 @@ impl SessionCore {
             }
 
             state.runtime.status = SessionStatus::Stopping;
-            (state.run.clone(), state.generation)
+            (state.run.clone(), state.service.clone(), state.generation)
         };
         self.publish_state_and_summary(session_id);
 
@@ -2344,10 +2479,45 @@ impl SessionCore {
             ));
         };
 
-        let report = match timeout {
+        if let Some(service) = &service {
+            lock(service).refresh(run.tree_pids(), run.entry_exit_status());
+        }
+        let mut report = match timeout {
             Some(timeout) => run.stop(timeout),
             None => run.force_stop(),
         };
+        if let Some(service) = &service {
+            let snapshot = {
+                let mut tracking = lock(service);
+                let outside = tracking.stop_outside(crate::process::DEFAULT_STOP_TIMEOUT);
+                report = match (report, outside) {
+                    (Ok(mut report), Ok(())) => tracking
+                        .confirm_exited(crate::process::DEFAULT_STOP_TIMEOUT)
+                        .map(|()| {
+                            tracking.entry_ended(run.entry_exit_status());
+                            tracking.mark_exited("本次进程组和已确认的 PID 文件服务已停止");
+                            report.exit.code = tracking.exit_code();
+                            report
+                        }),
+                    (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                };
+                tracking.entry_ended(run.entry_exit_status());
+                tracking.snapshot()
+            };
+            let changed = {
+                let mut state = lock(&handle);
+                if state.generation != generation {
+                    return Ok(state.runtime.clone());
+                }
+                state.update_launch(snapshot)
+            };
+            // Publish service completion before draining output. Independent
+            // log viewers use this fact to close their own Job.
+            if changed {
+                self.publish_state(session_id);
+            }
+        }
 
         // Keep the transition claimed until the readers and record are finished.
         // In particular, an open arriving while pipes drain must not replace the
@@ -2457,6 +2627,7 @@ impl SessionCore {
             // (#62): it exists to be typed into in this window.
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
+            launch: None,
             // `off`/`none` rather than `auto`: `auto` exists to *choose* a
             // policy, and for a temporary shell every choice it could make
             // would be a file the user did not ask for (decision 16).
@@ -2464,6 +2635,8 @@ impl SessionCore {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::None,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         };
 
@@ -2641,7 +2814,7 @@ impl SessionCore {
                 status,
                 SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping
             )
-            || state.run.as_ref().is_some_and(Run::holds_live_process)
+            || state.holds_owned_run()
         {
             return Err(SessionError::failed(
                 session_id,
@@ -2723,7 +2896,7 @@ impl SessionCore {
                                 | SessionStatus::Running
                                 | SessionStatus::Stopping
                         )
-                        || state.run.as_ref().is_some_and(Run::holds_live_process)
+                        || state.holds_owned_run()
                     {
                         ("deferred", BUSY)
                     } else {
@@ -2794,7 +2967,7 @@ impl SessionCore {
                         state.runtime.status,
                         SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping
                     )
-                    || state.run.as_ref().is_some_and(Run::holds_live_process)
+                    || state.holds_owned_run()
                 {
                     (name, "deferred", BUSY)
                 } else {
@@ -3855,6 +4028,34 @@ impl PumpDrain {
 }
 
 impl SessionState {
+    fn holds_owned_run(&self) -> bool {
+        self.run.as_ref().is_some_and(Run::holds_live_process)
+            || self.service.as_ref().is_some_and(|service| {
+                let tracking = lock(service);
+                tracking.holds_live_process()
+                    || matches!(
+                        tracking.snapshot().service_state,
+                        ServiceState::Waiting | ServiceState::Unconfirmed
+                    )
+            })
+    }
+
+    fn update_launch(&mut self, launch: super::runtime::LaunchRuntime) -> bool {
+        if self.runtime.launch.as_ref() == Some(&launch) {
+            return false;
+        }
+        self.runtime.pid = launch.members.first().map(|member| member.pid);
+        if let (Some(record), Some(pid)) = (&mut self.record, self.runtime.pid) {
+            record.pid = Some(pid);
+        }
+        if let Some(health) = self.runtime.health.as_mut() {
+            health.process_alive =
+                launch.service_state == ServiceState::Confirmed && !launch.members.is_empty();
+        }
+        self.runtime.launch = Some(launch);
+        true
+    }
+
     /// Record that the current run has ended, in the snapshot and in the run
     /// record together.
     ///
@@ -3921,6 +4122,9 @@ impl SessionState {
     /// current run's while it is being written and the last run's afterwards,
     /// so the id that names it has to follow the same rule.
     fn current_run_id(&self) -> Option<String> {
+        if self.adopted.is_some() {
+            return None;
+        }
         self.record
             .as_ref()
             .map(|record| record.run_id.as_str().to_owned())
@@ -3928,7 +4132,12 @@ impl SessionState {
 
     /// The effective logging state of this session (`docs/LOGGING.md` §1.4).
     fn log_status(&self, session_id: &str, roots: Option<&LogRoots>) -> LogStatus {
-        let logging = &self.config.logging;
+        let associated = self.adopted.is_some();
+        let logging = if associated {
+            &self.runtime.logging
+        } else {
+            &self.config.logging
+        };
         // While a run is in flight the run log answers "what is happening
         // now"; between runs the policy answers "what will happen next".
         // `manual` resolves to `off` in both, which is the point of it.
@@ -3953,14 +4162,20 @@ impl SessionState {
             .and_then(|log| log.hub_log_path())
             .map(|path| path.display().to_string());
 
-        let log_file = live_file.or_else(|| {
-            // From the run record, so a `capture` run's file stays named
-            // after the run has ended and an `on_error` run that failed
-            // keeps the file it just wrote.
-            self.record
-                .as_ref()
-                .and_then(|record| record.log_file.clone())
-        });
+        let log_file = if associated {
+            // A previous Hub run remains in history, but is never the current
+            // associated instance's file or run identity.
+            logging
+                .external_path
+                .clone()
+                .filter(|_| logging.source == LogSource::External)
+        } else {
+            live_file.or_else(|| {
+                self.record
+                    .as_ref()
+                    .and_then(|record| record.log_file.clone())
+            })
+        };
 
         // Whether that file is on disk, asked of the file the Logs tab's
         // actions would act on. An `external` session's current file is the
@@ -4074,6 +4289,13 @@ const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(100);
 fn health_port(config: &SessionConfig, run: &Run) -> Option<u16> {
     match (config.session_type, run) {
         (SessionType::Service, Run::Process(_)) => config.port,
+        (SessionType::Service, Run::Standalone(_))
+            if config.launch.as_ref().is_some_and(|launch| {
+                launch.behavior == crate::config::LaunchBehavior::Launcher
+            }) =>
+        {
+            config.port
+        }
         _ => None,
     }
 }
@@ -4095,16 +4317,24 @@ fn watch_run(
     session_id: String,
     generation: u64,
 ) {
-    let (run, polled_port) = {
+    let (run, polled_port, service) = {
         let state = lock(&handle);
         if state.generation != generation {
             return;
         }
         match &state.run {
-            Some(run) => (run.clone(), health_port(&state.config, run)),
+            Some(run) => (
+                run.clone(),
+                health_port(&state.config, run),
+                state.service.clone(),
+            ),
             None => return,
         }
     };
+    if let Some(service) = service {
+        watch_launcher(core, handle, session_id, generation, run, service);
+        return;
+    }
 
     // Health rides this thread rather than one of its own: the watcher exists
     // exactly as long as the run does, which is what "cancellable with session
@@ -4187,6 +4417,155 @@ fn watch_run(
     core.publish_ending(&session_id);
 }
 
+/// A launcher entry may have exited before the first tick. Never wait on that
+/// already-signalled entry in a loop: discovery and member observation get one
+/// bounded sleep per pass, including after the confirmation deadline.
+fn watch_launcher(
+    core: SessionCore,
+    handle: Arc<Mutex<SessionState>>,
+    session_id: String,
+    generation: u64,
+    run: Run,
+    service: Arc<Mutex<ServiceTracking>>,
+) {
+    let (polled_port, managed) = {
+        let state = lock(&handle);
+        if state.generation != generation {
+            return;
+        }
+        (health_port(&state.config, &run), state.config.is_managed())
+    };
+    let mut next_probe = Instant::now();
+    loop {
+        let status = {
+            let state = lock(&handle);
+            if state.generation != generation {
+                return;
+            }
+            state.runtime.status
+        };
+        if status == SessionStatus::Stopping {
+            // A failed stop returns to Error with the same handles. Keep this
+            // observer until the stop either succeeds or needs further watching.
+            std::thread::sleep(WATCH_TICK);
+            continue;
+        }
+        if !matches!(status, SessionStatus::Running | SessionStatus::Error) {
+            return;
+        }
+        let snapshot = {
+            let mut tracking = lock(&service);
+            tracking.refresh(run.tree_pids(), run.entry_exit_status());
+            tracking.snapshot()
+        };
+        let service_state = snapshot.service_state;
+        let changed = {
+            let mut state = lock(&handle);
+            if state.generation != generation {
+                return;
+            }
+            if state.runtime.status == SessionStatus::Stopping {
+                continue;
+            }
+            if !matches!(
+                state.runtime.status,
+                SessionStatus::Running | SessionStatus::Error
+            ) {
+                return;
+            }
+            state.update_launch(snapshot)
+        };
+        if changed {
+            core.publish_state(&session_id);
+        }
+        core.flush_output(&session_id, generation, false);
+        if service_state == ServiceState::Exited {
+            // A user-selected independent lifecycle keeps its own remaining
+            // windows. Its service has ended, but the Hub may not terminate its
+            // pause shell or other Job members on the user's behalf.
+            if managed || !run.holds_live_process() {
+                let mut state = lock(&handle);
+                if state.generation != generation {
+                    return;
+                }
+                match state.runtime.status {
+                    SessionStatus::Running | SessionStatus::Error => {
+                        state.runtime.status = SessionStatus::Stopping;
+                        break;
+                    }
+                    SessionStatus::Stopping => continue,
+                    _ => return,
+                }
+            }
+        }
+        if let Some(port) = polled_port {
+            if Instant::now() >= next_probe && service_state != ServiceState::Exited {
+                core.read_health(&session_id, &handle, &run, port, generation);
+                next_probe = Instant::now() + core.health_interval;
+            }
+        }
+        std::thread::sleep(WATCH_TICK);
+    }
+
+    core.publish_state_and_summary(&session_id);
+    let settled = if managed {
+        run.force_stop().map(|_| ())
+    } else {
+        run.settle_tree()
+    };
+    let code = lock(&service).exit_code();
+    let (ending, status, problem) = match &settled {
+        Err(message) => (
+            RunEnding::Failed,
+            SessionStatus::Error,
+            Some(message.clone()),
+        ),
+        Ok(()) if code.is_some_and(|code| code != 0) => (
+            RunEnding::Failed,
+            SessionStatus::Error,
+            Some(format!("服务进程已退出，退出码 {}", code.unwrap())),
+        ),
+        Ok(()) => (RunEnding::OnItsOwn, SessionStatus::Exited, None),
+    };
+    let snapshot = {
+        let mut tracking = lock(&service);
+        tracking.entry_ended(run.entry_exit_status());
+        tracking.snapshot()
+    };
+    {
+        let mut state = lock(&handle);
+        if state.generation != generation {
+            return;
+        }
+        state.update_launch(snapshot);
+    }
+    let exit = settled.is_ok().then_some(ExitStatus { code });
+    core.finalize_run(&session_id, &handle, generation, ending, exit);
+    {
+        let mut state = lock(&handle);
+        if state.generation != generation || state.runtime.status != SessionStatus::Stopping {
+            return;
+        }
+        if let Some(message) = problem {
+            state.runtime.last_error = Some(SessionErrorInfo {
+                operation: if settled.is_err() {
+                    "force_stop"
+                } else {
+                    "run"
+                }
+                .to_owned(),
+                message,
+            });
+        }
+        if exit.is_some() {
+            state.close_run(status, code);
+        } else {
+            state.runtime.status = SessionStatus::Error;
+        }
+    }
+    core.publish_ending(&session_id);
+}
+
 /// Build the spec for a supervised service run, or explain why there is none.
 ///
 /// Reached only for a service session ([`start_spec`] dispatches by type); a
@@ -4242,7 +4621,10 @@ fn process_spec(
     // in the first place (validation refuses `source: captured` with
     // `display: window`, spec #59 decision 16). Stated here as well because
     // this is the function that decides it for a run.
-    let output = if planned.captures_output() && !config.is_window() {
+    let output = if planned.captures_output()
+        && !config.is_window()
+        && config.logging.source != LogSource::Command
+    {
         OutputMode::Capture
     } else {
         OutputMode::Inherit
@@ -4411,10 +4793,13 @@ mod tests {
             initial_command: None,
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
+            launch: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Always,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         }
     }
@@ -4466,6 +4851,571 @@ mod tests {
         config.command = Some(command.to_owned());
         core.register(config).expect("registration succeeds");
         (core, sink)
+    }
+
+    #[cfg(windows)]
+    mod launcher_tests {
+        use super::*;
+        use crate::app::external::native_tests::{Fixture, KillOnDrop};
+        use crate::config::{LaunchBehavior, LaunchConfig, ServiceTarget};
+        use crate::session::runtime::{LaunchRuntime, ServiceMember};
+        use std::time::Duration;
+
+        const WAIT: Duration = Duration::from_secs(15);
+
+        fn fixture(workers: usize, viewer: bool, hold: bool) -> (Fixture, SessionConfig) {
+            let fixture = Fixture::new("handoff");
+            let mut config = fixture.config();
+            let (program, args) = split_command(config.command.as_deref().unwrap()).unwrap();
+            let mut script = String::from("@echo off\r\n");
+            for _ in 0..workers {
+                script.push_str(&format!(
+                    "start \"\" /b \"{}\" -n 120 127.0.0.1 > NUL 2>&1\r\n",
+                    program.display()
+                ));
+            }
+            if viewer {
+                // Same executable, different argument prefix: a viewer is not
+                // accepted merely because its image matches the service.
+                script.push_str(&format!(
+                    "start \"\" /b \"{}\" -n 121 127.0.0.1 > NUL 2>&1\r\n",
+                    program.display()
+                ));
+            }
+            if hold {
+                script.push_str("ping -n 120 127.0.0.1 > NUL\r\n");
+            }
+            script.push_str("exit /b 0\r\n");
+            let entry = fixture.write("launcher.cmd", &script);
+            config.id = "launcher".to_owned();
+            config.command = Some(format!("cmd.exe /d /c \"{}\"", entry.display()));
+            config.display = DisplayMode::Internal;
+            config.lifecycle = LifecycleOwner::Managed;
+            config.logging.mode = EffectiveLogMode::Off;
+            config.logging.source = LogSource::None;
+            config.launch = Some(LaunchConfig {
+                behavior: LaunchBehavior::Launcher,
+                target: Some(ServiceTarget {
+                    program: program.display().to_string(),
+                    args,
+                    pid_file: None,
+                }),
+                wait_seconds: 10,
+            });
+            (fixture, config)
+        }
+
+        fn wait_launch(
+            core: &SessionCore,
+            want: impl Fn(&LaunchRuntime) -> bool,
+        ) -> SessionRuntime {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let runtime = core.snapshot("launcher").unwrap();
+                if runtime.launch.as_ref().is_some_and(&want) {
+                    return runtime;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "launcher state did not settle: {runtime:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn end_member(member: &ServiceMember) {
+            let identity =
+                ProcessIdentity::recorded(member.pid, member.created_at.parse().unwrap());
+            let process = ExternalProcess::open(identity).expect("hold exact service identity");
+            process
+                .stop_confirmed(identity, Path::new(&member.program), WAIT)
+                .expect("end the fixture service");
+        }
+
+        #[test]
+        fn short_entry_continues_service_and_restart_waits_for_old_job() {
+            let (_fixture, mut config) = fixture(1, false, false);
+            config.port = Some(health::closed_port());
+            let core =
+                SessionCore::without_listener().with_health_interval(Duration::from_millis(100));
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            let first = core.start("launcher").unwrap();
+            let running = wait_launch(&core, |launch| {
+                launch.entry_ended && launch.members.len() == 1
+            });
+            let launch = running.launch.as_ref().unwrap();
+            assert_eq!(launch.service_state, ServiceState::Confirmed);
+            assert_eq!(launch.entry_exit_code, Some(0));
+            assert_eq!(running.status, SessionStatus::Running);
+            assert_eq!(running.pid, Some(launch.members[0].pid));
+            assert_ne!(running.pid, launch.entry_pid);
+            assert_eq!(first.run_id, running.run_id);
+            assert!(core.is_service_live("launcher"));
+            let reading = wait_for_health(&core, "launcher", |reading| reading.process_alive, WAIT);
+            assert!(reading.process_alive, "service lives after entry exit");
+            let member = &launch.members[0];
+            let old = ExternalProcess::open(ProcessIdentity::recorded(
+                member.pid,
+                member.created_at.parse().unwrap(),
+            ))
+            .unwrap();
+            let old_run = lock(&core.handle("launcher").unwrap()).run.clone().unwrap();
+            let restarted = core.restart("launcher").unwrap();
+            assert_ne!(restarted.run_id, first.run_id);
+            assert!(
+                old.wait(Duration::ZERO),
+                "restart crossed the member exit barrier"
+            );
+            assert!(
+                old_run.tree_pids().unwrap().is_empty(),
+                "restart crossed the whole Job barrier"
+            );
+            wait_launch(&core, |launch| {
+                launch.service_state == ServiceState::Confirmed
+            });
+            let stopped = core.force_stop("launcher").unwrap();
+            assert_eq!(stopped.launch.unwrap().service_state, ServiceState::Exited);
+        }
+
+        #[test]
+        fn window_launcher_reports_entry_exit_before_service_exit() {
+            let (_fixture, mut config) = fixture(1, false, false);
+            config.display = DisplayMode::Window;
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            core.start("launcher").unwrap();
+            let running = wait_launch(&core, |launch| {
+                launch.entry_ended && launch.service_state == ServiceState::Confirmed
+            });
+            assert_eq!(running.launch.as_ref().unwrap().entry_exit_code, Some(0));
+            assert_eq!(running.status, SessionStatus::Running);
+            assert!(core.is_service_live("launcher"));
+            let stopped = core.force_stop("launcher").unwrap();
+            assert_eq!(stopped.launch.unwrap().service_state, ServiceState::Exited);
+        }
+
+        #[test]
+        fn all_workers_must_end_and_viewer_or_pause_cannot_keep_service_alive() {
+            for hold in [false, true] {
+                let (_fixture, config) = fixture(2, true, hold);
+                let core = SessionCore::without_listener();
+                core.register(config).unwrap();
+                let _cleanup = StopSessions {
+                    core: &core,
+                    ids: &["launcher"],
+                };
+                core.start("launcher").unwrap();
+                let running = wait_launch(&core, |launch| launch.members.len() == 2);
+                let members = running.launch.unwrap().members;
+                let run = lock(&core.handle("launcher").unwrap()).run.clone().unwrap();
+                end_member(&members[0]);
+                let remaining = wait_launch(&core, |launch| launch.members.len() == 1);
+                assert_eq!(
+                    remaining.launch.unwrap().service_state,
+                    ServiceState::Confirmed
+                );
+                end_member(&members[1]);
+                wait_launch(&core, |launch| launch.service_state == ServiceState::Exited);
+                wait_for_status(&core, "launcher", SessionStatus::Error, WAIT);
+                assert!(!core.is_service_live("launcher"));
+                assert!(
+                    run.tree_pids().unwrap().is_empty(),
+                    "remaining viewer/pause is cleaned only after service exit"
+                );
+                let ended = core.snapshot("launcher").unwrap();
+                assert_eq!(ended.last_error.as_ref().unwrap().operation, "run");
+                assert_eq!(
+                    ended.exit_code,
+                    Some(1),
+                    "the known member exit wins over entry zero"
+                );
+            }
+        }
+
+        #[test]
+        fn automatic_launcher_cleanup_failure_keeps_the_job_available_for_stop_retry() {
+            let (_fixture, config) = fixture(1, true, false);
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            let started = core.start("launcher").unwrap();
+            let running = wait_launch(&core, |launch| {
+                launch.entry_ended && launch.members.len() == 1
+            });
+            let handle = core.handle("launcher").unwrap();
+            let (run, service) = {
+                let state = lock(&handle);
+                let Some(Run::Process(run)) = &state.run else {
+                    panic!("fixture must own a managed process");
+                };
+                (Arc::clone(run), state.service.clone().unwrap())
+            };
+            run.fail_next_force_stop_for_test();
+            end_member(&running.launch.unwrap().members[0]);
+            wait_for_status(&core, "launcher", SessionStatus::Error, WAIT);
+
+            let failed = core.snapshot("launcher").unwrap();
+            let launch = failed.launch.as_ref().unwrap();
+            assert_eq!(launch.service_state, ServiceState::Exited);
+            assert!(launch.entry_ended);
+            assert!(launch.members.is_empty());
+            assert!(failed.pid.is_none());
+            assert_eq!(failed.run_id, started.run_id);
+            let error = failed.last_error.as_ref().unwrap();
+            assert_eq!(error.operation, "force_stop");
+            assert!(error.message.contains("injected force-stop failure"));
+            {
+                let state = lock(&handle);
+                let Some(Run::Process(retained)) = &state.run else {
+                    panic!("failed cleanup must retain its process handle");
+                };
+                assert!(Arc::ptr_eq(&run, retained));
+                assert!(Arc::ptr_eq(&service, state.service.as_ref().unwrap()));
+                assert!(state.record.as_ref().unwrap().ended_at.is_none());
+            }
+            assert!(!run.tree_pids().unwrap().is_empty());
+            assert!(core.owns_live_run("launcher"));
+            assert!(core.start("launcher").is_err());
+
+            core.force_stop("launcher").unwrap();
+            assert!(run.tree_pids().unwrap().is_empty());
+            assert!(!core.owns_live_run("launcher"));
+            assert!(lock(&handle).record.as_ref().unwrap().ended_at.is_some());
+        }
+
+        #[test]
+        fn only_viewer_times_out_without_success_and_requires_explicit_stop() {
+            let (_fixture, mut config) = fixture(0, true, false);
+            config.launch.as_mut().unwrap().wait_seconds = 1;
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            core.start("launcher").unwrap();
+            let unknown = wait_launch(&core, |launch| {
+                launch.service_state == ServiceState::Unconfirmed
+            });
+            let run = lock(&core.handle("launcher").unwrap()).run.clone().unwrap();
+            assert_eq!(unknown.status, SessionStatus::Running);
+            assert!(unknown.launch.unwrap().members.is_empty());
+            assert!(!core.is_service_live("launcher"));
+            assert!(core.restart("launcher").is_err());
+            assert!(
+                !run.tree_pids().unwrap().is_empty(),
+                "unknown keeps the ownership handle"
+            );
+            let stopped = core.force_stop("launcher").unwrap();
+            assert_eq!(stopped.launch.unwrap().service_state, ServiceState::Exited);
+            assert!(run.tree_pids().unwrap().is_empty());
+            assert!(
+                core.start("launcher").is_ok(),
+                "an explicit successful stop allows a fresh start"
+            );
+        }
+
+        #[test]
+        fn service_appearing_in_the_job_after_timeout_is_confirmed_without_restart() {
+            let (fixture, mut config) = fixture(0, false, false);
+            config.launch.as_mut().unwrap().wait_seconds = 1;
+            let target = config.launch.as_ref().unwrap().target.as_ref().unwrap();
+            let gate = config.cwd.as_ref().unwrap().join("release-service");
+            fixture.write("launcher.cmd", &format!(
+                "@echo off\r\n:wait\r\nif exist \"{}\" goto launch\r\nping -n 2 127.0.0.1 > NUL\r\ngoto wait\r\n:launch\r\nstart \"\" /b \"{}\" -n 120 127.0.0.1 > NUL 2>&1\r\nexit /b 0\r\n",
+                gate.display(), target.program,
+            ));
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            let started = core.start("launcher").unwrap();
+            let unknown = wait_launch(&core, |launch| {
+                launch.service_state == ServiceState::Unconfirmed
+            });
+            assert!(!unknown.launch.unwrap().entry_ended);
+            assert!(core.restart("launcher").is_err());
+            std::fs::write(&gate, "ready").unwrap();
+            let confirmed = wait_launch(&core, |launch| {
+                launch.entry_ended && launch.service_state == ServiceState::Confirmed
+            });
+            assert_eq!(confirmed.run_id, started.run_id);
+            assert_eq!(confirmed.launch.as_ref().unwrap().members.len(), 1);
+            assert!(core.is_service_live("launcher"));
+        }
+
+        #[test]
+        fn unconfirmed_viewer_job_ending_after_timeout_is_observed_and_closed() {
+            let (_fixture, mut config) = fixture(0, true, false);
+            config.launch.as_mut().unwrap().wait_seconds = 1;
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            core.start("launcher").unwrap();
+            wait_launch(&core, |launch| {
+                launch.entry_ended && launch.service_state == ServiceState::Unconfirmed
+            });
+            let run = lock(&core.handle("launcher").unwrap()).run.clone().unwrap();
+            run.force_stop().unwrap();
+            wait_for_status(&core, "launcher", SessionStatus::Exited, WAIT);
+            let ended = core.snapshot("launcher").unwrap();
+            assert_eq!(ended.launch.unwrap().service_state, ServiceState::Exited);
+            assert!(!core.owns_live_run("launcher"));
+            assert!(!core.is_service_live("launcher"));
+        }
+
+        #[test]
+        fn late_pid_file_service_is_confirmed_after_timeout_without_restarting_entry() {
+            let (fixture, mut config) = fixture(0, false, false);
+            let file = fixture.write("service.pid", "0");
+            let launch = config.launch.as_mut().unwrap();
+            launch.wait_seconds = 1;
+            launch.target.as_mut().unwrap().pid_file = Some(file.display().to_string());
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            let started = core.start("launcher").unwrap();
+            wait_launch(&core, |launch| {
+                launch.entry_ended && launch.service_state == ServiceState::Unconfirmed
+            });
+            assert!(core.restart("launcher").is_err());
+            let outside = KillOnDrop(fixture.start());
+            std::fs::write(&file, outside.pid().to_string()).unwrap();
+            let confirmed = wait_launch(&core, |launch| {
+                launch.service_state == ServiceState::Confirmed
+            });
+            assert_eq!(confirmed.run_id, started.run_id);
+            let member = &confirmed.launch.as_ref().unwrap().members[0];
+            assert_eq!(member.pid, outside.pid());
+            assert!(!member.owned);
+            let observed = ExternalProcess::open(ProcessIdentity::recorded(
+                member.pid,
+                member.created_at.parse().unwrap(),
+            ))
+            .unwrap();
+            core.force_stop("launcher").unwrap();
+            assert!(observed.wait(Duration::ZERO));
+        }
+
+        #[test]
+        fn failed_pid_file_stop_retains_retry_and_observes_later_service_exit() {
+            for retry in [false, true] {
+                let (fixture, mut config) = fixture(0, false, false);
+                let file = fixture.write("service.pid", "0");
+                config
+                    .launch
+                    .as_mut()
+                    .unwrap()
+                    .target
+                    .as_mut()
+                    .unwrap()
+                    .pid_file = Some(file.display().to_string());
+                let core = SessionCore::without_listener();
+                core.register(config).unwrap();
+                let _cleanup = StopSessions {
+                    core: &core,
+                    ids: &["launcher"],
+                };
+                let started = core.start("launcher").unwrap();
+                let mut outside = KillOnDrop(fixture.start());
+                std::fs::write(&file, outside.pid().to_string()).unwrap();
+                let confirmed = wait_launch(&core, |launch| {
+                    launch.entry_ended && launch.service_state == ServiceState::Confirmed
+                });
+                let member = confirmed.launch.as_ref().unwrap().members[0].clone();
+                let handle = core.handle("launcher").unwrap();
+                let service = lock(&handle).service.clone().unwrap();
+                crate::process::fail_confirmed_stop_for_test();
+                let error = core.force_stop("launcher").unwrap_err();
+                assert!(error.message.contains("injected confirmed-stop failure"));
+                assert!(outside.is_alive());
+                let failed = core.snapshot("launcher").unwrap();
+                assert_eq!(failed.status, SessionStatus::Error);
+                assert_eq!(failed.run_id, started.run_id);
+                assert_eq!(failed.pid, Some(member.pid));
+                assert!(Arc::ptr_eq(
+                    &service,
+                    lock(&handle).service.as_ref().unwrap()
+                ));
+                assert!(lock(&handle).record.as_ref().unwrap().ended_at.is_none());
+                assert!(
+                    core.start("launcher").is_err(),
+                    "a failed stop cannot replace the run"
+                );
+                // Let the observer cross both Stopping and Error before the
+                // service exits; observing only Running would abandon it here.
+                std::thread::sleep(WATCH_TICK * 3);
+                if retry {
+                    let stopped = core.force_stop("launcher").unwrap();
+                    assert_eq!(stopped.launch.unwrap().service_state, ServiceState::Exited);
+                } else {
+                    end_member(&member);
+                    wait_launch(&core, |launch| launch.service_state == ServiceState::Exited);
+                    let deadline = Instant::now() + WAIT;
+                    while lock(&handle).record.as_ref().unwrap().ended_at.is_none() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the service exit was not finalized"
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                assert!(!outside.is_alive());
+                assert!(!core.owns_live_run("launcher"));
+            }
+        }
+
+        #[test]
+        fn stale_pid_file_is_not_claimed_or_stopped() {
+            let (fixture, mut config) = fixture(0, false, false);
+            let outside = KillOnDrop(fixture.start());
+            let created = crate::process::creation_time_of(outside.pid()).unwrap();
+            let observed =
+                ExternalProcess::open(ProcessIdentity::recorded(outside.pid(), created)).unwrap();
+            let file = fixture.write("service.pid", &outside.pid().to_string());
+            let launch = config.launch.as_mut().unwrap();
+            launch.wait_seconds = 1;
+            launch.target.as_mut().unwrap().pid_file = Some(file.display().to_string());
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            core.start("launcher").unwrap();
+            let unknown = wait_launch(&core, |launch| {
+                launch.service_state == ServiceState::Unconfirmed
+            });
+            assert!(unknown.launch.unwrap().reason.contains("早于本次启动"));
+            assert!(core.restart("launcher").is_err());
+            core.force_stop("launcher").unwrap();
+            assert!(
+                !observed.wait(Duration::ZERO),
+                "stop must leave the stale outside PID alone"
+            );
+        }
+
+        #[test]
+        fn confirmed_pid_file_service_is_attributed_and_restart_waits_for_its_exit() {
+            let (fixture, mut config) = fixture(0, false, false);
+            let file = fixture.write("service.pid", "0");
+            config
+                .launch
+                .as_mut()
+                .unwrap()
+                .target
+                .as_mut()
+                .unwrap()
+                .pid_file = Some(file.display().to_string());
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            let first = core.start("launcher").unwrap();
+            let outside = KillOnDrop(fixture.start());
+            std::fs::write(&file, outside.pid().to_string()).unwrap();
+            let confirmed = wait_launch(&core, |launch| {
+                launch.service_state == ServiceState::Confirmed
+            });
+            let launch = confirmed.launch.unwrap();
+            assert_eq!(launch.members.len(), 1);
+            assert_eq!(launch.members[0].pid, outside.pid());
+            assert!(
+                !launch.members[0].owned,
+                "explicit PID file is outside the Job"
+            );
+            let identity = ProcessIdentity::recorded(
+                outside.pid(),
+                launch.members[0].created_at.parse().unwrap(),
+            );
+            let observed = ExternalProcess::open(identity).unwrap();
+            assert!(core
+                .listening_processes()
+                .iter()
+                .any(|session| session.id == "launcher" && session.identity == identity));
+            let replacement = core.restart("launcher").unwrap();
+            assert!(
+                observed.wait(Duration::ZERO),
+                "replacement must wait for the exact old service"
+            );
+            assert_ne!(first.run_id, replacement.run_id);
+            core.force_stop("launcher").unwrap();
+        }
+
+        #[test]
+        fn new_pid_file_with_wrong_program_stays_unconfirmed_and_is_not_stopped() {
+            let (fixture, mut config) = fixture(0, false, false);
+            let wrong = Fixture::new("wrong-program");
+            let file = fixture.write("service.pid", "0");
+            let launch = config.launch.as_mut().unwrap();
+            launch.wait_seconds = 2;
+            launch.target.as_mut().unwrap().pid_file = Some(file.display().to_string());
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            core.start("launcher").unwrap();
+            let mut unrelated = KillOnDrop(wrong.start());
+            std::fs::write(&file, unrelated.pid().to_string()).unwrap();
+            let unknown = wait_launch(&core, |launch| {
+                launch.service_state == ServiceState::Unconfirmed
+            });
+            assert!(unknown.launch.unwrap().reason.contains("路径"));
+            core.force_stop("launcher").unwrap();
+            assert!(
+                unrelated.is_alive(),
+                "an unconfirmed PID never grants stopping permission"
+            );
+        }
+
+        #[test]
+        fn persistent_opt_in_and_ordinary_terminal_have_no_service_tracker() {
+            let (_fixture, mut config) = fixture(1, false, false);
+            config.launch.as_mut().unwrap().behavior = LaunchBehavior::Persistent;
+            assert!(ServiceTracking::prepare(&config, Timestamp::now()).is_none());
+            let core = SessionCore::without_listener();
+            core.register(config.clone()).unwrap();
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["launcher"],
+            };
+            let started = core.start("launcher").unwrap();
+            assert!(started.launch.is_none());
+            wait_for_status(&core, "launcher", SessionStatus::Exited, WAIT);
+            assert!(lock(&core.handle("launcher").unwrap())
+                .run
+                .as_ref()
+                .unwrap()
+                .tree_pids()
+                .unwrap()
+                .is_empty());
+            config.session_type = SessionType::Terminal;
+            config.launch.as_mut().unwrap().behavior = LaunchBehavior::Launcher;
+            assert!(ServiceTracking::prepare(&config, Timestamp::now()).is_none());
+        }
     }
 
     mod reload_tests {
@@ -4560,6 +5510,8 @@ mod tests {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::None,
                 external_path: None,
+                command: None,
+                cwd: None,
             };
             expected_runtime.logging = config.logging.clone();
             let changes =
@@ -6449,6 +7401,8 @@ mod tests {
             mode: EffectiveLogMode::Off,
             source: LogSource::None,
             external_path: None,
+            command: None,
+            cwd: None,
         };
 
         let entry = core
@@ -7231,6 +8185,8 @@ mod tests {
         external.logging = EffectiveLogging {
             mode: EffectiveLogMode::Always,
             source: LogSource::External,
+            command: None,
+            cwd: None,
             external_path: Some("D:/app/access.log".to_owned()),
         };
 
@@ -7239,6 +8195,24 @@ mod tests {
 
         assert_eq!(piped.output, OutputMode::Capture);
         assert_eq!(linked.output, OutputMode::Inherit);
+
+        let mut off = service("off");
+        off.logging.mode = EffectiveLogMode::Off;
+        off.logging.source = LogSource::None;
+        let buffered = process_spec(&off, "off", &planned_for(&off)).unwrap();
+        assert_eq!(
+            buffered.output,
+            OutputMode::Capture,
+            "off still keeps the ordinary scrollback"
+        );
+        off.logging.source = LogSource::Command;
+        off.logging.command = Some("viewer.exe".to_owned());
+        let independent = process_spec(&off, "off", &planned_for(&off)).unwrap();
+        assert_eq!(
+            independent.output,
+            OutputMode::Inherit,
+            "entry output cannot mix with its independent viewer"
+        );
     }
 
     // ---- T05 (#6): logging ------------------------------------------------
@@ -7271,6 +8245,8 @@ mod tests {
                 mode,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             }
         }
 
@@ -7412,6 +8388,8 @@ mod tests {
                     mode: EffectiveLogMode::Off,
                     source: LogSource::None,
                     external_path: None,
+                    command: None,
+                    cwd: None,
                 },
             );
             let (core, _sink) = core_logging_to(&dir, config);
@@ -7542,6 +8520,8 @@ mod tests {
                 EffectiveLogging {
                     mode: EffectiveLogMode::Always,
                     source: LogSource::External,
+                    command: None,
+                    cwd: None,
                     external_path: Some(external.clone()),
                 },
             );
@@ -7612,6 +8592,8 @@ mod tests {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::None,
                 external_path: None,
+                command: None,
+                cwd: None,
             };
             let (core, _sink) = core_logging_to(&dir, config);
 
@@ -8068,6 +9050,8 @@ mod tests {
             config.logging = EffectiveLogging {
                 mode: EffectiveLogMode::Always,
                 source: LogSource::External,
+                command: None,
+                cwd: None,
                 external_path: Some("D:/Tools/SillyTavern/data/access.log".to_owned()),
             };
             // Registered, never started: the link exists whether or not the Hub
@@ -8311,6 +9295,8 @@ mod tests {
             config.logging = EffectiveLogging {
                 mode: EffectiveLogMode::Always,
                 source: LogSource::External,
+                command: None,
+                cwd: None,
                 external_path: Some(application_owned.display().to_string()),
             };
             let (core, _sink) = core_logging_to(&dir, config);
@@ -8364,6 +9350,8 @@ mod tests {
             config.logging = EffectiveLogging {
                 mode: EffectiveLogMode::Always,
                 source: LogSource::External,
+                command: None,
+                cwd: None,
                 external_path: Some(application_owned.display().to_string()),
             };
             let (core, _sink) = core_logging_to(&dir, config);
@@ -8563,12 +9551,15 @@ mod tests {
                 initial_command: None,
                 display: DisplayMode::Internal,
                 lifecycle: LifecycleOwner::Managed,
+                launch: None,
                 // A terminal's default policy: nothing is persisted
                 // (`docs/LOGGING.md` §1.2), while its scrollback is still kept.
                 logging: EffectiveLogging {
                     mode: EffectiveLogMode::Off,
                     source: LogSource::None,
                     external_path: None,
+                    command: None,
+                    cwd: None,
                 },
             }
         }
@@ -10238,6 +11229,79 @@ mod tests {
             );
             assert_eq!(core.summary().running, 1);
             assert!(core.is_external("comfyui"));
+        }
+
+        #[test]
+        fn an_adopted_instance_never_claims_a_previous_hub_run_log() {
+            use crate::logging::test_support::TempDir;
+
+            for source in [LogSource::Captured, LogSource::External, LogSource::Command] {
+                let dir = TempDir::new();
+                let old_file = dir.join("old-hub.log");
+                let app_file = dir.join("application.log");
+                std::fs::write(&old_file, "old Hub run").unwrap();
+                std::fs::write(&app_file, "outside service").unwrap();
+                let core = SessionCore::without_listener().with_log_roots(LogRoots {
+                    logs_dir: dir.join("logs"),
+                    metadata_dir: dir.join("metadata"),
+                });
+                let mut config = window_entry("associated");
+                config.logging.source = source;
+                config.logging.external_path =
+                    (source == LogSource::External).then(|| app_file.display().to_string());
+                core.register(config.clone()).unwrap();
+                let record = RunRecord {
+                    run_id: RunId::mint(),
+                    session_id: "associated".to_owned(),
+                    started_at: Timestamp::now(),
+                    ended_at: Some(Timestamp::now()),
+                    exit_code: Some(0),
+                    pid: Some(123),
+                    log_mode: EffectiveLogMode::Always,
+                    log_source: LogSource::Captured,
+                    log_file: Some(old_file.display().to_string()),
+                };
+                crate::logging::write_run(&dir.join("metadata"), &record, 0).unwrap();
+                lock(&core.handle("associated").unwrap()).record = Some(record.clone());
+                let outsider = Outsider::start();
+                let runtime = core
+                    .adopt("associated", outsider.identity, outsider.open())
+                    .unwrap();
+                assert!(runtime.run_id.is_none());
+                let status = core.log_status("associated").unwrap();
+                if source == LogSource::External {
+                    assert_eq!(status.source, LogSource::External);
+                    assert_eq!(
+                        status.log_file.as_deref(),
+                        config.logging.external_path.as_deref()
+                    );
+                    let (file, run) = core.resolve_log_file("associated", None, "test").unwrap();
+                    assert_eq!(file, app_file);
+                    assert!(
+                        run.is_none(),
+                        "the outside file has no previous Hub run identity"
+                    );
+                } else {
+                    let expected = if source == LogSource::Command {
+                        LogSource::Command
+                    } else {
+                        LogSource::None
+                    };
+                    assert_eq!(runtime.logging.source, expected);
+                    assert_eq!(status.source, expected);
+                    assert!(status.log_file.is_none());
+                    assert!(!status.log_file_present);
+                    assert!(core.log_file_path("associated", None).is_err());
+                }
+                assert_eq!(
+                    core.log_file_path("associated", Some(record.run_id.as_str()))
+                        .unwrap(),
+                    old_file
+                );
+                assert_eq!(core.session_config("associated").unwrap(), config);
+                let released = core.release_adopted("associated").unwrap();
+                assert_eq!(released.logging, config.logging);
+            }
         }
 
         /// Decision 11's 关联不自动取得终止权限: the Hub reports the instance and

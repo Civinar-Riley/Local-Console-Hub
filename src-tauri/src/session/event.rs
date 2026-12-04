@@ -287,6 +287,8 @@ mod tests {
                 mode: EffectiveLogMode::Always,
                 source: LogSource::Captured,
                 external_path: None,
+                command: None,
+                cwd: None,
             },
         )
     }
@@ -352,10 +354,13 @@ mod tests {
             initial_command: None,
             display: "internal".to_owned(),
             lifecycle: "managed".to_owned(),
+            launch: None,
             logging: crate::config::EffectiveLoggingDto {
                 mode: "off".to_owned(),
                 source: "none".to_owned(),
                 external_path: None,
+                command: None,
+                cwd: None,
             },
             temporary,
         }

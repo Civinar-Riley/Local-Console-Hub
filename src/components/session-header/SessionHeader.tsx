@@ -18,8 +18,7 @@ import {
   headerCallout,
   metadataPairs,
   serviceStatusDetails,
-  statusLabel,
-  statusTone,
+  sessionStatusBadge,
   typeLabel,
 } from "../../state/derivations";
 import "./SessionHeader.css";
@@ -53,7 +52,17 @@ export default function SessionHeader({
   const callout = headerCallout(config, runtime);
   const metadata = metadataPairs(config, runtime, now);
   const serviceStatus = serviceStatusDetails(config, runtime, now);
-  const tone = statusTone(runtime.status, busy);
+  const badge = sessionStatusBadge(runtime, busy, ready);
+  const tone = badge.tone;
+  const launch = serviceStatus?.launch;
+  const lifecycleFeedback =
+    pendingAction === "start"
+      ? "正在启动…"
+      : pendingAction === "stop"
+        ? "正在停止…"
+        : pendingAction === "force-stop"
+          ? "正在强制停止…"
+          : undefined;
   return (
     <header className="session-header">
       <div className="session-header__top">
@@ -63,7 +72,7 @@ export default function SessionHeader({
             <span className="badge badge--outline">{typeLabel(config.sessionType)}</span>
             <span className={`badge badge--${tone}`}>
               <span className={`pip pip--${tone} badge__pip`} aria-hidden="true" />
-              {statusLabel(runtime.status, busy, ready)}
+              {badge.label}
             </span>
           </div>
           <p className="session-header__purpose">{config.purpose}</p>
@@ -82,11 +91,7 @@ export default function SessionHeader({
               onClick={() => onAction("start")}
             >
               <Play size={14} />
-              {pendingAction === "start"
-                ? "正在启动…"
-                : pendingAction === "stop"
-                  ? "正在停止…"
-                  : "启动"}
+              {lifecycleFeedback ?? "启动"}
             </button>
           ) : actions.stop ? (
             <button
@@ -96,18 +101,28 @@ export default function SessionHeader({
               onClick={() => onAction("stop")}
             >
               <Square size={14} />
-              {pendingAction === "start"
-                ? "正在启动…"
-                : pendingAction === "stop"
-                  ? "正在停止…"
-                  : "停止"}
+              {lifecycleFeedback ??
+                (launch
+                  ? runtime.launch?.serviceState === "confirmed"
+                    ? "停止服务"
+                    : "停止本次运行"
+                  : "停止")}
             </button>
           ) : (
             <button
               type="button"
               className="btn btn--primary btn--sm"
-              disabled={closing || pendingAction !== null || actions.stopDisabled}
-              title="唤起应用的窗口"
+              disabled={
+                closing ||
+                pendingAction !== null ||
+                actions.stopDisabled ||
+                (actions.managed && !actions.associated)
+              }
+              title={
+                actions.managed && !actions.associated
+                  ? "服务状态尚未确认，需先结束本次运行"
+                  : "唤起应用的窗口"
+              }
               onClick={() => onAction("start")}
             >
               <AppWindow size={14} />
@@ -115,7 +130,21 @@ export default function SessionHeader({
                 ? "正在打开…"
                 : pendingAction === "stop"
                   ? "正在停止…"
-                  : "打开"}
+                  : actions.managed && !actions.associated
+                    ? "等待确认"
+                    : "打开"}
+            </button>
+          )}
+          {launch && runtime.status === "error" && actions.forceStop && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm session-header__force-stop"
+              disabled={closing || pendingAction !== null}
+              title="强制停止本次拥有的进程组与已确认的服务，不结束未确认进程"
+              onClick={() => onAction("force-stop")}
+            >
+              <Square size={14} />
+              {pendingAction === "force-stop" ? "正在强制停止…" : "强制停止"}
             </button>
           )}
           <button
@@ -128,7 +157,9 @@ export default function SessionHeader({
                 : actions.managed
                   ? actions.restart
                     ? undefined
-                    : "需等待上一次运行结束"
+                    : launch
+                      ? "服务状态尚未确认或旧运行尚未结束；请先停止本次运行"
+                      : "需等待上一次运行结束"
                   : "此应用由自己管理生命周期；在配置中启用 Hub 生命周期管理后可从这里重启"
             }
             onClick={() => onAction("restart")}
@@ -159,11 +190,7 @@ export default function SessionHeader({
             </button>
           )}
           {onOpenHighlightRules && (
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              onClick={onOpenHighlightRules}
-            >
+            <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenHighlightRules}>
               此应用高亮规则
             </button>
           )}
@@ -211,10 +238,41 @@ export default function SessionHeader({
 
       {serviceStatus && (
         <dl className="session-header__health" aria-label="进程与健康检查">
+          {launch && (
+            <div>
+              <dt>启动器</dt>
+              <dd>{launch.entry}</dd>
+            </div>
+          )}
           <div>
-            <dt>进程</dt>
+            <dt>{launch ? "实际服务" : "进程"}</dt>
             <dd>{serviceStatus.process}</dd>
           </div>
+          {launch && (
+            <>
+              <div>
+                <dt>归属</dt>
+                <dd>{launch.ownership}</dd>
+              </div>
+              <div className="session-header__service-members">
+                <dt>成员</dt>
+                <dd>
+                  {launch.members.length === 0
+                    ? "无已确认成员"
+                    : launch.members.map((member) => (
+                        <span
+                          key={`${member.pid}:${member.createdAt}`}
+                          className="session-header__service-member"
+                          title={`${member.program} · 创建时间 ${member.createdAt} · ${member.ownership}`}
+                        >
+                          PID {member.pid} · {member.program.split(/[\\/]/).pop()} ·{" "}
+                          {member.ownership}
+                        </span>
+                      ))}
+                </dd>
+              </div>
+            </>
+          )}
           <div>
             <dt>端口</dt>
             <dd>{serviceStatus.tcp}</dd>
@@ -225,7 +283,7 @@ export default function SessionHeader({
           </div>
           {serviceStatus.wait !== undefined && (
             <div>
-              <dt>启动后</dt>
+              <dt>{runtime.launch?.serviceState === "waiting" ? "启动等待" : "启动后"}</dt>
               <dd>{serviceStatus.wait}</dd>
             </div>
           )}

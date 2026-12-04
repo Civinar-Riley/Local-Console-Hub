@@ -156,11 +156,9 @@ pub fn open(core: &SessionCore, session_id: &str) -> Result<OpenOutcome, Session
         .snapshot(session_id)
         .ok_or_else(|| SessionError::unknown_session(session_id, "activate"))?;
 
-    // Only an entry that keeps its own window can be associated with an
-    // instance outside the Hub, and only while the Hub has nothing of its own
-    // for this session: an open that is already accounted for is the ordinary
-    // activation, and looking outside it would be looking for something to
-    // worry about.
+    // Window entries and explicit launcher service targets may already be
+    // running outside the Hub. Look only while this session has no association
+    // or owned run; an unconfirmed launcher must never start a second copy.
     let open_in_hub = core.is_external(session_id)
         || core.owns_live_run(session_id)
         || matches!(
@@ -366,6 +364,105 @@ mod native_tests {
             "the Hub opened nothing of its own"
         );
         assert!(core.is_external("fixture"));
+    }
+
+    #[test]
+    fn launcher_open_finds_existing_service_after_entry_exit_in_both_displays() {
+        use crate::config::{
+            DisplayMode, LaunchBehavior, LaunchConfig, LifecycleOwner, ServiceTarget,
+        };
+        use crate::session::core::SessionErrorKind;
+
+        for display in [DisplayMode::Internal, DisplayMode::Window] {
+            let fixture = Fixture::new("launcher-existing");
+            let mut running = fixture.start_listed();
+            let mut config = fixture.config();
+            let (program, args) =
+                crate::session::core::split_command(config.command.as_deref().unwrap()).unwrap();
+            config.command = Some("lch-entry-must-not-be-started.exe".to_owned());
+            config.display = display;
+            config.lifecycle = LifecycleOwner::Managed;
+            config.launch = Some(LaunchConfig {
+                behavior: LaunchBehavior::Launcher,
+                target: Some(ServiceTarget {
+                    program: program.display().to_string(),
+                    args,
+                    pid_file: None,
+                }),
+                wait_seconds: 5,
+            });
+            let core = SessionCore::without_listener();
+            core.register(config).unwrap();
+            let opened = open(&core, "fixture").unwrap();
+            assert!(opened.choice.is_none());
+            assert!(!opened.activation.started);
+            assert!(opened.activation.runtime.external);
+            assert_eq!(opened.activation.runtime.pid, Some(running.pid()));
+            assert!(opened.activation.runtime.run_id.is_none());
+            assert_eq!(
+                core.force_stop("fixture").unwrap_err().kind,
+                SessionErrorKind::Unsupported
+            );
+            assert_eq!(
+                core.restart("fixture").unwrap_err().kind,
+                SessionErrorKind::Unsupported
+            );
+            assert!(
+                running.is_alive(),
+                "association grants no service stop permission"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_launcher_with_multiple_existing_services_asks_before_starting() {
+        use crate::config::{DisplayMode, LaunchBehavior, LaunchConfig, ServiceTarget};
+
+        let fixture = Fixture::new("launcher-choice");
+        let first = fixture.start_listed();
+        let second = fixture.start_listed();
+        let mut config = fixture.config();
+        let (program, args) =
+            crate::session::core::split_command(config.command.as_deref().unwrap()).unwrap();
+        config.command = Some("lch-entry-must-not-be-started.exe".to_owned());
+        config.display = DisplayMode::Internal;
+        config.launch = Some(LaunchConfig {
+            behavior: LaunchBehavior::Launcher,
+            target: Some(ServiceTarget {
+                program: program.display().to_string(),
+                args,
+                pid_file: None,
+            }),
+            wait_seconds: 5,
+        });
+        let core = SessionCore::without_listener();
+        core.register(config).unwrap();
+        let outcome = open(&core, "fixture").unwrap();
+        let choice = outcome.choice.unwrap();
+        assert_eq!(choice.candidates.len(), 2);
+        assert!(choice
+            .candidates
+            .iter()
+            .any(|candidate| candidate.pid == first.pid()));
+        assert!(choice
+            .candidates
+            .iter()
+            .any(|candidate| candidate.pid == second.pid()));
+        assert_eq!(
+            core.snapshot("fixture").unwrap().status,
+            SessionStatus::Stopped
+        );
+        let candidate = &choice.candidates[0];
+        let attached = associate(
+            &core,
+            "fixture",
+            candidate.pid,
+            candidate.created_at.unwrap(),
+        )
+        .unwrap();
+        assert!(attached.activation.runtime.external);
+        assert!(!attached.activation.started);
+        assert_eq!(attached.activation.runtime.pid, Some(candidate.pid));
     }
 
     /// Nothing outside means the ordinary open, unchanged: this is the path

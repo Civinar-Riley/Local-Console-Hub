@@ -36,8 +36,8 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::config::{
-    save_session, session_ids, update_saved_session, validate_entry, DisplayMode, LifecycleOwner,
-    LoggingConfig, RawSessionConfig, SessionType,
+    save_session, session_ids, update_saved_session, validate_entry, DisplayMode, LaunchConfigDto,
+    LifecycleOwner, LoggingConfig, RawLaunchConfig, RawSessionConfig, SessionType,
 };
 use crate::session::core::{CreatedSession, SessionCore};
 
@@ -70,6 +70,7 @@ pub struct NewApplication {
     /// own default: the Hub for a Hub-hosted entry, the application itself for
     /// one that keeps its window.
     pub lifecycle: Option<LifecycleOwner>,
+    pub launch: Option<LaunchConfigDto>,
     /// The `logging:` block verbatim, so the form cannot invent a policy the
     /// config layer would not accept.
     pub logging: Option<LoggingConfig>,
@@ -309,6 +310,7 @@ fn raw_config(
         initial_command: None,
         display: form.display,
         lifecycle: form.lifecycle,
+        launch: form.launch.as_ref().map(RawLaunchConfig::from),
         logging: form.logging.clone(),
     }
 }
@@ -426,6 +428,7 @@ mod tests {
             url: None,
             display: None,
             lifecycle: None,
+            launch: None,
             logging: None,
         }
     }
@@ -525,6 +528,8 @@ mod tests {
             mode: Some(crate::config::LogMode::OnError),
             source: Some(crate::config::LogSource::Captured),
             path: None,
+            command: None,
+            cwd: None,
         });
 
         add_application(&core, Some(config.path()), application).expect("the form saves");
@@ -537,6 +542,177 @@ mod tests {
         assert_eq!(session.url.as_deref(), Some("http://127.0.0.1:8000/"));
         assert_eq!(session.logging.mode.as_str(), "on_error");
         assert_eq!(session.logging.source.as_str(), "captured");
+    }
+
+    #[test]
+    fn f08_camel_case_form_add_edit_and_clear_round_trip_through_disk() {
+        let config = TempConfig::with(None);
+        let core = SessionCore::without_listener();
+        let cwd = config
+            .path()
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut application: NewApplication = serde_json::from_value(serde_json::json!({
+            "name": "Background App",
+            "cwd": cwd,
+            "command": "start-app",
+            "display": "window",
+            "launch": {
+                "behavior": "launcher",
+                "target": {"program": "pythonw.exe", "args": ["server.py"], "pidFile": "run/app.pid"},
+                "waitSeconds": 45
+            },
+            "logging": {"source": "command", "command": "python console_tail.py", "cwd": cwd}
+        })).unwrap();
+        let added = add_application(&core, Some(config.path()), application.clone()).unwrap();
+        let loaded = load_from_file(config.path()).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.sessions[0], added.config);
+        assert_eq!(added.config.launch.as_ref().unwrap().wait_seconds, 45);
+        assert_eq!(
+            added.config.logging.mode,
+            crate::config::EffectiveLogMode::Off
+        );
+        let saved = config.read();
+        assert!(saved.contains("wait_seconds: 45"));
+        assert!(saved.contains("pid_file: run/app.pid"));
+        assert!(!saved.contains("waitSeconds"));
+        assert!(!saved.contains("pidFile"));
+
+        let launch = application.launch.as_mut().unwrap();
+        launch.wait_seconds = 60;
+        let target = launch.target.as_mut().unwrap();
+        target.args = vec!["changed.py".to_owned()];
+        target.pid_file = None;
+        application.logging.as_mut().unwrap().cwd = None;
+        let edited = update_application(
+            &core,
+            Some(config.path()),
+            &added.config.id,
+            application.clone(),
+        )
+        .unwrap();
+        let loaded = load_from_file(config.path()).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.sessions[0], edited.config);
+        assert_eq!(
+            edited
+                .config
+                .launch
+                .as_ref()
+                .unwrap()
+                .target
+                .as_ref()
+                .unwrap()
+                .pid_file,
+            None
+        );
+        assert_eq!(edited.config.logging.cwd, None);
+
+        application.launch = None;
+        application.logging = None;
+        let cleared =
+            update_application(&core, Some(config.path()), &added.config.id, application).unwrap();
+        let loaded = load_from_file(config.path()).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.sessions[0], cleared.config);
+        assert!(cleared.config.launch.is_none());
+        assert!(cleared.config.logging.command.is_none());
+        assert!(!config.read().contains("launch:"));
+        assert!(!config.read().contains("logging:"));
+    }
+
+    #[test]
+    fn f08_import_preview_apply_and_reload_keep_the_same_contract() {
+        use crate::app::config_maintenance::ConfigState;
+        use crate::app::ui_preferences::UiPreferencesState;
+        use crate::config::{LaunchBehavior, LogSource};
+
+        let config = TempConfig::with(None);
+        let core = SessionCore::without_listener();
+        add_application(&core, Some(config.path()), form("App")).unwrap();
+        let state = ConfigState::new(
+            Some(config.path().to_owned()),
+            load_from_file(config.path()).unwrap().to_dto(),
+        );
+        let preferences = UiPreferencesState::new(None);
+        let incoming = "sessions:\n  - id: app\n    name: Imported\n    type: service\n    command: start-app\n    launch:\n      behavior: launcher\n      target:\n        program: node\n        args: [server.js]\n        pid_file: run/app.pid\n      wait_seconds: 40\n    logging:\n      source: command\n      mode: auto\n      command: read-logs\n";
+        let preview = state.preview_import(&core, incoming).unwrap();
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        let proposed = preview.entries[0].incoming.as_ref().unwrap().clone();
+        assert_eq!(
+            proposed.launch.as_ref().unwrap().behavior,
+            LaunchBehavior::Launcher
+        );
+        assert_eq!(proposed.launch.as_ref().unwrap().wait_seconds, 40);
+        assert_eq!(proposed.logging.command.as_deref(), Some("read-logs"));
+        let applied = state
+            .apply_import(
+                &core,
+                &preferences,
+                incoming,
+                preview.original_config,
+                &[1],
+                false,
+            )
+            .unwrap();
+        assert!(
+            applied.report.errors.is_empty(),
+            "{:?}",
+            applied.report.errors
+        );
+        assert_eq!(applied.report.sessions[0], proposed);
+        assert_eq!(state.report().unwrap().sessions[0], proposed);
+        let loaded = load_from_file(config.path()).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.to_dto().sessions[0], proposed);
+        assert_eq!(core.session_config("app"), Some(loaded.sessions[0].clone()));
+        assert!(config.read().contains("mode: auto"));
+
+        let cleared =
+            "sessions:\n  - id: app\n    name: Imported\n    type: service\n    command: run\n";
+        let preview = state.preview_import(&core, cleared).unwrap();
+        state
+            .apply_import(
+                &core,
+                &preferences,
+                cleared,
+                preview.original_config,
+                &[1],
+                false,
+            )
+            .unwrap();
+        let loaded = load_from_file(config.path()).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.sessions[0].launch.is_none());
+        assert_eq!(loaded.sessions[0].logging.source, LogSource::Captured);
+        assert!(loaded.sessions[0].logging.command.is_none());
+        assert_eq!(core.session_config("app"), Some(loaded.sessions[0].clone()));
+        assert!(!config.read().contains("launch:"));
+        assert!(!config.read().contains("logging:"));
+    }
+
+    #[test]
+    fn a_persistent_launch_dto_does_not_write_an_inapplicable_wait_field() {
+        let config = TempConfig::with(None);
+        let core = SessionCore::without_listener();
+        let mut application = form("App");
+        application.launch = Some(
+            serde_json::from_value(serde_json::json!({
+                "behavior": "persistent", "waitSeconds": 30
+            }))
+            .unwrap(),
+        );
+        let added = add_application(&core, Some(config.path()), application).unwrap();
+        assert_eq!(
+            added.config.launch.unwrap().behavior,
+            crate::config::LaunchBehavior::Persistent
+        );
+        assert!(!config.read().contains("wait_seconds"));
+        let loaded = load_from_file(config.path()).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
     }
 
     /// An entry the user already had is untouched, and the new one joins it.

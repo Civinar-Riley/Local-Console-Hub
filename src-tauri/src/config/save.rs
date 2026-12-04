@@ -463,7 +463,7 @@ fn interior_comments(block: &str, significant_end: usize) -> Vec<String> {
 /// A key outside this list is either hand-written documentation or a field a
 /// newer build understands; neither is something this build may delete, so
 /// [`merge_known_fields`] leaves it alone.
-const ENTRY_FIELDS: [&str; 14] = [
+const ENTRY_FIELDS: [&str; 15] = [
     "id",
     "name",
     "type",
@@ -477,6 +477,7 @@ const ENTRY_FIELDS: [&str; 14] = [
     "initial_command",
     "display",
     "lifecycle",
+    "launch",
     "logging",
 ];
 
@@ -605,6 +606,42 @@ fn entry_mapping(entry: &RawSessionConfig) -> Value {
     if let Some(url) = &entry.url {
         put("url", Value::String(url.clone()));
     }
+    if let Some(launch) = &entry.launch {
+        let mut block = serde_yaml::Mapping::new();
+        if let Some(behavior) = launch.behavior {
+            block.insert(
+                Value::String("behavior".to_owned()),
+                Value::String(behavior.as_str().to_owned()),
+            );
+        }
+        if let Some(target) = &launch.target {
+            let mut fields = serde_yaml::Mapping::new();
+            fields.insert(
+                Value::String("program".to_owned()),
+                Value::String(target.program.clone()),
+            );
+            if !target.args.is_empty() {
+                fields.insert(
+                    Value::String("args".to_owned()),
+                    Value::Sequence(target.args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if let Some(pid_file) = &target.pid_file {
+                fields.insert(
+                    Value::String("pid_file".to_owned()),
+                    Value::String(pid_file.clone()),
+                );
+            }
+            block.insert(Value::String("target".to_owned()), Value::Mapping(fields));
+        }
+        if let Some(wait_seconds) = launch.wait_seconds {
+            block.insert(
+                Value::String("wait_seconds".to_owned()),
+                Value::Number(wait_seconds.into()),
+            );
+        }
+        put("launch", Value::Mapping(block));
+    }
     if let Some(logging) = &entry.logging {
         let mut block = serde_yaml::Mapping::new();
         if let Some(mode) = logging.mode {
@@ -619,11 +656,14 @@ fn entry_mapping(entry: &RawSessionConfig) -> Value {
                 Value::String(source.as_str().to_owned()),
             );
         }
-        if let Some(path) = &logging.path {
-            block.insert(
-                Value::String("path".to_owned()),
-                Value::String(path.clone()),
-            );
+        for (key, value) in [
+            ("path", &logging.path),
+            ("command", &logging.command),
+            ("cwd", &logging.cwd),
+        ] {
+            if let Some(value) = value {
+                block.insert(Value::String(key.to_owned()), Value::String(value.clone()));
+            }
         }
         if !block.is_empty() {
             put("logging", Value::Mapping(block));
@@ -915,10 +955,13 @@ mod tests {
             initial_command: None,
             display: None,
             lifecycle: None,
+            launch: None,
             logging: Some(LoggingConfig {
                 mode: Some(LogMode::OnError),
                 source: Some(LogSource::Captured),
                 path: None,
+                command: None,
+                cwd: None,
             }),
         }
     }
@@ -1020,7 +1063,7 @@ mod tests {
         save_session(file.path(), &bare).expect("a fresh config saves");
 
         let updated = file.read();
-        for absent in ["cwd:", "url:", "port:", "purpose:", "logging:"] {
+        for absent in ["cwd:", "url:", "port:", "purpose:", "launch:", "logging:"] {
             assert!(
                 !updated.contains(absent),
                 "{absent} should not be written: {updated}"
@@ -1341,6 +1384,86 @@ sessions:
     }
 
     #[test]
+    fn f08_import_merge_and_reload_preserve_launch_and_command_logging() {
+        let dir = TempDir::new("f08-merge");
+        let incoming = format!(
+            "id: app\nname: App\ntype: service\ncommand: start-app\nlaunch:\n  behavior: launcher\n  target:\n    program: ./bin/service.exe\n    args: ['--profile', 'two words', '']\n    pid_file: run/server.pid\n  wait_seconds: 45\nlogging:\n  source: command\n  mode: auto\n  command: python console_tail.py\n  cwd: '{}'\n",
+            dir.0.display(),
+        );
+        let raw: RawSessionConfig = serde_yaml::from_str(&incoming).unwrap();
+        let expected = super::super::validate_entry(1, &raw).unwrap();
+        let preserved = "  # keep sibling\n  - id: other\n    name: Other\n    type: service\n    command: run\n";
+        let original = format!("# header\nsessions:\n  - id: app\n    name: Old\n    type: service\n    command: old\n{preserved}");
+        let merged = merge_session_entries(&original, std::slice::from_ref(&raw)).unwrap();
+        assert!(merged.contains(preserved));
+        assert!(merged.contains("mode: auto"));
+        assert!(merged.contains("pid_file:"));
+        assert!(merged.contains("wait_seconds: 45"));
+        assert!(!merged.contains("waitSeconds"));
+        assert!(!merged.contains("pidFile"));
+        let loaded = super::super::load_from_str(&merged);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.sessions[0], expected);
+
+        let mut new = raw;
+        new.id = "new".to_owned();
+        let appended = merge_session_entries(&merged, &[new]).unwrap();
+        let loaded = super::super::load_from_str(&appended);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.sessions[2].launch, expected.launch);
+        assert_eq!(loaded.sessions[2].logging, expected.logging);
+    }
+
+    #[test]
+    fn f08_cleared_nested_and_whole_fields_do_not_return_on_reload() {
+        let mut raw = service("app");
+        raw.launch = Some(crate::config::RawLaunchConfig {
+            behavior: Some(crate::config::LaunchBehavior::Launcher),
+            target: Some(crate::config::ServiceTarget {
+                program: "node".to_owned(),
+                args: vec!["server.js".to_owned()],
+                pid_file: Some("run/server.pid".to_owned()),
+            }),
+            wait_seconds: Some(60),
+        });
+        raw.logging = Some(LoggingConfig {
+            mode: Some(LogMode::Off),
+            source: Some(LogSource::Command),
+            path: None,
+            command: Some("read-logs".to_owned()),
+            cwd: Some(scratch_cwd()),
+        });
+        let original = append_session("", &raw).unwrap();
+        let launch = raw.launch.as_mut().unwrap();
+        launch.wait_seconds = None;
+        launch.target.as_mut().unwrap().args.clear();
+        launch.target.as_mut().unwrap().pid_file = None;
+        raw.logging.as_mut().unwrap().cwd = None;
+        let nested_cleared = update_session_text(&original, "app", &raw).unwrap();
+        let loaded = super::super::load_from_str(&nested_cleared);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let launch = loaded.sessions[0].launch.as_ref().unwrap();
+        assert_eq!(launch.wait_seconds, 30);
+        assert!(launch.target.as_ref().unwrap().args.is_empty());
+        assert_eq!(launch.target.as_ref().unwrap().pid_file, None);
+        assert_eq!(loaded.sessions[0].logging.cwd, None);
+        assert!(!nested_cleared.contains("wait_seconds"));
+        assert!(!nested_cleared.contains("pid_file"));
+
+        raw.launch = None;
+        raw.logging = None;
+        let cleared = merge_session_entries(&nested_cleared, &[raw]).unwrap();
+        let loaded = super::super::load_from_str(&cleared);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert!(loaded.sessions[0].launch.is_none());
+        assert_eq!(loaded.sessions[0].logging.source, LogSource::Captured);
+        assert_eq!(loaded.sessions[0].logging.command, None);
+        assert_eq!(loaded.sessions[0].logging.cwd, None);
+        assert!(!cleared.contains("launch:"));
+        assert!(!cleared.contains("logging:"));
+    }
+
+    #[test]
     fn merge_updates_and_appends_without_rewriting_unselected_entries() {
         let unselected = "  # keep this broken entry\r\n  - id: broken\r\n    command: [] # still needs repair\r\n    unknown: 'keep me'\r\n";
         let original = format!(
@@ -1494,6 +1617,7 @@ mod update_tests {
             initial_command: None,
             display: None,
             lifecycle: None,
+            launch: None,
             logging: None,
         }
     }

@@ -3,6 +3,7 @@ import {
   isConfigReportDto,
   isEffectiveLoggingDto,
   isFormErrorDto,
+  isLaunchConfigDto,
   isSessionConfigDto,
   type ConfigReportDto,
 } from "./config";
@@ -79,17 +80,58 @@ describe("config DTO guards", () => {
       ["always", "captured"],
       ["on_error", "captured"],
       ["manual", "captured"],
-      ["always", "external"],
     ];
     for (const [mode, source] of valid) {
       expect(isEffectiveLoggingDto({ mode, source })).toBe(true);
     }
+    expect(
+      isEffectiveLoggingDto({
+        mode: "always",
+        source: "external",
+        externalPath: "D:/app/future.log",
+      }),
+    ).toBe(true);
+    expect(
+      isEffectiveLoggingDto({
+        mode: "off",
+        source: "command",
+        command: "python tail.py",
+      }),
+    ).toBe(true);
+    expect(
+      isEffectiveLoggingDto({
+        mode: "off",
+        source: "command",
+        command: "python tail.py",
+        cwd: "D:/app/log-viewer",
+      }),
+    ).toBe(true);
   });
 
   it("rejects unresolved auto and unknown logging vocabulary", () => {
     expect(isEffectiveLoggingDto({ mode: "auto", source: "captured" })).toBe(false);
     expect(isEffectiveLoggingDto({ mode: "always", source: "undefined-source" })).toBe(false);
     expect(isEffectiveLoggingDto(null)).toBe(false);
+  });
+
+  it.each([
+    { mode: "off", source: "command" },
+    { mode: "off", source: "command", command: "  " },
+    { mode: "off", source: "command", command: 42 },
+    { mode: "always", source: "command", command: "tail.exe" },
+    { mode: "off", source: "command", command: "tail.exe", cwd: 42 },
+    { mode: "off", source: "command", command: "tail.exe", cwd: " " },
+    { mode: "off", source: "command", command: "tail.exe", externalPath: "D:/log.txt" },
+    { mode: "always", source: "external" },
+    { mode: "always", source: "external", externalPath: "" },
+    { mode: "always", source: "external", externalPath: 42 },
+    { mode: "always", source: "external", externalPath: "D:/log.txt", command: "tail.exe" },
+    { mode: "always", source: "captured", cwd: "D:/logs" },
+    { mode: "always", source: "captured", command: "tail.exe" },
+    { mode: "off", source: "none", externalPath: "D:/log.txt" },
+  ])("rejects malformed or mixed log source fields: %j", (logging) => {
+    expect(isEffectiveLoggingDto(logging)).toBe(false);
+    expect(isSessionConfigDto({ ...backendReport.sessions[0], logging })).toBe(false);
   });
 
   it("rejects sessions with wrong shapes", () => {
@@ -171,6 +213,79 @@ describe("config DTO guards", () => {
     expect(isConfigReportDto({ ...backendReport, fileStatus: "loaded", configPath: 42 })).toBe(
       false,
     );
+  });
+});
+
+describe("launch configuration boundary", () => {
+  const launch = {
+    behavior: "launcher",
+    target: {
+      program: "D:/app/pythonw.exe",
+      args: ["server.py", "--name", "two words", ""],
+      pidFile: "D:/app/future.pid",
+    },
+    waitSeconds: 30,
+  };
+
+  it("accepts legacy omission, explicit persistent behavior and complete service identity", () => {
+    expect(isSessionConfigDto(backendReport.sessions[0])).toBe(true);
+    expect(isLaunchConfigDto({ behavior: "persistent", waitSeconds: 30 })).toBe(true);
+    expect(isLaunchConfigDto(launch)).toBe(true);
+    expect(isLaunchConfigDto({ ...launch, target: { program: "worker.exe", args: [] } })).toBe(
+      true,
+    );
+    for (const waitSeconds of [1, 600]) {
+      expect(
+        isSessionConfigDto({
+          ...backendReport.sessions[0],
+          launch: { ...launch, waitSeconds },
+        }),
+      ).toBe(true);
+    }
+  });
+
+  it("keeps launcher tracking and independent viewers on service sessions", () => {
+    const terminal = backendReport.sessions[2];
+    expect(isSessionConfigDto({ ...terminal, launch })).toBe(false);
+    expect(
+      isSessionConfigDto({
+        ...terminal,
+        logging: { mode: "off", source: "command", command: "tail.exe" },
+      }),
+    ).toBe(false);
+    expect(
+      isSessionConfigDto({
+        ...backendReport.sessions[0],
+        launch,
+        logging: { mode: "off", source: "command", command: "tail.exe" },
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    null,
+    [],
+    { ...launch, behavior: "unknown" },
+    { ...launch, waitSeconds: undefined },
+    { ...launch, waitSeconds: "30" },
+    { ...launch, waitSeconds: 0 },
+    { ...launch, waitSeconds: 601 },
+    { ...launch, waitSeconds: 1.5 },
+    { ...launch, waitSeconds: Number.NaN },
+    { ...launch, waitSeconds: Number.POSITIVE_INFINITY },
+    { ...launch, target: undefined },
+    { ...launch, target: null },
+    { ...launch, target: { program: " ", args: [] } },
+    { ...launch, target: { program: "worker.exe" } },
+    { ...launch, target: { program: "worker.exe", args: "--port 8080" } },
+    { ...launch, target: { program: "worker.exe", args: [8080] } },
+    { ...launch, target: { ...launch.target, pidFile: 42 } },
+    { ...launch, target: { ...launch.target, pidFile: " " } },
+    { behavior: "persistent", waitSeconds: 30, target: launch.target },
+    { behavior: "persistent", waitSeconds: 60 },
+  ])("rejects invalid launch contracts: %j", (invalid) => {
+    expect(isLaunchConfigDto(invalid)).toBe(false);
+    expect(isSessionConfigDto({ ...backendReport.sessions[0], launch: invalid })).toBe(false);
   });
 });
 

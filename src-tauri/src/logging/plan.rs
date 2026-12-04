@@ -65,7 +65,7 @@ pub enum LogState {
 pub fn policy_state(source: LogSource, mode: EffectiveLogMode) -> LogState {
     match source {
         // Nothing to persist, whatever the mode says.
-        LogSource::None => LogState::Off,
+        LogSource::None | LogSource::Command => LogState::Off,
         LogSource::External => LogState::External,
         LogSource::Captured => match mode {
             EffectiveLogMode::Off => LogState::Off,
@@ -157,7 +157,9 @@ impl LogPlan {
     /// problem, and is reported as one.
     pub fn resolve(effective: &EffectiveLogging, run_log_file: Option<PathBuf>) -> Self {
         match effective.source {
-            LogSource::None => LogPlan::new(Persistence::Off),
+            // Auxiliary viewers have their own bounded memory buffer and no
+            // file policy. The service still reports its configured source.
+            LogSource::None | LogSource::Command => LogPlan::new(Persistence::Off),
             LogSource::External => match &effective.external_path {
                 Some(path) => LogPlan::new(Persistence::External {
                     path: PathBuf::from(path),
@@ -254,6 +256,8 @@ mod tests {
             mode,
             source,
             external_path: None,
+            command: None,
+            cwd: None,
         }
     }
 
@@ -316,6 +320,21 @@ mod tests {
         assert!(
             plan.persistence.captures_output(),
             "the in-memory buffer is kept even when nothing is persisted"
+        );
+    }
+
+    #[test]
+    fn command_viewers_do_not_create_a_service_log_file() {
+        let mut effective = logging(EffectiveLogMode::Off, LogSource::Command);
+        effective.command = Some("viewer --follow".to_owned());
+        let plan = LogPlan::resolve(&effective, run_file());
+        assert_eq!(plan.persistence, Persistence::Off);
+        assert!(plan.problem.is_none());
+        assert!(plan.persistence.hub_log_path().is_none());
+        assert_eq!(effective.source, LogSource::Command);
+        assert_eq!(
+            policy_state(effective.source, effective.mode),
+            LogState::Off
         );
     }
 
@@ -406,7 +425,12 @@ mod tests {
             EffectiveLogMode::OnError,
             EffectiveLogMode::Manual,
         ];
-        let sources = [LogSource::None, LogSource::Captured, LogSource::External];
+        let sources = [
+            LogSource::None,
+            LogSource::Captured,
+            LogSource::External,
+            LogSource::Command,
+        ];
 
         for source in sources {
             for mode in modes {

@@ -125,6 +125,7 @@ pub fn run() {
         // (spec §3, "UI does not own process truth" — nor does startup).
         .setup(move |app| {
             let (core, config_state, ui_preferences) = app::bootstrap(app.handle().clone());
+            app.manage(app::log_viewer::LogViewerState::new(core.clone())?);
             app.manage(core);
             app.manage(ui_preferences);
             // All configuration commands share the bootstrap path, latest
@@ -201,6 +202,9 @@ pub fn run() {
             ipc::logs::get_log_info,
             ipc::logs::get_run_history,
             ipc::logs::read_log_content,
+            ipc::logs::read_live_log,
+            ipc::logs::open_log_viewer,
+            ipc::logs::close_log_viewer,
             ipc::logs::save_run_log,
             ipc::logs::set_log_recording,
             ipc::logs::open_log_file,
@@ -212,6 +216,13 @@ pub fn run() {
             ipc::confirm_end::confirm_end_occupant,
             ipc::resources::session_resources,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Local Console Hub");
+        .build(tauri::generate_context!())
+        .expect("error while building Local Console Hub")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(viewers) = app.try_state::<app::log_viewer::LogViewerState>() {
+                    viewers.shutdown();
+                }
+            }
+        });
 }

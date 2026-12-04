@@ -85,6 +85,24 @@ describe("candidate guidance", () => {
     ).toEqual({});
   });
 
+  it("keeps the independent viewer policy when a candidate suggests a standalone window", () => {
+    const patch = candidatePatch(
+      foreground,
+      "window",
+      { ...current, policy: "cmd" },
+      new Set([
+        "policy",
+        "logging.command",
+        "logging.cwd",
+        "launch.behavior",
+        "launch.target.args",
+      ]),
+    );
+    expect(patch.display).toBe("window");
+    expect(patch).not.toHaveProperty("policy");
+    expect({ ...current, policy: "cmd", ...patch }.policy).toBe("cmd");
+  });
+
   it("treats every saved value as manual and keeps logging and lifecycle choices", () => {
     expect(
       candidatePatch(

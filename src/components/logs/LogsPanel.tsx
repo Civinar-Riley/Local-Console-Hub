@@ -1,5 +1,14 @@
 import { useState } from "react";
-import { CirclePlay, CircleStop, Copy, FolderOpen, Save, ScrollText, Search, Trash2 } from "lucide-react";
+import {
+  CirclePlay,
+  CircleStop,
+  Copy,
+  FolderOpen,
+  Save,
+  ScrollText,
+  Search,
+  Trash2,
+} from "lucide-react";
 import LogContentViewer from "./LogContentViewer";
 import { logSourceLabel, loggingHeadline, runOutcomeBadge } from "../../state/derivations";
 import {
@@ -53,14 +62,42 @@ export interface LogsPanelProps {
  * and the rows read their file actions from `fileActions` (D-022): a file that
  * is gone loses 打开日志 and 复制路径 in both places, and keeps 打开目录 in both.
  */
-export default function LogsPanel({ session, onNotice, active = true, highlightRules }: LogsPanelProps) {
+export default function LogsPanel({
+  session,
+  onNotice,
+  active = true,
+  highlightRules,
+}: LogsPanelProps) {
   const logs = useSessionLogs(session, onNotice, active);
   const { status, provenance, actions, cleanup, logActionBusy } = logs;
   const availability = logActionAvailability(status, session.runtime.status);
   const current = currentLogFile(status);
   const currentActions = fileActions(current);
   const ordered = runsNewestFirst(logs.runs);
-  const [viewing, setViewing] = useState<{ runId?: string; label: string; current: boolean } | null>(null);
+  const liveSource =
+    session.runtime.logging.source === "command"
+      ? "command"
+      : session.runtime.logging.source === "external"
+        ? "file"
+        : undefined;
+  const commandOwnerAvailable =
+    (session.runtime.external
+      ? isPresent(session.runtime.pid)
+      : isPresent(session.runtime.runId) && session.runtime.runId !== "") &&
+    (session.runtime.status === "starting" ||
+      session.runtime.status === "running" ||
+      (session.runtime.status === "error" &&
+        (isPresent(session.runtime.launch) || isPresent(session.runtime.pid)))) &&
+    session.runtime.launch?.serviceState !== "exited";
+  const canViewCurrent =
+    provenance === "live" &&
+    (liveSource === "file" ||
+      (liveSource === "command" ? commandOwnerAvailable : currentActions.open));
+  const [viewing, setViewing] = useState<{
+    runId?: string;
+    label: string;
+    current: boolean;
+  } | null>(null);
 
   return (
     <div className={`logs-panel${viewing ? " logs-panel--reading" : ""}`}>
@@ -119,11 +156,16 @@ export default function LogsPanel({ session, onNotice, active = true, highlightR
           <button
             type="button"
             className="btn btn--secondary btn--sm"
-            disabled={!currentActions.open || provenance !== "live"}
-            onClick={() => setViewing({ label: "当前日志", current: true })}
+            disabled={!canViewCurrent}
+            onClick={() =>
+              setViewing({
+                label: liveSource === "command" ? "独立日志命令" : "当前日志",
+                current: true,
+              })
+            }
           >
             <Search size={14} />
-            查看与搜索
+            {liveSource === "command" ? "打开日志查看" : "查看与搜索"}
           </button>
           <button
             type="button"
@@ -189,11 +231,15 @@ export default function LogsPanel({ session, onNotice, active = true, highlightR
 
       {viewing && (
         <LogContentViewer
-          key={`${session.config.id}:${viewing.current ? session.runtime.runId ?? "current" : viewing.runId}`}
+          key={`${session.config.id}:${
+            viewing.current ? (liveSource ?? session.runtime.runId ?? "current") : viewing.runId
+          }`}
           sessionId={session.config.id}
           runId={viewing.runId}
           label={viewing.label}
           active={active && viewing.current}
+          liveSource={viewing.current ? liveSource : undefined}
+          onNotice={onNotice}
           highlightRules={highlightRules}
           onClose={() => setViewing(null)}
         />
@@ -247,9 +293,11 @@ export default function LogsPanel({ session, onNotice, active = true, highlightR
         <ul className="logs-panel__runs">
           {ordered.length === 0 ? (
             <li className="logs-panel__runs-empty">
-              {status.source === "none" || status.mode === "off"
-                ? "该会话不写磁盘日志（仅内存缓冲），因此没有伪造的空记录。"
-                : "还没有运行记录。"}
+              {status.source === "command"
+                ? "日志查看命令单独运行，输出只保留在内存；这里列出服务的运行历史。"
+                : status.source === "none" || status.mode === "off"
+                  ? "该会话不写磁盘日志（仅内存缓冲），因此没有伪造的空记录。"
+                  : "还没有运行记录。"}
             </li>
           ) : (
             ordered.map((run) => (
@@ -257,7 +305,11 @@ export default function LogsPanel({ session, onNotice, active = true, highlightR
                 key={run.runId}
                 run={run}
                 onOpen={actions.openFile}
-                onView={provenance === "live" ? (runId) => setViewing({ runId, label: `run-${runId}`, current: false }) : undefined}
+                onView={
+                  provenance === "live"
+                    ? (runId) => setViewing({ runId, label: `run-${runId}`, current: false })
+                    : undefined
+                }
                 onFolder={actions.openFolder}
                 onCopy={actions.copyPath}
               />

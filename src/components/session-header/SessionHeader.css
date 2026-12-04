@@ -222,6 +222,17 @@
   color: var(--muted-fg);
 }
 
+.session-header__service-members dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.session-header__service-member {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .session-header__meta {
   display: flex;
   flex-wrap: wrap;
@@ -253,9 +264,11 @@
   max-width: 32rem;
 }
 
-.session-header__remove {
+.session-header__remove,
+.session-header__force-stop {
   color: var(--destructive-bright);
 }
-.session-header__remove:hover:not(:disabled) {
+.session-header__remove:hover:not(:disabled),
+.session-header__force-stop:hover:not(:disabled) {
   background: rgba(184, 92, 92, 0.12);
 }

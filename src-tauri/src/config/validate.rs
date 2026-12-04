@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 use super::model::{
-    DisplayMode, EffectiveLogMode, EffectiveLogging, LifecycleOwner, LogMode, LogSource,
-    LoggingConfig, RawSessionConfig, SessionConfig, SessionType,
+    default_launch_wait_seconds, DisplayMode, EffectiveLogMode, EffectiveLogging, LaunchBehavior,
+    LaunchConfig, LifecycleOwner, LogMode, LogSource, LoggingConfig, RawLaunchConfig,
+    RawSessionConfig, SessionConfig, SessionType,
 };
 use super::paths::is_filesystem_safe_component;
 
@@ -127,6 +128,7 @@ pub fn validate_entry(
 
     let display = raw.display.unwrap_or_default();
     let lifecycle = resolve_lifecycle(index, id, display, raw.lifecycle)?;
+    let launch = resolve_launch(index, id, raw.launch.as_ref())?;
     let logging = resolve_logging(index, id, session_type, display, raw.logging.as_ref())?;
 
     match session_type {
@@ -148,6 +150,7 @@ pub fn validate_entry(
             initial_command: None,
             display,
             lifecycle,
+            launch,
             logging,
         }),
         // A terminal is hosted by the Hub's own console, so it has no display
@@ -167,9 +170,88 @@ pub fn validate_entry(
             initial_command: trimmed(&raw.initial_command, "initial_command")?,
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
+            launch: None,
             logging,
         }),
     }
+}
+
+/// Resolve launcher settings without probing programs or PID files: both are
+/// matched when the service starts, and a PID file may not exist until then.
+fn resolve_launch(
+    index: usize,
+    id: &str,
+    launch: Option<&RawLaunchConfig>,
+) -> Result<Option<LaunchConfig>, SessionConfigError> {
+    let Some(raw) = launch else {
+        return Ok(None);
+    };
+    let behavior = raw.behavior.unwrap_or(LaunchBehavior::Persistent);
+    if behavior == LaunchBehavior::Persistent {
+        for (field, present) in [
+            ("launch.target", raw.target.is_some()),
+            ("launch.wait_seconds", raw.wait_seconds.is_some()),
+        ] {
+            if present {
+                return Err(SessionConfigError::field(
+                    index,
+                    id,
+                    field,
+                    format!(
+                        "`{field}` only applies to `launch.behavior: launcher` — remove it for a \
+                         persistent entry, or select launcher to track a separate service"
+                    ),
+                ));
+            }
+        }
+    } else {
+        let target = raw.target.as_ref().ok_or_else(|| {
+            SessionConfigError::field(
+                index,
+                id,
+                "launch.target.program",
+                "`launch.behavior: launcher` requires `launch.target.program` identifying the \
+                 actual service so a log viewer or a shell waiting at pause is not counted as \
+                 the service — use an absolute path, a path relative to cwd, or a program on PATH",
+            )
+        })?;
+        if target.program.trim().is_empty() {
+            return Err(SessionConfigError::field(
+                index,
+                id,
+                "launch.target.program",
+                "`launch.target.program` is empty — identify the actual service program, not its \
+                 log viewer or a shell waiting at pause",
+            ));
+        }
+        if target
+            .pid_file
+            .as_ref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err(SessionConfigError::field(
+                index,
+                id,
+                "launch.target.pid_file",
+                "`launch.target.pid_file` is empty — remove it or set a literal absolute path or \
+                 a path relative to cwd; the file may be created after startup",
+            ));
+        }
+    }
+    let wait_seconds = raw.wait_seconds.unwrap_or_else(default_launch_wait_seconds);
+    if !(1..=600).contains(&wait_seconds) {
+        return Err(SessionConfigError::field(
+            index,
+            id,
+            "launch.wait_seconds",
+            "`launch.wait_seconds` must be between 1 and 600 seconds (default: 30)",
+        ));
+    }
+    Ok(Some(LaunchConfig {
+        behavior,
+        target: raw.target.clone(),
+        wait_seconds,
+    }))
 }
 
 /// Settle who ends an entry's run (#66, spec #59 decisions 8 and 12).
@@ -231,6 +313,7 @@ fn reject_cross_type_fields(
                 // typing into, so there is no other window to keep.
                 ("display", raw.display.is_some()),
                 ("lifecycle", raw.lifecycle.is_some()),
+                ("launch", raw.launch.is_some()),
             ],
             "service",
         ),
@@ -350,6 +433,19 @@ fn resolve_logging(
     logging: Option<&LoggingConfig>,
 ) -> Result<EffectiveLogging, SessionConfigError> {
     let raw = logging.cloned().unwrap_or_default();
+    for (field, present) in [
+        ("logging.command", raw.command.is_some()),
+        ("logging.cwd", raw.cwd.is_some()),
+    ] {
+        if present && raw.source != Some(LogSource::Command) {
+            return Err(SessionConfigError::field(
+                index,
+                id,
+                field,
+                format!("`{field}` is only valid together with `source: command`"),
+            ));
+        }
+    }
     // Whether this entry keeps its own console, which is what makes Hub-side
     // capture impossible rather than merely unusual.
     let owns_console = display.is_window();
@@ -380,11 +476,15 @@ fn resolve_logging(
         mode: EffectiveLogMode::Off,
         source: LogSource::None,
         external_path: None,
+        command: None,
+        cwd: None,
     };
     let service_default = || EffectiveLogging {
         mode: EffectiveLogMode::OnError,
         source: LogSource::Captured,
         external_path: None,
+        command: None,
+        cwd: None,
     };
 
     // Defaults (`mode` unspecified) behave exactly like `auto` so the
@@ -402,12 +502,66 @@ fn resolve_logging(
         if raw.source == Some(LogSource::Captured) {
             return Err(owns_its_console(index, id));
         }
-        if mode == LogMode::Auto && raw.source != Some(LogSource::External) {
+        if mode == LogMode::Auto
+            && !matches!(raw.source, Some(LogSource::External | LogSource::Command))
+        {
             return Ok(off_none());
         }
     }
 
     let effective = match (raw.source, mode) {
+        (Some(LogSource::Command), mode) => {
+            if session_type != SessionType::Service {
+                return Err(SessionConfigError::field(
+                    index,
+                    id,
+                    "logging.source",
+                    "`source: command` only applies to `type: service` sessions",
+                ));
+            }
+            if !matches!(mode, LogMode::Off | LogMode::Auto) {
+                return Err(SessionConfigError::field(
+                    index,
+                    id,
+                    "logging.mode",
+                    "`source: command` currently supports only `mode: off` (or `auto`, which \
+                     resolves to off): the auxiliary viewer buffers output without writing \
+                     another log file — always, manual and on_error are not supported",
+                ));
+            }
+            let command = raw
+                .command
+                .as_ref()
+                .filter(|command| !command.trim().is_empty())
+                .ok_or_else(|| {
+                    SessionConfigError::field(
+                    index,
+                    id,
+                    "logging.command",
+                    "`source: command` requires a non-empty `logging.command` that only views logs",
+                )
+                })?;
+            if let Some(cwd) = &raw.cwd {
+                if cwd.trim().is_empty() || !Path::new(cwd).is_dir() {
+                    return Err(SessionConfigError::field(
+                        index,
+                        id,
+                        "logging.cwd",
+                        format!(
+                            "log viewer working directory `{cwd}` does not exist or is not a \
+                                 directory — omit it to inherit the session cwd"
+                        ),
+                    ));
+                }
+            }
+            EffectiveLogging {
+                mode: EffectiveLogMode::Off,
+                source: LogSource::Command,
+                external_path: None,
+                command: Some(command.clone()),
+                cwd: raw.cwd.clone(),
+            }
+        }
         // External: the application owns the log; the Hub only links it.
         (Some(LogSource::External), LogMode::Always | LogMode::Auto) => {
             let path = external_path.clone().ok_or_else(|| {
@@ -423,6 +577,8 @@ fn resolve_logging(
                 mode: EffectiveLogMode::Always,
                 source: LogSource::External,
                 external_path: Some(path),
+                command: None,
+                cwd: None,
             }
         }
         (Some(LogSource::External), LogMode::Off) => {
@@ -475,6 +631,8 @@ fn resolve_logging(
             mode: effective_mode(mode),
             source: LogSource::Captured,
             external_path: None,
+            command: None,
+            cwd: None,
         },
         // Explicit none, or no source at all with `mode: off`: no
         // persistence either way.

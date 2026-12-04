@@ -14,6 +14,7 @@ import type {
   EffectiveLoggingDto,
   FormErrorDto,
   FormSaveOutcome,
+  LaunchBehaviorValue,
   NewApplicationFormDto,
   SessionConfigDto,
 } from "../../types/config";
@@ -64,9 +65,8 @@ export interface AddApplicationDialogProps {
 /**
  * The config-layer field names this form has an input for.
  *
- * The backend's refusals name the *config* field (`close_impact`, not
- * `closeImpact`), which is what lets the two sides share one vocabulary
- * without the form re-mapping anything.
+ * The backend names config fields in snake_case while the DTO uses camelCase;
+ * aliases below place both spellings on the same visible input.
  */
 const RENDERED_FIELDS: ReadonlySet<string> = new Set([
   "name",
@@ -79,7 +79,20 @@ const RENDERED_FIELDS: ReadonlySet<string> = new Set([
   "lifecycle",
   "logging.path",
   "logging.source",
+  "logging.command",
+  "logging.cwd",
+  "launch.behavior",
+  "launch.target.program",
+  "launch.target.args",
+  "launch.target.pidFile",
+  "launch.waitSeconds",
 ]);
+
+const FIELD_ALIASES: Readonly<Record<string, string>> = {
+  closeImpact: "close_impact",
+  "launch.target.pid_file": "launch.target.pidFile",
+  "launch.wait_seconds": "launch.waitSeconds",
+};
 
 /**
  * Where a refusal belongs, or `null` for "in the banner".
@@ -90,10 +103,20 @@ const RENDERED_FIELDS: ReadonlySet<string> = new Set([
  * to go. Both fall through to the banner rather than disappearing, which is
  * the failure mode worth designing out (story 31: 保存失败有明确反馈).
  */
-export function errorPlacement(error: FormErrorDto | null, policy: string): string | null {
-  const field = error?.field;
-  if (field === undefined || !RENDERED_FIELDS.has(field)) return null;
+export function errorPlacement(
+  error: FormErrorDto | null,
+  policy: string,
+  behavior: LaunchBehaviorValue = "persistent",
+  display: DisplayModeValue = "window",
+): string | null {
+  if (error?.field === undefined) return null;
+  const field = FIELD_ALIASES[error.field] ?? error.field;
+  if (!RENDERED_FIELDS.has(field)) return null;
   if (field === "logging.path" && policy !== "external") return null;
+  if ((field === "logging.command" || field === "logging.cwd") && policy !== "cmd") return null;
+  if (field.startsWith("launch.") && field !== "launch.behavior" && behavior !== "launcher")
+    return null;
+  if (field === "lifecycle" && display !== "window") return null;
   return field;
 }
 
@@ -103,27 +126,26 @@ export function errorPlacement(error: FormErrorDto | null, policy: string): stri
  * A standalone-window application keeps its own console, so the config layer
  * refuses `source: captured` for it (spec #59 decision 16) — and offering a
  * policy the save would reject is the "按下去不工作" option decision 8 rules
- * out. What remains is the two that mean something for such an entry: record
- * nothing, or link the log the application writes itself.
+ * out. A standalone entry can leave logging off, follow an application-owned
+ * file, or run a separate viewer command; none requires capturing its console.
  */
 export function logPoliciesFor(
   display: DisplayModeValue,
 ): ReadonlyArray<{ value: string; label: string; hint: string }> {
   if (display === "internal") return LOG_POLICIES;
-  return LOG_POLICIES.filter(
-    (option) => option.value === "" || option.value === "off" || option.value === "external",
-  ).map((option) =>
-    // The unspecified policy's label names the default it falls back to, and
-    // that default is the *other* one for this mode: a standalone entry
-    // captures nothing (spec #59 decision 16), so leaving the box alone must
-    // not read as "出错时记录".
-    option.value === ""
-      ? {
-          ...option,
-          label: "未指定（独立窗口：不捕获输出）",
-          hint: "不写 `logging:` 块：应用自己的控制台不经过 Hub",
-        }
-      : option,
+  return LOG_POLICIES.filter((option) => ["", "off", "external", "cmd"].includes(option.value)).map(
+    (option) =>
+      // The unspecified policy's label names the default it falls back to, and
+      // that default is the *other* one for this mode: a standalone entry
+      // captures nothing (spec #59 decision 16), so leaving the box alone must
+      // not read as "出错时记录".
+      option.value === ""
+        ? {
+            ...option,
+            label: "未指定（独立窗口：不捕获输出）",
+            hint: "不写 `logging:` 块：应用自己的控制台不经过 Hub",
+          }
+        : option,
   );
 }
 
@@ -141,7 +163,16 @@ const LOG_POLICIES: ReadonlyArray<{ value: string; label: string; hint: string }
   { value: "on_error", label: "出错时记录", hint: "运行失败时写一份 Hub 日志" },
   { value: "always", label: "始终记录", hint: "运行期间持续写入 Hub 日志" },
   { value: "manual", label: "仅手动记录", hint: "只有手动保存时才写日志" },
-  { value: "external", label: "关联应用自有日志", hint: "Hub 只指向应用自己写的日志文件" },
+  {
+    value: "external",
+    label: "关联应用自有日志",
+    hint: "在 Hub 跟随应用自己的日志文件；不改写文件，允许启动后才创建",
+  },
+  {
+    value: "cmd",
+    label: "独立日志命令（仅查看，不写磁盘）",
+    hint: "按需运行只负责查看日志的命令；关闭或重开日志查看不会启动或停止服务。",
+  },
 ];
 
 /**
@@ -181,6 +212,8 @@ export function displayHint(display: DisplayModeValue, advice: DisplayAdviceDto 
 export function loggingFor(
   policy: string,
   path: string,
+  logCommand = "",
+  logCwd = "",
 ): NewApplicationFormDto["logging"] | undefined {
   switch (policy) {
     case "off":
@@ -193,6 +226,13 @@ export function loggingFor(
       return { mode: "manual", source: "captured" };
     case "external":
       return { mode: "always", source: "external", path: path.trim() };
+    case "cmd":
+      return {
+        mode: "off",
+        source: "command",
+        command: logCommand,
+        ...(logCwd.trim() === "" ? {} : { cwd: logCwd }),
+      };
     default:
       return undefined;
   }
@@ -232,12 +272,12 @@ export function urlParts(url: string | undefined): { protocol: string; address: 
  * The policy select's value for an entry's effective logging.
  *
  * The block on the snapshot is *effective* — `auto` is already resolved — so
- * every value maps back to the one policy that produces it. `external` wins
- * over `mode`, because the form's external option is the one that carries a
- * path and is the only way an entry can have one.
+ * every value maps back to the policy that produces it. External and command
+ * sources win over mode: each owns fields the other policies cannot carry.
  */
 export function policyForLogging(logging: EffectiveLoggingDto): string {
   if (logging.source === "external") return "external";
+  if (logging.source === "command") return "cmd";
   if (logging.mode === "off") return "off";
   if (logging.mode === "manual") return "manual";
   return logging.mode === "always" ? "always" : "on_error";
@@ -288,6 +328,13 @@ export default function AddApplicationDialog({
   const [port, setPort] = useState(initial?.port === undefined ? "" : String(initial.port));
   const [url, setUrl] = useState(initialUrl.address);
   const [protocol, setProtocol] = useState(initialUrl.protocol);
+  const [launchBehavior, setLaunchBehavior] = useState<LaunchBehaviorValue>(
+    initial?.launch?.behavior ?? "persistent",
+  );
+  const [targetProgram, setTargetProgram] = useState(initial?.launch?.target?.program ?? "");
+  const [targetArgs, setTargetArgs] = useState(initial?.launch?.target?.args.join("\n") ?? "");
+  const [targetPidFile, setTargetPidFile] = useState(initial?.launch?.target?.pidFile ?? "");
+  const [waitSeconds, setWaitSeconds] = useState(String(initial?.launch?.waitSeconds ?? 30));
   const [scan, setScan] = useState<DirectoryScan | null>(null);
   const [goal, setGoal] = useState<CandidateGoal>("managed");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -312,7 +359,24 @@ export default function AddApplicationDialog({
   const dirty = useRef(
     new Set<string>(
       editing
-        ? ["name", "command", "cwd", "port", "url", "log", "policy", "display", "lifecycle"]
+        ? [
+            "name",
+            "command",
+            "cwd",
+            "port",
+            "url",
+            "log",
+            "policy",
+            "display",
+            "lifecycle",
+            "launch.behavior",
+            "launch.target.program",
+            "launch.target.args",
+            "launch.target.pidFile",
+            "launch.waitSeconds",
+            "logging.command",
+            "logging.cwd",
+          ]
         : [],
     ),
   );
@@ -330,6 +394,8 @@ export default function AddApplicationDialog({
   const [logPath, setLogPath] = useState(
     initial?.logging.source === "external" ? (initial.logging.externalPath ?? "") : "",
   );
+  const [logCommand, setLogCommand] = useState(initial?.logging.command ?? "");
+  const [logCwd, setLogCwd] = useState(initial?.logging.cwd ?? "");
   const [display, setDisplay] = useState<DisplayModeValue>(initial?.display ?? "internal");
   const [manageLifecycle, setManageLifecycle] = useState(
     initial?.display === "window" && initial.lifecycle === "managed",
@@ -415,7 +481,7 @@ export default function AddApplicationDialog({
         : null,
     );
     setCandidateNotice(
-      "已将未手动修改的建议填入表单。手动值均已保留；请核对命令、目录、端口、显示、生命周期和日志来源后保存。保存不会启动应用，成功后可在会话页点击“启动”。",
+      "已将未手动修改的建议填入表单。手动值均已保留；请核对命令、目录、启动行为、实际服务、健康检查、显示、生命周期和日志来源后保存。保存不会启动应用，成功后可在会话页点击“启动”。",
     );
   };
 
@@ -586,7 +652,41 @@ export default function AddApplicationDialog({
       }
       form.port = value;
     }
-    const logging = loggingFor(policy, logPath);
+    if (launchBehavior === "launcher") {
+      if (targetProgram.trim() === "") {
+        setError({ field: "launch.target.program", message: "请填写要跟踪的实际服务程序。" });
+        return;
+      }
+      const wait = Number(waitSeconds);
+      if (!Number.isInteger(wait) || wait < 1 || wait > 600) {
+        setError({ field: "launch.waitSeconds", message: "等待时长必须是 1-600 之间的整数秒。" });
+        return;
+      }
+      // Preserve existing arguments exactly when their textarea was left alone,
+      // including empty arguments that cannot be added through a blank line.
+      const savedArgs = initial?.launch?.target?.args;
+      const args =
+        savedArgs !== undefined && targetArgs === savedArgs.join("\n")
+          ? [...savedArgs]
+          : targetArgs.split(/\r?\n/).filter((arg) => arg !== "");
+      form.launch = {
+        behavior: "launcher",
+        target: {
+          program: targetProgram,
+          args,
+          ...(targetPidFile.trim() === "" ? {} : { pidFile: targetPidFile }),
+        },
+        waitSeconds: wait,
+      };
+    } else if (initial?.launch?.behavior === "persistent") {
+      // An explicit saved block belongs to the user; new defaults stay omitted.
+      form.launch = initial.launch;
+    }
+    if (policy === "cmd" && logCommand.trim() === "") {
+      setError({ field: "logging.command", message: "请填写只负责查看日志的命令。" });
+      return;
+    }
+    const logging = loggingFor(policy, logPath, logCommand, logCwd);
     if (logging !== undefined) form.logging = logging;
     // Only what the user chose is written (#66): leaving the mode alone means
     // the file says nothing about it, exactly as every entry written before
@@ -606,7 +706,7 @@ export default function AddApplicationDialog({
     }
   };
 
-  const placedField = errorPlacement(error, policy);
+  const placedField = errorPlacement(error, policy, launchBehavior, display);
   /** The advice, only while it is still about the command on screen. */
   const shownAdvice =
     scan === null && advisedFor?.command === command.trim() && advisedFor.cwd === cwd.trim()
@@ -754,6 +854,126 @@ export default function AddApplicationDialog({
             </p>
           )}
 
+          <label className="dialog__field" htmlFor="application-launch-behavior">
+            <span className="dialog__label">启动后入口会一直运行还是退出</span>
+            <select
+              id="application-launch-behavior"
+              className="dialog__input"
+              value={launchBehavior}
+              aria-describedby="application-launch-help"
+              aria-invalid={Boolean(errorFor("launch.behavior"))}
+              onChange={(event) => {
+                dirty.current.add("launch.behavior");
+                setLaunchBehavior(event.target.value as LaunchBehaviorValue);
+              }}
+            >
+              <option value="persistent">一直运行（持续入口）</option>
+              <option value="launcher">启动后退出（启动器）</option>
+            </select>
+            <span id="application-launch-help" className="dialog__hint">
+              {launchBehavior === "launcher"
+                ? "Hub 会跟踪目标实际服务；启动入口结束、日志查看器退出不代表服务结束。显示方式与由谁管理启停仍单独设置。"
+                : "沿用入口持续运行的方式；入口结束时按原有规则收尾。"}
+            </span>
+            {errorFor("launch.behavior") && (
+              <span className="dialog__field-error">{errorFor("launch.behavior")}</span>
+            )}
+          </label>
+
+          {launchBehavior === "launcher" && (
+            <>
+              <label className="dialog__field" htmlFor="application-target-program">
+                <span className="dialog__label">
+                  实际服务程序 <span className="dialog__required">必填</span>
+                </span>
+                <input
+                  id="application-target-program"
+                  className="dialog__input dialog__input--mono"
+                  value={targetProgram}
+                  aria-describedby="application-target-help"
+                  aria-invalid={Boolean(errorFor("launch.target.program"))}
+                  onChange={(event) => {
+                    dirty.current.add("launch.target.program");
+                    setTargetProgram(event.target.value);
+                  }}
+                  placeholder="D:\Tools\App\pythonw.exe"
+                />
+                <span id="application-target-help" className="dialog__hint">
+                  程序与下面的参数用于区分实际服务、日志查看器或等待外壳。这里填写服务程序，不是启动脚本。
+                </span>
+                {errorFor("launch.target.program") && (
+                  <span className="dialog__field-error">{errorFor("launch.target.program")}</span>
+                )}
+              </label>
+              <label className="dialog__field" htmlFor="application-target-args">
+                <span className="dialog__label">实际服务参数（每行一个）</span>
+                <textarea
+                  id="application-target-args"
+                  className="dialog__input dialog__input--mono"
+                  style={{ height: "auto", padding: "6px 8px", resize: "vertical" }}
+                  rows={3}
+                  value={targetArgs}
+                  spellCheck={false}
+                  aria-describedby="application-target-args-help"
+                  aria-invalid={Boolean(errorFor("launch.target.args"))}
+                  onChange={(event) => {
+                    dirty.current.add("launch.target.args");
+                    setTargetArgs(event.target.value);
+                  }}
+                  placeholder={"server.py\n--port\n8080"}
+                />
+                <span id="application-target-args-help" className="dialog__hint">
+                  一行就是一个参数，空格与引号按原样保留，无需额外加引号。新增空行会忽略，不支持用空行添加空参数；已有参数未修改时原样保留。
+                </span>
+                {errorFor("launch.target.args") && (
+                  <span className="dialog__field-error">{errorFor("launch.target.args")}</span>
+                )}
+              </label>
+              <label className="dialog__field" htmlFor="application-target-pid-file">
+                <span className="dialog__label">PID 文件（可选）</span>
+                <input
+                  id="application-target-pid-file"
+                  className="dialog__input dialog__input--mono"
+                  value={targetPidFile}
+                  aria-describedby="application-target-pid-help"
+                  aria-invalid={Boolean(errorFor("launch.target.pidFile"))}
+                  onChange={(event) => {
+                    dirty.current.add("launch.target.pidFile");
+                    setTargetPidFile(event.target.value);
+                  }}
+                  placeholder="D:\Tools\App\service.pid"
+                />
+                <span id="application-target-pid-help" className="dialog__hint">
+                  文件提供实际服务的进程号，用于关联原进程树之外启动的服务；后端会核对程序与进程身份。按字面路径填写，允许启动后才生成。
+                </span>
+                {errorFor("launch.target.pidFile") && (
+                  <span className="dialog__field-error">{errorFor("launch.target.pidFile")}</span>
+                )}
+              </label>
+              <label className="dialog__field" htmlFor="application-launch-wait">
+                <span className="dialog__label">等待实际服务出现（秒）</span>
+                <input
+                  id="application-launch-wait"
+                  className="dialog__input dialog__input--mono"
+                  inputMode="numeric"
+                  value={waitSeconds}
+                  aria-describedby="application-launch-wait-help"
+                  aria-invalid={Boolean(errorFor("launch.waitSeconds"))}
+                  onChange={(event) => {
+                    dirty.current.add("launch.waitSeconds");
+                    setWaitSeconds(event.target.value);
+                  }}
+                />
+                <span id="application-launch-wait-help" className="dialog__hint">
+                  1-600 秒，默认 30 秒。等待服务进程出现；端口和网页健康检查仍按下面的设置进行。
+                </span>
+                {errorFor("launch.waitSeconds") && (
+                  <span className="dialog__field-error">{errorFor("launch.waitSeconds")}</span>
+                )}
+              </label>
+            </>
+          )}
+
           <div className="dialog__row">
             <label className="dialog__field">
               <span className="dialog__label">端口</span>
@@ -831,9 +1051,10 @@ export default function AddApplicationDialog({
             )}
           </label>
 
-          <label className="dialog__field">
+          <label className="dialog__field" htmlFor="application-log-policy">
             <span className="dialog__label">日志策略</span>
             <select
+              id="application-log-policy"
               className="dialog__input"
               value={policy}
               onChange={(event) => {
@@ -880,6 +1101,59 @@ export default function AddApplicationDialog({
                 <span className="dialog__field-error">{errorFor("logging.path")}</span>
               )}
             </label>
+          )}
+
+          {policy === "cmd" && (
+            <>
+              <label className="dialog__field" htmlFor="application-log-command">
+                <span className="dialog__label">
+                  独立日志命令 <span className="dialog__required">必填</span>
+                </span>
+                <input
+                  id="application-log-command"
+                  className="dialog__input dialog__input--mono"
+                  value={logCommand}
+                  spellCheck={false}
+                  aria-describedby="application-log-command-help"
+                  aria-invalid={Boolean(errorFor("logging.command"))}
+                  onChange={(event) => {
+                    dirty.current.add("policy");
+                    dirty.current.add("logging.command");
+                    setLogCommand(event.target.value);
+                  }}
+                  placeholder="python console_tail.py"
+                />
+                <span id="application-log-command-help" className="dialog__hint">
+                  只填写查看已有服务日志的命令。Hub
+                  接收它的文字输出，不写入磁盘；保存表单不会执行命令。
+                </span>
+                {errorFor("logging.command") && (
+                  <span className="dialog__field-error">{errorFor("logging.command")}</span>
+                )}
+              </label>
+              <label className="dialog__field" htmlFor="application-log-cwd">
+                <span className="dialog__label">日志命令工作目录（可选）</span>
+                <input
+                  id="application-log-cwd"
+                  className="dialog__input dialog__input--mono"
+                  value={logCwd}
+                  aria-describedby="application-log-cwd-help"
+                  aria-invalid={Boolean(errorFor("logging.cwd"))}
+                  onChange={(event) => {
+                    dirty.current.add("policy");
+                    dirty.current.add("logging.cwd");
+                    setLogCwd(event.target.value);
+                  }}
+                  placeholder="留空则使用应用工作目录"
+                />
+                <span id="application-log-cwd-help" className="dialog__hint">
+                  留空时沿用上方的应用工作目录；填写后仅用于独立日志命令。
+                </span>
+                {errorFor("logging.cwd") && (
+                  <span className="dialog__field-error">{errorFor("logging.cwd")}</span>
+                )}
+              </label>
+            </>
           )}
 
           {/* The display choice (#66), with what the Hub could confirm about
