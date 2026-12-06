@@ -1162,6 +1162,7 @@ mod tests {
         let incoming = UiPreferences {
             schema_version: 1,
             rules: Vec::new(),
+            groups: None,
             sessions: BTreeMap::from([
                 ("new".to_owned(), overrides("incoming")),
                 ("unselected".to_owned(), overrides("skip")),

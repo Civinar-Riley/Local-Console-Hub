@@ -1,0 +1,489 @@
+import { isValidElement, type ReactElement, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { FIXTURE_SESSIONS } from "../state/fixtures";
+import { createDefaultUiPreferences } from "../state/highlight-rules";
+import type { SessionView } from "../state/session-view";
+import type { ActivationOutcomeDto } from "../types/runtime";
+import Sidebar from "../components/sidebar/Sidebar";
+import SessionHeader from "../components/session-header/SessionHeader";
+import StatusBar from "../components/status-bar/StatusBar";
+import OpenChoiceDialog from "../components/open-choice/OpenChoiceDialog";
+import PortOccupancyDialog from "../components/port-occupancy/PortOccupancyDialog";
+import SceneGroupsDialog from "../components/scene-groups/SceneGroupsDialog";
+import SceneRunPanel from "../components/scene-run/SceneRunPanel";
+import { useSessionRegistry } from "./useSessionRegistry";
+import { useUiPreferences } from "./useUiPreferences";
+import App from "./App";
+
+// Exercise App handlers and the real useSceneRun controller together, without
+// mounting the terminal or asking a browser to simulate backend commands.
+const hooks = vi.hoisted(() => ({
+  states: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  stateIndex: 0,
+  refIndex: 0,
+}));
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  useState: (initial: unknown) => {
+    const index = hooks.stateIndex++;
+    if (index >= hooks.states.length)
+      hooks.states[index] = typeof initial === "function" ? initial() : initial;
+    return [
+      hooks.states[index],
+      (next: unknown) => {
+        hooks.states[index] = typeof next === "function" ? next(hooks.states[index]) : next;
+      },
+    ];
+  },
+  useRef: (initial: unknown) => (hooks.refs[hooks.refIndex++] ??= { current: initial }),
+  useMemo: (create: () => unknown) => create(),
+  useCallback: (callback: unknown) => callback,
+  useLayoutEffect: (effect: () => void) => effect(),
+  useEffect: () => {},
+  useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
+}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("./useBackendPing", () => ({
+  useBackendPing: () => ({ state: "connected", version: "0.4.1" }),
+}));
+vi.mock("./useAppUpdate", () => ({ useAppUpdate: () => ({}) }));
+vi.mock("./useSessionRegistry", () => ({ useSessionRegistry: vi.fn() }));
+vi.mock("./useUiPreferences", () => ({ useUiPreferences: vi.fn() }));
+vi.mock("./useConfigMaintenance", () => ({
+  useConfigMaintenance: () => ({ busy: false, controller: { reload: vi.fn() } }),
+}));
+vi.mock("./useDisplayAdvice", () => ({ useDisplayAdvice: () => vi.fn() }));
+vi.mock("./useApplicationDiscovery", () => ({
+  useApplicationDiscovery: () => ({ pick: vi.fn(), scan: vi.fn() }),
+}));
+vi.mock("./useMediaQuery", () => ({ useMediaQuery: () => false }));
+vi.mock("../components/ports/usePortList", () => ({
+  usePortList: () => ({ summary: "", query: "", groups: [], filtered: [], selected: null }),
+}));
+vi.mock("../components/terminal/TerminalHost", () => ({ default: () => null }));
+vi.mock("../components/logs/LogsPanel", () => ({ default: () => null }));
+
+let registry: ReturnType<typeof useSessionRegistry>;
+let preferences: ReturnType<typeof useUiPreferences>;
+let tree: ReactNode;
+function render() {
+  hooks.stateIndex = hooks.refIndex = 0;
+  tree = App();
+}
+function nodes(node: ReactNode = tree): ReactElement<{ children?: ReactNode }>[] {
+  if (Array.isArray(node)) return node.flatMap((child) => nodes(child ?? null));
+  if (!isValidElement<{ children?: ReactNode }>(node)) return [];
+  return [node, ...nodes(node.props.children ?? null)];
+}
+function props<T extends (props: never) => ReactNode>(type: T): Parameters<T>[0] {
+  const componentType: unknown = type;
+  const node = nodes().find((item) => item.type === componentType);
+  if (!node) throw new Error("Missing component");
+  return node.props as Parameters<T>[0];
+}
+function has(type: unknown) {
+  return nodes().some((node) => node.type === type);
+}
+function run() {
+  render();
+  return props(SceneRunPanel).run;
+}
+async function flush() {
+  for (let i = 0; i < 16; i++) await Promise.resolve();
+  render();
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((answer) => {
+    resolve = answer;
+  });
+  return { promise, resolve };
+}
+function session(id: string): SessionView {
+  const base = FIXTURE_SESSIONS[0];
+  return {
+    ...base,
+    busy: false,
+    config: {
+      ...base.config,
+      id,
+      name: id === "one" ? "应用一" : "应用二",
+      port: 8000,
+      temporary: false,
+      lifecycle: "managed",
+    },
+    runtime: { ...base.runtime, sessionId: id, status: "stopped", external: false, launch: null },
+  };
+}
+function outcome(id: string): ActivationOutcomeDto {
+  return {
+    started: true,
+    runtime: {
+      ...registry.sessions.find((item) => item.config.id === id)!.runtime,
+      status: "running",
+    },
+  };
+}
+function start(action: "start" | "stop" = "start") {
+  props(Sidebar).onGroupAction!("work", action);
+}
+
+beforeEach(() => {
+  hooks.states = [];
+  hooks.refs = [];
+  vi.mocked(invoke)
+    .mockReset()
+    .mockResolvedValue({ prompt: false, port: 8000, failure: null, rows: [] });
+  registry = {
+    sessions: [session("one"), session("two")],
+    live: true,
+    source: "backend",
+    loading: false,
+    error: null,
+    errorAt: 0,
+    initializationError: null,
+    configReport: null,
+    configReportError: null,
+    closingSessionIds: new Set(),
+    pendingLifecycleActions: new Map(),
+    activate: vi.fn(async (id: string) => outcome(id)),
+    resolveOpen: vi.fn(async (id: string) => outcome(id)),
+    activateWithResult: vi.fn(async (id: string) => ({ ok: true as const, outcome: outcome(id) })),
+    resolveOpenWithResult: vi.fn(async (id: string) => ({
+      ok: true as const,
+      outcome: outcome(id),
+    })),
+    stopWithResult: vi.fn(async () => ({ ok: true as const })),
+  } as unknown as ReturnType<typeof useSessionRegistry>;
+  preferences = {
+    preferences: {
+      ...createDefaultUiPreferences(),
+      groups: [{ id: "work", name: "工作组", sessionIds: ["one", "two"] }],
+    },
+    temporarySessions: {},
+    loaded: true,
+    loading: false,
+    saving: 0,
+    readError: null,
+    importPreferences: (apply: () => Promise<unknown>) => apply(),
+    saveGroups: vi.fn(async () => ({ ok: true })),
+  } as unknown as ReturnType<typeof useUiPreferences>;
+  vi.mocked(useSessionRegistry).mockImplementation(() => registry);
+  vi.mocked(useUiPreferences).mockImplementation(() => preferences);
+  render();
+});
+
+describe("App scene operations", () => {
+  it("uses the complete saved group while the sidebar search hides another member", async () => {
+    props(Sidebar).onQueryChange("应用一");
+    render();
+    expect(props(Sidebar).groups[0].items.map((item) => item.config.id)).toEqual(["one"]);
+    start();
+    await flush();
+    expect(vi.mocked(registry.activateWithResult).mock.calls.map(([id]) => id)).toEqual([
+      "one",
+      "two",
+    ]);
+    expect(run().items.map((item) => item.status)).toEqual(["success", "success"]);
+    expect(registry.activate).not.toHaveBeenCalled();
+  });
+
+  it("waits for occupancy, activate and open resolution before touching the next member", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      prompt: true,
+      port: 8000,
+      failure: "不可读取",
+      rows: [],
+    });
+    vi.mocked(registry.activateWithResult).mockImplementation(async (id) => ({
+      ok: true,
+      outcome: { ...outcome(id), started: false, choice: { reason: "已有实例", candidates: [] } },
+    }));
+    const resolution = deferred<Awaited<ReturnType<typeof registry.resolveOpenWithResult>>>();
+    vi.mocked(registry.resolveOpenWithResult).mockReturnValueOnce(resolution.promise);
+    start();
+    await flush();
+    expect(props(PortOccupancyDialog).sessionName).toBe("应用一");
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    props(PortOccupancyDialog).onContinue();
+    await flush();
+    expect(props(OpenChoiceDialog).sessionName).toBe("应用一");
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(run().items.map((item) => item.status)).toEqual(["running", "pending"]);
+    props(OpenChoiceDialog).onResolve({ kind: "new" });
+    await flush();
+    expect(registry.resolveOpenWithResult).toHaveBeenCalledWith("one", { kind: "new" });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    resolution.resolve({ ok: true, outcome: outcome("one") });
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(props(PortOccupancyDialog).sessionName).toBe("应用二");
+    props(PortOccupancyDialog).onClose();
+    await flush();
+  });
+
+  it.each(["occupancy", "open"])(
+    "cancels the current %s question and all later members",
+    async (question) => {
+      if (question === "occupancy") {
+        vi.mocked(invoke).mockResolvedValue({
+          prompt: true,
+          port: 8000,
+          failure: "不可读取",
+          rows: [],
+        });
+      } else {
+        vi.mocked(registry.activateWithResult).mockResolvedValueOnce({
+          ok: true,
+          outcome: { ...outcome("one"), choice: { reason: "已有实例", candidates: [] } },
+        });
+      }
+      start();
+      await flush();
+      if (question === "occupancy") props(PortOccupancyDialog).onClose();
+      else props(OpenChoiceDialog).onClose();
+      await flush();
+      expect(run().running).toBe(false);
+      expect(run().items.map((item) => item.status)).toEqual(["cancelled", "cancelled"]);
+      expect(registry.resolveOpenWithResult).not.toHaveBeenCalled();
+      expect(vi.mocked(registry.activateWithResult).mock.calls.some(([id]) => id === "two")).toBe(
+        false,
+      );
+      expect(has(PortOccupancyDialog)).toBe(false);
+      expect(has(OpenChoiceDialog)).toBe(false);
+    },
+  );
+
+  it("cancels a pending question from the nonmodal progress panel", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      prompt: true,
+      port: 8000,
+      failure: "不可读取",
+      rows: [],
+    });
+    start();
+    await flush();
+    props(SceneRunPanel).onCancel();
+    await flush();
+    expect(run().items.map((item) => item.status)).toEqual(["cancelled", "cancelled"]);
+    expect(has(PortOccupancyDialog)).toBe(false);
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+  });
+
+  it("keeps the real result of a submitted command when cancelling later members", async () => {
+    const command = deferred<Awaited<ReturnType<typeof registry.activateWithResult>>>();
+    vi.mocked(registry.activateWithResult).mockReturnValueOnce(command.promise);
+    start();
+    await flush();
+    props(SceneRunPanel).onCancel();
+    render();
+    expect(run().running).toBe(true);
+    expect(run().items[0].status).toBe("running");
+    command.resolve({ ok: true, outcome: outcome("one") });
+    await flush();
+    expect(run().items.map((item) => item.status)).toEqual(["success", "cancelled"]);
+    expect(registry.activateWithResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not show a late occupancy question after cancelling its backend read", async () => {
+    const read = deferred<unknown>();
+    vi.mocked(invoke).mockReturnValueOnce(read.promise);
+    start();
+    render();
+    props(SceneRunPanel).onCancel();
+    read.resolve({ prompt: true, port: 8000, failure: "不可读取", rows: [] });
+    await flush();
+    expect(has(PortOccupancyDialog)).toBe(false);
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+    expect(run().items.map((item) => item.status)).toEqual(["cancelled", "cancelled"]);
+  });
+
+  it("continues ordinary failures using each command's own result", async () => {
+    registry.error = "另一个操作的旧错误";
+    vi.mocked(registry.activateWithResult).mockResolvedValueOnce({
+      ok: false,
+      message: "启动被拒绝",
+    });
+    start();
+    await flush();
+    expect(run().items.map((item) => [item.status, item.message])).toEqual([
+      ["failed", "启动被拒绝"],
+      ["success", "已启动"],
+    ]);
+  });
+
+  it("reads a later member's current runtime and pending request before executing it", async () => {
+    const command = deferred<Awaited<ReturnType<typeof registry.activateWithResult>>>();
+    vi.mocked(registry.activateWithResult).mockReturnValueOnce(command.promise);
+    start();
+    await flush();
+    registry = { ...registry, pendingLifecycleActions: new Map([["two", "stop"]]) };
+    render();
+    command.resolve({ ok: true, outcome: outcome("one") });
+    await flush();
+    expect(run().items[1]).toMatchObject({ status: "skipped", message: "已有会话操作正在进行" });
+    expect(registry.activateWithResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks state after confirmation instead of starting a session now stopping", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      prompt: true,
+      port: 8000,
+      failure: "不可读取",
+      rows: [],
+    });
+    start();
+    await flush();
+    registry.sessions = registry.sessions.map((item) => ({
+      ...item,
+      runtime: { ...item.runtime, status: "stopping" },
+    }));
+    render();
+    props(PortOccupancyDialog).onContinue();
+    await flush();
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+    expect(run().items.map((item) => item.status)).toEqual(["skipped", "skipped"]);
+  });
+
+  it("skips running and starting members without checking their ports or activating", async () => {
+    registry.sessions[0].runtime.status = "running";
+    registry.sessions[1].runtime.status = "starting";
+    render();
+    start();
+    await flush();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+    expect(run().items.map((item) => item.status)).toEqual(["skipped", "skipped"]);
+  });
+
+  it("stops in reverse order, continues failures and skips independent or external runs", async () => {
+    registry.sessions = [
+      session("one"),
+      session("two"),
+      session("external"),
+      session("independent"),
+    ];
+    registry.sessions.forEach((item) => {
+      item.runtime.status = "running";
+    });
+    registry.sessions[2].runtime.external = true;
+    registry.sessions[3].config.lifecycle = "independent";
+    preferences.preferences.groups![0].sessionIds = ["one", "two", "external", "independent"];
+    vi.mocked(registry.stopWithResult).mockResolvedValueOnce({ ok: false, message: "停止失败" });
+    render();
+    start("stop");
+    await flush();
+    expect(vi.mocked(registry.stopWithResult).mock.calls.map(([id]) => id)).toEqual(["two", "one"]);
+    expect(run().items.map((item) => [item.sessionId, item.status])).toEqual([
+      ["independent", "skipped"],
+      ["external", "skipped"],
+      ["two", "failed"],
+      ["one", "success"],
+    ]);
+  });
+
+  it("refuses a second group and a manual start while a group owns the confirmation chain", async () => {
+    const read = deferred<unknown>();
+    vi.mocked(invoke).mockReturnValueOnce(read.promise);
+    start();
+    render();
+    start("stop");
+    props(SessionHeader).onAction("start");
+    expect(registry.stopWithResult).not.toHaveBeenCalled();
+    expect(registry.activate).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    props(SceneRunPanel).onCancel();
+    read.resolve({ prompt: false, port: 8000, failure: null, rows: [] });
+    await flush();
+  });
+
+  it("refuses groups during a manual occupancy read and retains the manual continue path", async () => {
+    const read = deferred<unknown>();
+    vi.mocked(invoke).mockReturnValueOnce(read.promise);
+    props(SessionHeader).onAction("start");
+    start();
+    render();
+    expect(has(SceneRunPanel)).toBe(false);
+    expect(props(StatusBar).notice).toContain("请先完成或取消当前确认");
+    read.resolve({ prompt: true, port: 8000, failure: "不可读取", rows: [] });
+    await flush();
+    start();
+    render();
+    expect(has(SceneRunPanel)).toBe(false);
+    props(PortOccupancyDialog).onContinue();
+    await flush();
+    expect(registry.activate).toHaveBeenCalledWith("one");
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+    start();
+    await flush();
+    expect(run().items.map((item) => item.status)).toEqual(["success", "success"]);
+  });
+
+  it("keeps the manual open-choice resolution tied to its original session", async () => {
+    registry.sessions[0].config.port = undefined;
+    vi.mocked(registry.activate).mockResolvedValueOnce({
+      ...outcome("one"),
+      choice: { reason: "已有实例", candidates: [] },
+    });
+    render();
+    props(SessionHeader).onAction("start");
+    await flush();
+    start();
+    render();
+    expect(has(SceneRunPanel)).toBe(false);
+    props(Sidebar).onSelect("two");
+    render();
+    props(OpenChoiceDialog).onResolve({ kind: "new" });
+    await flush();
+    expect(registry.resolveOpen).toHaveBeenCalledWith("one", { kind: "new" });
+    expect(registry.resolveOpenWithResult).not.toHaveBeenCalled();
+    start();
+    await flush();
+    expect(run().items.map((item) => item.status)).toEqual(["success", "success"]);
+  });
+
+  it("closes finished results and leaves no modal progress surface", async () => {
+    start();
+    await flush();
+    expect(run().running).toBe(false);
+    props(SceneRunPanel).onClose();
+    render();
+    expect(has(SceneRunPanel)).toBe(false);
+  });
+});
+
+describe("App scene group editing", () => {
+  it("passes saved applications and keeps a failed save open with its error", async () => {
+    registry.sessions.push({
+      ...session("temp"),
+      config: { ...session("temp").config, temporary: true },
+    });
+    vi.mocked(preferences.saveGroups).mockResolvedValueOnce({ ok: false, message: "文件只读" });
+    render();
+    props(Sidebar).onManageGroups!();
+    render();
+    expect(props(SceneGroupsDialog).sessions.map((item) => item.config.id)).toEqual(["one", "two"]);
+    const groups = [{ id: "empty", name: "空组", sessionIds: [] }];
+    expect(await props(SceneGroupsDialog).onSave(groups)).toEqual({
+      ok: false,
+      message: "文件只读",
+    });
+    render();
+    expect(preferences.saveGroups).toHaveBeenCalledWith(groups);
+    expect(props(SceneGroupsDialog).error).toBe("文件只读");
+  });
+
+  it("preserves an empty custom group and starts an honest empty result", async () => {
+    preferences.preferences.groups = [{ id: "work", name: "空组", sessionIds: [] }];
+    render();
+    expect(props(Sidebar).groups[0]).toMatchObject({ sceneId: "work", items: [] });
+    start();
+    await flush();
+    expect(run()).toMatchObject({ running: false, items: [] });
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+  });
+});

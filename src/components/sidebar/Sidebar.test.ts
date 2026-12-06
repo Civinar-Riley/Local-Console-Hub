@@ -109,6 +109,21 @@ function visiblePorts(
 }
 
 describe("Sidebar", () => {
+  it("offers scene management and actions only for custom session groups", () => {
+    const custom = { ...group("scene:work", "工作", "", ["App"]), sceneId: "work" };
+    const markup = render({
+      groups: [custom, group("configured", "Configured", "config.yaml", ["Other"])],
+      onManageGroups: vi.fn(),
+      onGroupAction: vi.fn(),
+      groupBusy: true,
+    });
+    expect(markup).toContain("场景分组");
+    expect(markup).toMatch(/aria-label="启动整组 工作"[^>]*disabled/);
+    expect(markup).toMatch(/aria-label="停止整组 工作"[^>]*disabled/);
+    expect(markup).not.toContain("启动整组 Configured");
+    expect(render({ view: "ports", onManageGroups: vi.fn() })).not.toContain("场景分组");
+  });
+
   /**
    * Spec #59 decision 7: the quick entry and the form entry are two controls
    * with two labels. The reference's mixed wording ("新建 PowerShell / 服务")

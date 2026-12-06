@@ -7,8 +7,11 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::AppPaths;
+use crate::config::{is_filesystem_safe_component, AppPaths};
 
+const MAX_GROUPS: usize = 32;
+const MAX_GROUP_NAME_CHARS: usize = 64;
+const MAX_GROUP_SESSIONS: usize = 256;
 const MAX_RULES: usize = 64;
 const MAX_TEXT_CHARS: usize = 256;
 const MAX_ID_CHARS: usize = 128;
@@ -41,10 +44,22 @@ pub struct HighlightSessionOverrides {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SceneGroup {
+    pub id: String,
+    pub name: String,
+    pub session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UiPreferences {
     pub schema_version: u32,
     pub rules: Vec<HighlightRule>,
     pub sessions: BTreeMap<String, HighlightSessionOverrides>,
+    /// None preserves local groups when importing an older backup; Some([])
+    /// explicitly removes the selected sessions from their local groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<SceneGroup>>,
 }
 
 impl Default for UiPreferences {
@@ -70,6 +85,7 @@ impl Default for UiPreferences {
             schema_version: 1,
             rules,
             sessions: BTreeMap::new(),
+            groups: None,
         }
     }
 }
@@ -124,9 +140,9 @@ impl UiPreferencesState {
         self.write(preferences, SAVE)
     }
 
-    /// Import only the selected sessions' overrides while holding the same lock
-    /// as the preferences editor. An omitted override removes that selection's
-    /// old override; unrelated sessions retain their local settings.
+    /// Import global rules and only the selected sessions' overrides and group
+    /// memberships while holding the same lock as the preferences editor.
+    /// Omitted groups preserve local memberships for older backups.
     pub(crate) fn import_selected(
         &self,
         incoming: &UiPreferences,
@@ -147,6 +163,36 @@ impl UiPreferencesState {
                 }
                 None => {
                     preferences.sessions.remove(id);
+                }
+            }
+        }
+        if let Some(incoming_groups) = &incoming.groups {
+            let selected: HashSet<_> = selected_ids.iter().collect();
+            let groups = preferences.groups.get_or_insert_with(Vec::new);
+            for group in groups.iter_mut() {
+                group.session_ids.retain(|id| !selected.contains(id));
+            }
+            for incoming_group in incoming_groups {
+                let session_ids: Vec<_> = incoming_group
+                    .session_ids
+                    .iter()
+                    .filter(|id| selected.contains(*id))
+                    .cloned()
+                    .collect();
+                if session_ids.is_empty() {
+                    continue;
+                }
+                if let Some(group) = groups
+                    .iter_mut()
+                    .find(|group| group.id == incoming_group.id)
+                {
+                    group.session_ids.extend(session_ids);
+                } else {
+                    groups.push(SceneGroup {
+                        id: incoming_group.id.clone(),
+                        name: incoming_group.name.clone(),
+                        session_ids,
+                    });
                 }
             }
         }
@@ -229,6 +275,57 @@ pub(crate) fn validate(preferences: &UiPreferences) -> Result<(), String> {
                 return Err(format!(
                     "{scope} 的 disabledGlobalRuleIds 不得重复：`{id}`。"
                 ));
+            }
+        }
+    }
+    if let Some(groups) = &preferences.groups {
+        validate_groups(groups)?;
+    }
+    Ok(())
+}
+
+fn validate_groups(groups: &[SceneGroup]) -> Result<(), String> {
+    if groups.len() > MAX_GROUPS {
+        return Err(format!("场景分组最多 {MAX_GROUPS} 个。"));
+    }
+    let mut group_ids = HashSet::new();
+    let mut session_ids = HashSet::new();
+    for group in groups {
+        if group.id.is_empty()
+            || group.id.len() > MAX_ID_CHARS
+            || !group
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(format!(
+                "分组 id 必须为 1–{MAX_ID_CHARS} 个 ASCII 字母、数字、连字符或下划线。"
+            ));
+        }
+        if !group_ids.insert(&group.id) {
+            return Err(format!("分组 id 不得重复：`{}`。", group.id));
+        }
+        if group.name.trim().is_empty() || group.name.chars().count() > MAX_GROUP_NAME_CHARS {
+            return Err(format!(
+                "分组 `{}` 名称不能为空白，且最多 {MAX_GROUP_NAME_CHARS} 个字符。",
+                group.id
+            ));
+        }
+        if group.session_ids.len() > MAX_GROUP_SESSIONS {
+            return Err(format!(
+                "分组 `{}` 最多包含 {MAX_GROUP_SESSIONS} 个会话。",
+                group.id
+            ));
+        }
+        for session_id in &group.session_ids {
+            if !is_filesystem_safe_component(session_id) {
+                return Err(format!(
+                    "分组 `{}` 的会话 id `{session_id}` 无效：须为 1–64 个 ASCII 字母、数字、连字符或下划线，以字母或数字开头，且不能为系统保留名。",
+                    group.id
+                ));
+            }
+            if !session_ids.insert(session_id) {
+                return Err(format!("会话 `{session_id}` 在所有分组中只能出现一次。"));
             }
         }
     }
@@ -349,6 +446,15 @@ mod tests {
             schema_version: 1,
             rules,
             sessions: BTreeMap::new(),
+            groups: None,
+        }
+    }
+
+    fn group(id: &str, name: &str, session_ids: &[&str]) -> SceneGroup {
+        SceneGroup {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            session_ids: session_ids.iter().map(|id| (*id).to_owned()).collect(),
         }
     }
 
@@ -412,6 +518,7 @@ mod tests {
         preferences.rules[0].enabled = false;
         preferences.rules[0].case_sensitive = true;
         preferences.rules[0].emphasis = HighlightEmphasis::Line;
+        preferences.groups = Some(vec![group("work", "工作", &["session-one"])]);
         preferences.sessions.insert(
             "session-one".to_owned(),
             HighlightSessionOverrides {
@@ -481,6 +588,268 @@ mod tests {
             serde_json::from_value::<UiPreferences>(value).unwrap(),
             preferences
         );
+    }
+
+    #[test]
+    fn old_preferences_round_trip_without_groups_and_explicit_empty_groups_stay_distinct() {
+        let temp = TempDir::new();
+        let paths = temp.paths();
+        let state = UiPreferencesState::new(Some(&paths));
+        let old = serde_json::json!({"schemaVersion": 1, "rules": [], "sessions": {}});
+        write_existing(&paths, serde_json::to_vec(&old).unwrap());
+        let mut preferences = state.get().unwrap();
+        assert_eq!(preferences.groups, None);
+        assert_eq!(UiPreferences::default().groups, None);
+        state.save(preferences.clone()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths.ui_preferences_file).unwrap()).unwrap();
+        assert_eq!(saved, old);
+        assert_eq!(state.get().unwrap(), preferences);
+
+        preferences.groups = Some(Vec::new());
+        state.save(preferences.clone()).unwrap();
+        let value = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(value["groups"], serde_json::json!([]));
+        assert_eq!(state.get().unwrap(), preferences);
+        assert_eq!(
+            serde_json::from_value::<UiPreferences>(value)
+                .unwrap()
+                .groups,
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn groups_use_camel_case_and_saving_group_changes_preserves_highlight_rules() {
+        let temp = TempDir::new();
+        let paths = temp.paths();
+        let state = UiPreferencesState::new(Some(&paths));
+        let mut preferences = with_rules(vec![rule("global", "ERROR")]);
+        preferences.sessions.insert(
+            "saved-session".to_owned(),
+            HighlightSessionOverrides {
+                disabled_global_rule_ids: vec!["global".to_owned()],
+                rules: vec![rule("local", "WARN")],
+            },
+        );
+        state.save(preferences.clone()).unwrap();
+        preferences.groups = Some(vec![group("work", "工作", &["saved-session"])]);
+        let value = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(
+            value["groups"],
+            serde_json::json!([{"id": "work", "name": "工作", "sessionIds": ["saved-session"]}])
+        );
+        assert_eq!(
+            serde_json::from_value::<UiPreferences>(value).unwrap(),
+            preferences
+        );
+        state.save(preferences.clone()).unwrap();
+        assert_eq!(state.get().unwrap(), preferences);
+        preferences.groups = Some(Vec::new());
+        state.save(preferences.clone()).unwrap();
+        assert_eq!(state.get().unwrap(), preferences);
+    }
+
+    #[test]
+    fn invalid_groups_are_rejected_without_replacing_saved_preferences() {
+        let temp = TempDir::new();
+        let paths = temp.paths();
+        let state = UiPreferencesState::new(Some(&paths));
+        let original = UiPreferences::default();
+        state.save(original.clone()).unwrap();
+        let bytes = fs::read(&paths.ui_preferences_file).unwrap();
+        let mut invalid = vec![
+            vec![group("", "Name", &[])],
+            vec![group(&"a".repeat(MAX_ID_CHARS + 1), "Name", &[])],
+            vec![group("分组", "Name", &[])],
+            vec![group("group.id", "Name", &[])],
+            vec![group("group/id", "Name", &[])],
+            vec![group("group id", "Name", &[])],
+            vec![group("same", "One", &[]), group("same", "Two", &[])],
+            vec![group("one", "", &[])],
+            vec![group("one", " \t\n\u{2003}", &[])],
+            vec![group("one", &"界".repeat(MAX_GROUP_NAME_CHARS + 1), &[])],
+            vec![group("one", "Name", &["same", "same"])],
+            vec![
+                group("one", "One", &["same"]),
+                group("two", "Two", &["same"]),
+            ],
+            (0..=MAX_GROUPS)
+                .map(|index| group(&format!("group-{index}"), "Name", &[]))
+                .collect(),
+            vec![SceneGroup {
+                session_ids: (0..=MAX_GROUP_SESSIONS)
+                    .map(|index| format!("session-{index}"))
+                    .collect(),
+                ..group("one", "Name", &[])
+            }],
+        ];
+        for id in [
+            "", "-start", "_start", "bad.id", "bad/id", "会话", "nul", "COM1",
+        ] {
+            invalid.push(vec![group("one", "Name", &[id])]);
+        }
+        invalid.push(vec![group("one", "Name", &[&"a".repeat(65)])]);
+        for groups in invalid {
+            let mut preferences = original.clone();
+            preferences.groups = Some(groups);
+            let error = state.save(preferences).unwrap_err();
+            assert_eq!(error.operation, SAVE);
+            assert_eq!(fs::read(&paths.ui_preferences_file).unwrap(), bytes);
+            assert_eq!(state.get().unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn group_limits_are_inclusive_and_members_need_not_exist_in_the_registry() {
+        let mut groups: Vec<_> = (0..MAX_GROUPS)
+            .map(|index| group(&format!("group-{index}"), "Name", &[]))
+            .collect();
+        groups[0] = SceneGroup {
+            id: format!("_-{}", "a".repeat(MAX_ID_CHARS - 2)),
+            name: "界".repeat(MAX_GROUP_NAME_CHARS),
+            session_ids: std::iter::once("A".repeat(64))
+                .chain((1..MAX_GROUP_SESSIONS).map(|index| format!("saved_{index}-id")))
+                .collect(),
+        };
+        let preferences = UiPreferences {
+            groups: Some(groups),
+            ..UiPreferences::default()
+        };
+        validate(&preferences).unwrap();
+        let temp = TempDir::new();
+        let paths = temp.paths();
+        let state = UiPreferencesState::new(Some(&paths));
+        state.save(preferences.clone()).unwrap();
+        assert_eq!(state.get().unwrap(), preferences);
+    }
+
+    #[test]
+    fn selected_group_import_preserves_unselected_members_names_empty_groups_and_order() {
+        let temp = TempDir::new();
+        let paths = temp.paths();
+        let state = UiPreferencesState::new(Some(&paths));
+        let original = UiPreferences {
+            groups: Some(vec![
+                group(
+                    "same",
+                    "Local name",
+                    &["keep-one", "move", "keep-two", "reorder"],
+                ),
+                group("source", "Source", &["ungroup", "transfer"]),
+                group("empty", "Empty", &[]),
+            ]),
+            ..UiPreferences::default()
+        };
+        state.save(original).unwrap();
+        let incoming = UiPreferences {
+            groups: Some(vec![
+                group(
+                    "same",
+                    "Incoming name",
+                    &["reorder", "skip-one", "move", "transfer"],
+                ),
+                group("skip", "Skip", &["skip-two"]),
+                group("new-two", "Second", &["new-b"]),
+                group("new-one", "First", &["new-a", "skip-three"]),
+                group("unused-empty", "Unused", &[]),
+            ]),
+            ..with_rules(vec![rule("incoming", "WARN")])
+        };
+        let selected =
+            ["move", "reorder", "transfer", "ungroup", "new-a", "new-b"].map(str::to_owned);
+        let saved = state.import_selected(&incoming, &selected).unwrap();
+        assert_eq!(saved.rules, incoming.rules);
+        assert_eq!(
+            saved.groups,
+            Some(vec![
+                group(
+                    "same",
+                    "Local name",
+                    &["keep-one", "keep-two", "reorder", "move", "transfer"],
+                ),
+                group("source", "Source", &[]),
+                group("empty", "Empty", &[]),
+                group("new-two", "Second", &["new-b"]),
+                group("new-one", "First", &["new-a"]),
+            ])
+        );
+        assert_eq!(state.get().unwrap(), saved);
+        assert_eq!(state.import_selected(&incoming, &selected).unwrap(), saved);
+    }
+
+    #[test]
+    fn omitted_and_empty_import_groups_preserve_and_clear_only_selected_memberships() {
+        let temp = TempDir::new();
+        let paths = temp.paths();
+        let state = UiPreferencesState::new(Some(&paths));
+        let original = UiPreferences {
+            groups: Some(vec![
+                group("one", "One", &["keep", "selected"]),
+                group("two", "Two", &["other-selected"]),
+            ]),
+            ..UiPreferences::default()
+        };
+        state.save(original.clone()).unwrap();
+        let mut incoming: UiPreferences = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "rules": [], "sessions": {}
+        }))
+        .unwrap();
+        let selected = ["selected".to_owned(), "other-selected".to_owned()];
+        let saved = state.import_selected(&incoming, &selected).unwrap();
+        assert_eq!(saved.groups, original.groups);
+        incoming.groups = Some(Vec::new());
+        assert_eq!(
+            state.import_selected(&incoming, &[]).unwrap().groups,
+            original.groups
+        );
+        let saved = state.import_selected(&incoming, &selected).unwrap();
+        assert_eq!(
+            saved.groups,
+            Some(vec![
+                group("one", "One", &["keep"]),
+                group("two", "Two", &[])
+            ])
+        );
+        assert_eq!(state.get().unwrap(), saved);
+    }
+
+    #[test]
+    fn merged_group_and_member_overflow_rejects_import_without_writing_preferences() {
+        let temp = TempDir::new();
+        let paths = temp.paths();
+        let state = UiPreferencesState::new(Some(&paths));
+        let full_groups = UiPreferences {
+            groups: Some(
+                (0..MAX_GROUPS)
+                    .map(|index| group(&format!("group-{index}"), "Local", &[]))
+                    .collect(),
+            ),
+            ..UiPreferences::default()
+        };
+        let full_members = UiPreferences {
+            groups: Some(vec![SceneGroup {
+                session_ids: (0..MAX_GROUP_SESSIONS)
+                    .map(|index| format!("session-{index}"))
+                    .collect(),
+                ..group("incoming", "Local", &[])
+            }]),
+            ..UiPreferences::default()
+        };
+        let incoming = UiPreferences {
+            groups: Some(vec![group("incoming", "Incoming", &["new"])]),
+            ..with_rules(Vec::new())
+        };
+        for original in [full_groups, full_members] {
+            state.save(original.clone()).unwrap();
+            let bytes = fs::read(&paths.ui_preferences_file).unwrap();
+            let error = state
+                .import_selected(&incoming, &["new".to_owned()])
+                .unwrap_err();
+            assert_eq!(error.operation, "apply_config_import");
+            assert_eq!(fs::read(&paths.ui_preferences_file).unwrap(), bytes);
+            assert_eq!(state.get().unwrap(), original);
+        }
     }
 
     #[test]
@@ -579,6 +948,7 @@ mod tests {
             serde_json::to_vec(&invalid).unwrap(),
             br#"{"schemaVersion":2,"rules":[],"sessions":{}}"#.to_vec(),
             br#"{"schemaVersion":1,"rules":[]}"#.to_vec(),
+            br#"{"schemaVersion":1,"rules":[],"sessions":{},"groups":[{"id":"one","name":" ","sessionIds":[]}]}"#.to_vec(),
         ] {
             write_existing(&paths, &bytes);
             assert_eq!(state.get().unwrap_err().operation, GET);

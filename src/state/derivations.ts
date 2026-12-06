@@ -913,6 +913,8 @@ export function runOutcome(run: RunRecordDto): "running" | "ok" | "error" {
 export interface SessionGroup {
   group: WorkloadGroup;
   items: SessionView[];
+  /** Persistent scene identity; absent on the original workload groups. */
+  sceneId?: string;
 }
 
 /** Group sessions by workload in the fixture groups' declared order. */

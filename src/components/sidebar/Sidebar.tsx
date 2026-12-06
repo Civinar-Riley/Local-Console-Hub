@@ -1,5 +1,14 @@
 import { useState } from "react";
-import { ChevronRight, FolderPlus, Plus, Search, Terminal } from "lucide-react";
+import {
+  ChevronRight,
+  FolderPlus,
+  Layers,
+  Play,
+  Plus,
+  Search,
+  Square,
+  Terminal,
+} from "lucide-react";
 import {
   formatDuration,
   sessionStatusBadge,
@@ -86,6 +95,10 @@ export interface SidebarProps {
   onAdd: () => void;
   /** The secondary entry (#64): a form, then a saved application. */
   onAddApplication: () => void;
+  onManageGroups?: () => void;
+  /** Receives the original scene identity, independent of search results. */
+  onGroupAction?: (groupId: string, action: "start" | "stop") => void;
+  groupBusy?: boolean;
   /** Which list the rail is showing. Defaults to the managed-session list. */
   view?: SidebarView;
   onViewChange?: (view: SidebarView) => void;
@@ -109,6 +122,9 @@ export default function Sidebar({
   onSelect,
   onAdd,
   onAddApplication,
+  onManageGroups,
+  onGroupAction,
+  groupBusy = false,
   view = "sessions",
   onViewChange,
   portSummary = "",
@@ -174,6 +190,17 @@ export default function Sidebar({
           }
         />
       </div>
+      {!ports && onManageGroups && (
+        <button
+          type="button"
+          className="sidebar__manage-groups"
+          onClick={onManageGroups}
+          disabled={groupBusy}
+        >
+          <Layers size={13} aria-hidden="true" />
+          场景分组
+        </button>
+      )}
       {ports ? (
         <div className="sidebar__groups">
           {portGroups.map((group) => {
@@ -312,7 +339,32 @@ export default function Sidebar({
                       {group.group.label}
                     </button>
                   </h2>
-                  <span className="sidebar__group-hint">{group.group.hint}</span>
+                  {group.sceneId !== undefined && onGroupAction ? (
+                    <span className="sidebar__group-actions">
+                      <button
+                        type="button"
+                        className="sidebar__group-action"
+                        aria-label={`启动整组 ${group.group.label}`}
+                        title={`启动整组 ${group.group.label}`}
+                        disabled={groupBusy}
+                        onClick={() => onGroupAction(group.sceneId!, "start")}
+                      >
+                        <Play size={12} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="sidebar__group-action"
+                        aria-label={`停止整组 ${group.group.label}`}
+                        title={`停止整组 ${group.group.label}`}
+                        disabled={groupBusy}
+                        onClick={() => onGroupAction(group.sceneId!, "stop")}
+                      >
+                        <Square size={12} aria-hidden="true" />
+                      </button>
+                    </span>
+                  ) : (
+                    <span className="sidebar__group-hint">{group.group.hint}</span>
+                  )}
                 </header>
                 {expanded && (
                   <ul className="sidebar__rows">

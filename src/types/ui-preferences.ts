@@ -11,10 +11,18 @@ export interface HighlightSessionOverrides {
   rules: HighlightRule[];
 }
 
+export interface SceneGroup {
+  id: string;
+  name: string;
+  sessionIds: string[];
+}
+
 export interface UiPreferences {
   schemaVersion: 1;
   rules: HighlightRule[];
   sessions: Record<string, HighlightSessionOverrides>;
+  /** Absence preserves legacy backup behavior; [] explicitly clears groups. */
+  groups?: SceneGroup[];
 }
 
 export interface UiPreferencesError {

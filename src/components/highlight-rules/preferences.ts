@@ -1,3 +1,4 @@
+import { isSceneGroups } from "../../state/scene-groups";
 import type {
   HighlightRule,
   HighlightSessionOverrides,
@@ -6,12 +7,10 @@ import type {
 } from "../../types/ui-preferences";
 
 export type HighlightRulesTarget =
-  | { scope: "global" }
-  | { scope: "session"; sessionId: string; name: string; temporary: boolean };
+  { scope: "global" } | { scope: "session"; sessionId: string; name: string; temporary: boolean };
 
 export type HighlightRulesSaveOutcome =
-  | { ok: true; persistence: "disk" | "memory" }
-  | { ok: false; message: string };
+  { ok: true; persistence: "disk" | "memory" } | { ok: false; message: string };
 
 export const MAX_HIGHLIGHT_RULES = 64;
 export const MAX_HIGHLIGHT_TEXT = 256;
@@ -63,7 +62,8 @@ export function isUiPreferences(value: unknown): value is UiPreferences {
     value.schemaVersion === 1 &&
     isHighlightRules(value.rules) &&
     record(value.sessions) &&
-    Object.values(value.sessions).every(isHighlightSessionOverrides)
+    Object.values(value.sessions).every(isHighlightSessionOverrides) &&
+    (value.groups === undefined || isSceneGroups(value.groups))
   );
 }
 
@@ -86,7 +86,8 @@ export function validateRulesDraft(draft: HighlightSessionOverrides): string | n
   if (draft.rules.length > MAX_HIGHLIGHT_RULES) return "每个范围最多 64 条规则。";
   const ids = new Set<string>();
   for (const [index, rule] of draft.rules.entries()) {
-    if (!validId(rule.id) || ids.has(rule.id)) return "规则标识必须非空、唯一，且不超过 128 个字符。";
+    if (!validId(rule.id) || ids.has(rule.id))
+      return "规则标识必须非空、唯一，且不超过 128 个字符。";
     ids.add(rule.id);
     if (rule.text.trim().length === 0) return `第 ${index + 1} 条规则的关键词不能为空白。`;
     if (Array.from(rule.text).length > MAX_HIGHLIGHT_TEXT) {

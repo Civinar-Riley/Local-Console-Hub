@@ -82,7 +82,7 @@ export default function ConfigMaintenanceDialog({
                   disabled={busy}
                   onChange={(event) => setExportPreferences(event.target.checked)}
                 />
-                附带高亮规则
+                附带高亮规则与场景分组
               </label>
               <button
                 type="button"
@@ -96,7 +96,8 @@ export default function ConfigMaintenanceDialog({
               </button>
             </div>
             <p className="dialog__hint">
-              导出保留配置原文；附带规则时保存为 JSON。运行中的修改或删除需停止后再次重新加载。
+              导出保留配置原文；附带规则与分组时保存为
+              JSON。运行中的修改或删除需停止后再次重新加载。
             </p>
           </section>
           <section className="config-maintenance__section" aria-label="导入配置">
@@ -170,7 +171,7 @@ export default function ConfigMaintenanceDialog({
                     disabled={busy}
                     onChange={(event) => controller.includePreferences(event.target.checked)}
                   />
-                  导入高亮规则：替换全局规则和所选条目的规则，保留其他应用的逐应用规则
+                  导入高亮规则和场景分组：替换全局规则及所选应用的规则、归组，保留其他应用的规则和归组；旧备份未包含分组时保留本地分组
                 </label>
               )}
               <p className="dialog__hint">

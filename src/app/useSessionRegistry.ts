@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { invoke as invokeTransport } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   isFormErrorDto,
@@ -33,6 +33,10 @@ import {
   installVerificationReload,
   readVerificationSnapshot,
 } from "./session-initialization-verification";
+
+export type SessionActionResult = { ok: true } | { ok: false; message: string };
+export type SessionActivationResult =
+  { ok: true; outcome: ActivationOutcomeDto } | { ok: false; message: string };
 
 /** The workspace the shell renders, and the actions its controls call. */
 export interface SessionRegistry {
@@ -75,6 +79,7 @@ export interface SessionRegistry {
    * that did not come forward; the registry is transport.
    */
   activate(sessionId: string): Promise<ActivationOutcomeDto | null>;
+  activateWithResult(sessionId: string): Promise<SessionActivationResult>;
   /**
    * Answer the question `activate` asked (#67).
    *
@@ -89,6 +94,11 @@ export interface SessionRegistry {
     sessionId: string,
     resolution: OpenResolutionDto,
   ): Promise<ActivationOutcomeDto | null>;
+  resolveOpenWithResult(
+    sessionId: string,
+    resolution: OpenResolutionDto,
+  ): Promise<SessionActivationResult>;
+  stopWithResult(sessionId: string): Promise<SessionActionResult>;
   stop(sessionId: string): void;
   restart(sessionId: string): void;
   forceStop(sessionId: string): void;
@@ -169,6 +179,17 @@ const EMPTY_SESSIONS: SessionView[] = [];
  */
 export function useSessionRegistry(connection: BackendConnection): SessionRegistry {
   const live = connection.state === "connected";
+  const transportLive = useRef(live);
+  useLayoutEffect(() => {
+    transportLive.current = live;
+  }, [live]);
+  const invoke = useCallback(
+    async <T>(command: string, args?: Parameters<typeof invokeTransport>[1]): Promise<T> => {
+      if (!transportLive.current) throw new Error("后端尚未连接，无法执行会话操作");
+      return invokeTransport<T>(command, args);
+    },
+    [],
+  );
   const [registryForConnection, setRegistryForConnection] = useState<{
     connection: BackendConnection;
     snapshot: SessionRegistrySnapshot;
@@ -239,7 +260,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       controller.current = null;
       watching.stop();
     };
-  }, [connection, live]);
+  }, [connection, live, invoke]);
 
   // A new connection starts empty immediately, without briefly showing fixture
   // rows or a snapshot from an earlier connection. If the transport later
@@ -271,21 +292,61 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       // error handling instead of growing another one.
       invoke(command, { sessionId }).catch((cause) => reportError(sessionErrorMessage(cause)));
     },
+    [invoke, reportError],
+  );
+
+  const refuse = useCallback(
+    (message: string) => {
+      reportError(message);
+      return { ok: false as const, message };
+    },
     [reportError],
   );
 
-  const runLifecycle = useCallback(
-    (command: string, action: SessionLifecycleAction, sessionId: string) => {
-      if (closing.current.has(sessionId)) return;
-      void trackSessionRequest(
-        lifecycleRequests.current,
-        sessionId,
-        action,
-        setPendingLifecycleActions,
-        () => invoke(command, { sessionId }),
-      ).catch((cause: unknown) => reportError(sessionErrorMessage(cause)));
+  const requestLifecycle = useCallback(
+    async <T>(
+      action: SessionLifecycleAction,
+      sessionId: string,
+      execute: () => Promise<T>,
+    ): Promise<{ ok: true; value: T } | { ok: false; message: string }> => {
+      if (!transportLive.current) return refuse("后端尚未连接，无法执行会话操作");
+      if (closing.current.has(sessionId)) return refuse("会话正在关闭，请等待关闭完成");
+      try {
+        const result = await trackSessionRequest(
+          lifecycleRequests.current,
+          sessionId,
+          action,
+          setPendingLifecycleActions,
+          async () => {
+            if (!transportLive.current) throw new Error("后端尚未连接，无法执行会话操作");
+            return { ok: true as const, value: await execute() };
+          },
+        );
+        return result ?? refuse("会话已有操作正在等待完成，请稍后重试");
+      } catch (cause) {
+        return refuse(sessionErrorMessage(cause));
+      }
     },
-    [reportError],
+    [refuse],
+  );
+
+  const runLifecycle = useCallback(
+    async (
+      command: string,
+      action: SessionLifecycleAction,
+      sessionId: string,
+    ): Promise<SessionActionResult> => {
+      const result = await requestLifecycle(action, sessionId, async () => {
+        const raw = await invoke<unknown>(command, { sessionId });
+        if (!isSessionRuntimeDto(raw)) throw new Error(`${command} 返回了无法识别的载荷`);
+      });
+      return result.ok ? { ok: true } : result;
+    },
+    [invoke, requestLifecycle],
+  );
+  const stopWithResult = useCallback(
+    (sessionId: string) => runLifecycle("stop_session", "stop", sessionId),
+    [runLifecycle],
   );
 
   /**
@@ -314,7 +375,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
         return null;
       }
     },
-    [reportError],
+    [invoke, reportError],
   );
 
   /**
@@ -340,7 +401,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
         return { ok: false, message: sessionErrorMessage(cause) };
       }
     },
-    [],
+    [invoke],
   );
 
   /**
@@ -367,7 +428,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
         return { ok: false, message: sessionErrorMessage(cause) };
       }
     },
-    [],
+    [invoke],
   );
 
   /**
@@ -395,18 +456,21 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
         return { ok: false, message: sessionErrorMessage(cause) };
       }
     },
-    [],
+    [invoke],
   );
 
-  const removeApplication = useCallback(async (sessionId: string): Promise<FormSaveOutcome> => {
-    try {
-      await invoke("remove_application", { sessionId });
-      controller.current?.forget(sessionId);
-      return { ok: true, sessionId };
-    } catch (cause) {
-      return { ok: false, message: sessionErrorMessage(cause) };
-    }
-  }, []);
+  const removeApplication = useCallback(
+    async (sessionId: string): Promise<FormSaveOutcome> => {
+      try {
+        await invoke("remove_application", { sessionId });
+        controller.current?.forget(sessionId);
+        return { ok: true, sessionId };
+      } catch (cause) {
+        return { ok: false, message: sessionErrorMessage(cause) };
+      }
+    },
+    [invoke],
+  );
 
   const closeTerminal = useCallback(
     async (sessionId: string) => {
@@ -453,7 +517,7 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
         setClosingSessionIds(new Set(closing.current));
       }
     },
-    [reportError],
+    [invoke, reportError],
   );
 
   /**
@@ -465,30 +529,25 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
    * be told it rather than left clicking a button that appears to do nothing
    * (story 48). Everything else about the open still arrives as an event.
    */
+  const activateWithResult = useCallback(
+    async (sessionId: string): Promise<SessionActivationResult> => {
+      const result = await requestLifecycle("start", sessionId, async () => {
+        const raw = await invoke<unknown>("activate_session", { sessionId });
+        if (!isActivationOutcomeDto(raw)) {
+          throw new Error("activate_session 返回了无法识别的载荷");
+        }
+        return raw;
+      });
+      return result.ok ? { ok: true, outcome: result.value } : result;
+    },
+    [invoke, requestLifecycle],
+  );
   const activate = useCallback(
     async (sessionId: string): Promise<ActivationOutcomeDto | null> => {
-      if (closing.current.has(sessionId)) return null;
-      const outcome = await trackSessionRequest(
-        lifecycleRequests.current,
-        sessionId,
-        "start",
-        setPendingLifecycleActions,
-        async () => {
-          try {
-            const raw = await invoke<unknown>("activate_session", { sessionId });
-            if (!isActivationOutcomeDto(raw)) {
-              throw new Error("activate_session 返回了无法识别的载荷");
-            }
-            return raw;
-          } catch (cause) {
-            reportError(sessionErrorMessage(cause));
-            return null;
-          }
-        },
-      );
-      return outcome ?? null;
+      const result = await activateWithResult(sessionId);
+      return result.ok ? result.outcome : null;
     },
-    [reportError],
+    [activateWithResult],
   );
 
   /**
@@ -498,33 +557,28 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
    * association ends with a window step of its own, and the user is owed the
    * same truth about it — including when it could not be brought forward.
    */
+  const resolveOpenWithResult = useCallback(
+    async (sessionId: string, resolution: OpenResolutionDto): Promise<SessionActivationResult> => {
+      const result = await requestLifecycle("start", sessionId, async () => {
+        const raw = await invoke<unknown>("resolve_session_open", { sessionId, resolution });
+        if (!isActivationOutcomeDto(raw)) {
+          throw new Error("resolve_session_open 返回了无法识别的载荷");
+        }
+        return raw;
+      });
+      return result.ok ? { ok: true, outcome: result.value } : result;
+    },
+    [invoke, requestLifecycle],
+  );
   const resolveOpen = useCallback(
     async (
       sessionId: string,
       resolution: OpenResolutionDto,
     ): Promise<ActivationOutcomeDto | null> => {
-      if (closing.current.has(sessionId)) return null;
-      const outcome = await trackSessionRequest(
-        lifecycleRequests.current,
-        sessionId,
-        "start",
-        setPendingLifecycleActions,
-        async () => {
-          try {
-            const raw = await invoke<unknown>("resolve_session_open", { sessionId, resolution });
-            if (!isActivationOutcomeDto(raw)) {
-              throw new Error("resolve_session_open 返回了无法识别的载荷");
-            }
-            return raw;
-          } catch (cause) {
-            reportError(sessionErrorMessage(cause));
-            return null;
-          }
-        },
-      );
-      return outcome ?? null;
+      const result = await resolveOpenWithResult(sessionId, resolution);
+      return result.ok ? result.outcome : null;
     },
-    [reportError],
+    [resolveOpenWithResult],
   );
 
   return useMemo<SessionRegistry>(
@@ -543,10 +597,19 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       // start: the same call a launch request handed to the Hub performs, so
       // the two entries cannot disagree about what "open" means.
       activate,
+      activateWithResult,
       resolveOpen,
-      stop: (sessionId) => runLifecycle("stop_session", "stop", sessionId),
-      restart: (sessionId) => runLifecycle("restart_session", "restart", sessionId),
-      forceStop: (sessionId) => runLifecycle("force_stop_session", "force-stop", sessionId),
+      resolveOpenWithResult,
+      stopWithResult,
+      stop: (sessionId) => {
+        void stopWithResult(sessionId);
+      },
+      restart: (sessionId) => {
+        void runLifecycle("restart_session", "restart", sessionId);
+      },
+      forceStop: (sessionId) => {
+        void runLifecycle("force_stop_session", "force-stop", sessionId);
+      },
       openUrl: (sessionId) => run("open_session_url", sessionId),
       openDirectory: (sessionId) => run("open_session_cwd", sessionId),
       createTerminal,
@@ -570,8 +633,11 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       configReportError,
       run,
       runLifecycle,
+      stopWithResult,
       activate,
+      activateWithResult,
       resolveOpen,
+      resolveOpenWithResult,
       createTerminal,
       addApplication,
       updateApplication,

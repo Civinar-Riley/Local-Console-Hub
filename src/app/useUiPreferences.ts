@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createDefaultUiPreferences, effectiveHighlightRules } from "../state/highlight-rules";
-import type { HighlightSessionOverrides, UiPreferences } from "../types/ui-preferences";
+import type { HighlightSessionOverrides, SceneGroup, UiPreferences } from "../types/ui-preferences";
 import {
   copyOverrides,
   isUiPreferences,
@@ -85,19 +85,22 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     ++readRequest;
     update({ saving: snapshot.saving + 1 });
     const operation = writes.then(async (): Promise<HighlightRulesSaveOutcome> => {
-      const preferences: UiPreferences = target.scope === "global"
-        ? { ...snapshot.preferences, rules: draft.rules }
-        : {
-            ...snapshot.preferences,
-            sessions: { ...snapshot.preferences.sessions, [target.sessionId]: draft },
-          };
+      const preferences: UiPreferences =
+        target.scope === "global"
+          ? { ...snapshot.preferences, rules: draft.rules }
+          : {
+              ...snapshot.preferences,
+              sessions: { ...snapshot.preferences.sessions, [target.sessionId]: draft },
+            };
       try {
         const raw = await host.save(preferences);
         if (!isUiPreferences(raw)) throw new Error("保存回复格式无效，尚未确认规则已保存。");
         const temporarySessions = { ...snapshot.temporarySessions };
         // A newer in-memory edit must not be cleared by an older disk reply.
-        if (target.scope === "session" &&
-          JSON.stringify(temporarySessions[target.sessionId]) === JSON.stringify(draft)) {
+        if (
+          target.scope === "session" &&
+          JSON.stringify(temporarySessions[target.sessionId]) === JSON.stringify(draft)
+        ) {
           delete temporarySessions[target.sessionId];
         }
         update({ preferences: raw, temporarySessions });
@@ -112,7 +115,9 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     return operation;
   };
 
-  const importPreferences = <T extends { preferences?: UiPreferences }>(apply: () => Promise<T>): Promise<T> => {
+  const importPreferences = <T extends { preferences?: UiPreferences }>(
+    apply: () => Promise<T>,
+  ): Promise<T> => {
     const interruptedRead = snapshot.loading;
     let imported = false;
     ++readRequest;
@@ -135,18 +140,52 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     return operation;
   };
 
+  const saveGroups = (groups: SceneGroup[]): Promise<{ ok: boolean; message?: string }> => {
+    const draft = groups.map((group) => ({ ...group, sessionIds: [...group.sessionIds] }));
+    if (!isUiPreferences({ ...snapshot.preferences, groups: draft })) {
+      return Promise.resolve({ ok: false, message: "场景分组格式无效，请检查名称和重复成员。" });
+    }
+    if (!snapshot.loaded || snapshot.loading || snapshot.readError !== null) {
+      return Promise.resolve({
+        ok: false,
+        message: snapshot.readError ?? "尚未读取已保存偏好，请先重试读取。",
+      });
+    }
+    ++readRequest;
+    update({ saving: snapshot.saving + 1 });
+    const operation = writes.then(async () => {
+      try {
+        const raw = await host.save({ ...snapshot.preferences, groups: draft });
+        if (!isUiPreferences(raw)) throw new Error("保存回复格式无效，尚未确认分组已保存。");
+        update({ preferences: raw });
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, message: preferencesError(error, "无法保存场景分组；草稿仍在。") };
+      } finally {
+        update({ saving: snapshot.saving - 1 });
+      }
+    });
+    writes = operation;
+    return operation;
+  };
+
   const overridesFor = (sessionId: string) =>
     snapshot.temporarySessions[sessionId] ?? snapshot.preferences.sessions[sessionId];
 
   return {
     subscribe(listener: () => void) {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      return () => {
+        listeners.delete(listener);
+      };
     },
     getSnapshot: () => snapshot,
     reload,
-    cancelRead: () => { ++readRequest; },
+    cancelRead: () => {
+      ++readRequest;
+    },
     save,
+    saveGroups,
     importPreferences,
     draftFor(target: HighlightRulesTarget): HighlightSessionOverrides {
       return target.scope === "global"
@@ -165,5 +204,13 @@ export function useUiPreferences() {
     void store.reload();
     return store.cancelRead;
   }, [store]);
-  return { ...snapshot, reload: store.reload, save: store.save, importPreferences: store.importPreferences, draftFor: store.draftFor, rulesFor: store.rulesFor };
+  return {
+    ...snapshot,
+    reload: store.reload,
+    save: store.save,
+    saveGroups: store.saveGroups,
+    importPreferences: store.importPreferences,
+    draftFor: store.draftFor,
+    rulesFor: store.rulesFor,
+  };
 }

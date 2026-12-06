@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import TitleBar from "../components/title-bar/TitleBar";
@@ -27,10 +27,15 @@ import RemoveApplicationDialog from "../components/remove-application/RemoveAppl
 import SaveTerminalDialog from "../components/save-terminal/SaveTerminalDialog";
 import OpenChoiceDialog from "../components/open-choice/OpenChoiceDialog";
 import PortOccupancyDialog from "../components/port-occupancy/PortOccupancyDialog";
+import SceneGroupsDialog from "../components/scene-groups/SceneGroupsDialog";
+import SceneRunPanel from "../components/scene-run/SceneRunPanel";
+import { useSceneRun } from "./useSceneRun";
+import { sceneSessionGroups } from "../state/scene-groups";
+import type { SceneAction, SceneItemOutcome } from "../types/scene-run";
+import type { SceneGroup } from "../types/ui-preferences";
 import type { NewApplicationFormDto, SaveTerminalFormDto, SessionConfigDto } from "../types/config";
 import {
-  filterSessions,
-  groupSessions,
+  availableActions,
   initialSelectedSessionId,
   isReady,
   isStandalone,
@@ -88,7 +93,9 @@ export default function App() {
   const connection = useBackendPing();
   const appUpdate = useAppUpdate();
   const uiPreferences = useUiPreferences();
-  const [highlightRulesTarget, setHighlightRulesTarget] = useState<HighlightRulesTarget | null>(null);
+  const [highlightRulesTarget, setHighlightRulesTarget] = useState<HighlightRulesTarget | null>(
+    null,
+  );
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const registry = useSessionRegistry(connection);
   const [configMaintenanceOpen, setConfigMaintenanceOpen] = useState(false);
@@ -171,6 +178,29 @@ export default function App() {
     rows: ListenerRowDto[];
   } | null>(null);
   const occupancyChecks = useRef(new Set<string>());
+  const registryRef = useRef(registry);
+  useLayoutEffect(() => {
+    registryRef.current = registry;
+  }, [registry]);
+  // Keep the whole confirmation chain exclusive, including backend reads that
+  // have not produced a dialog yet. A group and a manual start share two slots.
+  const manualStartBusy = useRef(false);
+  const sceneActive = useRef(false);
+  const sceneCancelled = useRef(false);
+  const occupancyAnswer = useRef<((proceed: boolean) => void) | null>(null);
+  const openAnswer = useRef<((resolution: OpenResolutionDto | null) => void) | null>(null);
+  const [sceneGroupsOpen, setSceneGroupsOpen] = useState(false);
+  const [sceneGroupsSaving, setSceneGroupsSaving] = useState(false);
+  const [sceneGroupsError, setSceneGroupsError] = useState<string | null>(null);
+
+  useEffect(
+    () => () => {
+      sceneCancelled.current = true;
+      occupancyAnswer.current?.(false);
+      openAnswer.current?.(null);
+    },
+    [],
+  );
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), CLOCK_TICK_MS);
@@ -268,10 +298,15 @@ export default function App() {
     };
   }, [connection.state, showSession, openPortSession]);
 
-  const filtered = useMemo(() => filterSessions(sessions, query), [sessions, query]);
   const groups = useMemo(
-    () => groupSessions(filtered, registry.source === "backend" ? LIVE_GROUPS : FIXTURE_GROUPS),
-    [filtered, registry.source],
+    () =>
+      sceneSessionGroups(
+        sessions,
+        uiPreferences.preferences.groups ?? [],
+        registry.source === "backend" ? LIVE_GROUPS : FIXTURE_GROUPS,
+        query,
+      ),
+    [sessions, uiPreferences.preferences.groups, registry.source, query],
   );
 
   // The selection is derived rather than repaired. The workspace can change
@@ -285,7 +320,9 @@ export default function App() {
   const { preferences: uiPreferenceData, temporarySessions } = uiPreferences;
   const highlightRules = useMemo(() => {
     if (selectedHighlightSessionId === undefined) return [];
-    const overrides = temporarySessions[selectedHighlightSessionId] ?? uiPreferenceData.sessions[selectedHighlightSessionId];
+    const overrides =
+      temporarySessions[selectedHighlightSessionId] ??
+      uiPreferenceData.sessions[selectedHighlightSessionId];
     return effectiveHighlightRules(uiPreferenceData, selectedHighlightSessionId, overrides);
   }, [selectedHighlightSessionId, uiPreferenceData, temporarySessions]);
   const counts = useMemo(() => liveCounts(sessions), [sessions]);
@@ -300,9 +337,10 @@ export default function App() {
       ? registry.error
       : registry.loading && !registry.initializationError
         ? "正在同步会话…"
-        : notice ?? (uiPreferences.readError === null
-          ? null
-          : `高亮偏好读取失败：${uiPreferences.readError}`);
+        : (notice ??
+          (uiPreferences.readError === null
+            ? null
+            : `高亮偏好读取失败：${uiPreferences.readError}`));
 
   /** Preview mode: actions render from the real lifecycle rules but perform
    * nothing, because there is no run behind them to act on. */
@@ -444,9 +482,200 @@ export default function App() {
   const configNameOf = (sessionId: string): string =>
     sessions.find((session) => session.config.id === sessionId)?.config.name ?? sessionId;
 
+  const sceneEligibility = (sessionId: string, action: SceneAction): SceneItemOutcome | null => {
+    const current = registryRef.current;
+    const session = current.sessions.find((item) => item.config.id === sessionId);
+    if (!current.live) return { status: "failed", message: "尚未连接到后端" };
+    if (!session) return { status: "skipped", message: "会话已不存在" };
+    if (session.config.temporary) return { status: "skipped", message: "临时终端不参与场景操作" };
+    if (
+      current.pendingLifecycleActions.has(sessionId) ||
+      current.closingSessionIds.has(sessionId)
+    ) {
+      return { status: "skipped", message: "已有会话操作正在进行" };
+    }
+    const { config, runtime } = session;
+    const allowed = availableActions(config, runtime);
+    if (action === "start") {
+      if (runtime.status === "running" || runtime.status === "starting") {
+        return { status: "skipped", message: "已运行或正在启动" };
+      }
+      if (!allowed.start)
+        return { status: "skipped", message: "当前状态不能启动，请先处理正在停止或尚未结束的运行" };
+    } else {
+      if (config.lifecycle !== "managed" || runtime.external) {
+        return { status: "skipped", message: "Hub 不负责结束此应用的进程" };
+      }
+      if (!allowed.stop || allowed.stopDisabled) {
+        return { status: "skipped", message: "当前无需停止或已有启停操作正在进行" };
+      }
+    }
+    return null;
+  };
+
+  const executeSceneItem = async (
+    sessionId: string,
+    action: SceneAction,
+  ): Promise<SceneItemOutcome> => {
+    const cancelled = (): SceneItemOutcome => ({
+      status: "cancelled",
+      message: "已取消，后续操作不再执行",
+    });
+    if (sceneCancelled.current) return cancelled();
+    const ineligible = sceneEligibility(sessionId, action);
+    if (ineligible) return ineligible;
+    if (action === "stop") {
+      const result = await registryRef.current.stopWithResult(sessionId);
+      return result.ok
+        ? { status: "success", message: "已停止" }
+        : { status: "failed", message: result.message };
+    }
+
+    const session = registryRef.current.sessions.find((item) => item.config.id === sessionId)!;
+    const sessionName = session.config.name;
+    const step = beforeOccupancyCheck({
+      live: registryRef.current.live,
+      port: session.config.port,
+      status: session.runtime.status,
+    });
+    if (step.kind === "check") {
+      const port = session.config.port!;
+      let prompt: NonNullable<typeof occupancyPrompt> | null = null;
+      try {
+        const raw = await invoke<unknown>(PORT_OCCUPANCY_COMMAND, { sessionId });
+        const follow = isPortOccupancyDto(raw)
+          ? afterOccupancyCheck(raw)
+          : ({ kind: "prompt", mode: "unreadable" } as const);
+        if (follow.kind === "prompt") {
+          prompt = {
+            sessionId,
+            sessionName,
+            port: isPortOccupancyDto(raw) ? (raw.port ?? port) : port,
+            mode: follow.mode,
+            rows: follow.mode === "occupied" ? follow.rows : [],
+          };
+        }
+      } catch {
+        prompt = { sessionId, sessionName, port, mode: "unreadable", rows: [] };
+      }
+      if (sceneCancelled.current) return cancelled();
+      if (prompt !== null) {
+        const question = prompt;
+        const proceed = await new Promise<boolean>((resolve) => {
+          occupancyAnswer.current = resolve;
+          setOccupancyPrompt(question);
+        });
+        occupancyAnswer.current = null;
+        if (!proceed || sceneCancelled.current) return cancelled();
+      }
+    }
+    // A user may have left a question open while a tray action changed the run.
+    if (sceneCancelled.current) return cancelled();
+    const changed = sceneEligibility(sessionId, action);
+    if (changed) return changed;
+    let result = await registryRef.current.activateWithResult(sessionId);
+    while (result.ok && result.outcome.choice !== undefined) {
+      if (sceneCancelled.current) return cancelled();
+      const choice = result.outcome.choice;
+      const resolution = await new Promise<OpenResolutionDto | null>((resolve) => {
+        openAnswer.current = resolve;
+        setOpenChoice({ sessionId, sessionName, choice });
+      });
+      openAnswer.current = null;
+      if (resolution === null || sceneCancelled.current) return cancelled();
+      const changed = sceneEligibility(sessionId, action);
+      if (changed) return changed;
+      result = await registryRef.current.resolveOpenWithResult(sessionId, resolution);
+    }
+    if (!result.ok) return { status: "failed", message: result.message };
+    return {
+      status: "success",
+      message:
+        result.outcome.window?.notice ??
+        (result.outcome.started ? "已启动" : "已打开或关联已有实例"),
+    };
+  };
+
+  const sceneRun = useSceneRun({
+    getSession: (id) => registryRef.current.sessions.find((session) => session.config.id === id),
+    execute: executeSceneItem,
+  });
+
+  const cancelScene = () => {
+    sceneCancelled.current = true;
+    sceneRun.cancel();
+    // Submitted commands finish with their real answer. Only an unanswered
+    // question can cancel the current item before a command is sent.
+    if (occupancyAnswer.current !== null) {
+      const answer = occupancyAnswer.current;
+      occupancyAnswer.current = null;
+      setOccupancyPrompt(null);
+      answer(false);
+    }
+    if (openAnswer.current !== null) {
+      const answer = openAnswer.current;
+      openAnswer.current = null;
+      setOpenChoice(null);
+      answer(null);
+    }
+  };
+
+  const onGroupAction = (groupId: string, action: SceneAction) => {
+    if (sceneActive.current || sceneRun.run?.running) {
+      setNotice("请先等待当前组操作结束，或取消后续操作");
+      return;
+    }
+    if (
+      manualStartBusy.current ||
+      occupancyPrompt !== null ||
+      openChoice !== null ||
+      occupancyChecks.current.size > 0 ||
+      sceneGroupsOpen
+    ) {
+      setNotice("请先完成或取消当前确认，再开始组操作");
+      return;
+    }
+    if (!registryRef.current.live) {
+      onPreviewAction(action === "start" ? "启动整组" : "停止整组");
+      return;
+    }
+    const group = uiPreferences.preferences.groups?.find((item) => item.id === groupId);
+    if (!group) {
+      setNotice("此场景分组已不存在");
+      return;
+    }
+    sceneActive.current = true;
+    sceneCancelled.current = false;
+    setDrawerOpen(false);
+    void sceneRun
+      .start(
+        { groupId: group.id, groupName: group.name, sessionIds: [...group.sessionIds] },
+        action,
+      )
+      .finally(() => {
+        sceneActive.current = false;
+      });
+  };
+
+  const saveSceneGroups = async (next: SceneGroup[]) => {
+    setSceneGroupsSaving(true);
+    setSceneGroupsError(null);
+    try {
+      const result = await uiPreferences.saveGroups(next);
+      if (result.ok) setNotice("场景分组已保存");
+      else setSceneGroupsError(result.message ?? "无法保存场景分组");
+      return result;
+    } finally {
+      setSceneGroupsSaving(false);
+    }
+  };
+
   const activate = (sessionId: string) => {
     void registry.activate(sessionId).then((outcome) => {
-      if (outcome === null) return;
+      if (outcome === null) {
+        manualStartBusy.current = false;
+        return;
+      }
       // The Hub found something outside itself it will not decide about (#67):
       // nothing was started and nothing was associated, so there is no notice
       // to show — there is a question to ask.
@@ -458,6 +687,7 @@ export default function App() {
         });
         return;
       }
+      manualStartBusy.current = false;
       const notice = outcome?.window?.notice;
       if (notice) setNotice(notice);
     });
@@ -472,6 +702,15 @@ export default function App() {
    * stay on the path they had before.
    */
   const requestStart = (sessionId: string, previewLabel: string) => {
+    if (
+      sceneActive.current ||
+      manualStartBusy.current ||
+      occupancyPrompt !== null ||
+      openChoice !== null
+    ) {
+      setNotice("请先完成当前启动确认或组操作");
+      return;
+    }
     const session = sessions.find((item) => item.config.id === sessionId);
     const step = beforeOccupancyCheck({
       live: registry.live,
@@ -483,11 +722,13 @@ export default function App() {
       return;
     }
     if (step.kind === "activate") {
+      manualStartBusy.current = true;
       activate(sessionId);
       return;
     }
     const port = session?.config.port;
     if (typeof port !== "number" || occupancyChecks.current.has(sessionId)) return;
+    manualStartBusy.current = true;
     occupancyChecks.current.add(sessionId);
     const sessionName = configNameOf(sessionId);
     const showUnreadable = () => {
@@ -519,6 +760,11 @@ export default function App() {
   };
 
   const cancelOccupancy = () => {
+    if (occupancyAnswer.current !== null) {
+      cancelScene();
+      return;
+    }
+    manualStartBusy.current = false;
     if (afterPromptChoice("cancel") === "stay") setOccupancyPrompt(null);
   };
 
@@ -526,7 +772,22 @@ export default function App() {
     if (occupancyPrompt === null) return;
     const sessionId = occupancyPrompt.sessionId;
     setOccupancyPrompt(null);
+    if (occupancyAnswer.current !== null) {
+      const answer = occupancyAnswer.current;
+      occupancyAnswer.current = null;
+      answer(true);
+      return;
+    }
     if (afterPromptChoice("continue") === "activate") activate(sessionId);
+  };
+
+  const cancelOpen = () => {
+    if (openAnswer.current !== null) {
+      cancelScene();
+      return;
+    }
+    manualStartBusy.current = false;
+    setOpenChoice(null);
   };
 
   /**
@@ -541,7 +802,14 @@ export default function App() {
     if (openChoice === null) return;
     const { sessionId } = openChoice;
     setOpenChoice(null);
+    if (openAnswer.current !== null) {
+      const answer = openAnswer.current;
+      openAnswer.current = null;
+      answer(resolution);
+      return;
+    }
     void registry.resolveOpen(sessionId, resolution).then((outcome) => {
+      manualStartBusy.current = false;
       if (outcome === null) return;
       const fallback =
         resolution.kind === "new"
@@ -647,7 +915,7 @@ export default function App() {
         sessionName={openChoice.sessionName}
         choice={openChoice.choice}
         onResolve={resolveOpen}
-        onClose={() => setOpenChoice(null)}
+        onClose={cancelOpen}
       />
     );
 
@@ -677,13 +945,18 @@ export default function App() {
           if (result.ok) {
             setSaveTerminalTarget(null);
             const target: HighlightRulesTarget = {
-              scope: "session", sessionId: saveTerminalTarget.id, name: form.name, temporary: false,
+              scope: "session",
+              sessionId: saveTerminalTarget.id,
+              name: form.name,
+              temporary: false,
             };
             if (uiPreferences.temporarySessions[saveTerminalTarget.id] !== undefined) {
               const rulesResult = await uiPreferences.save(target, uiPreferences.draftFor(target));
-              setNotice(rulesResult.ok
-                ? `已保存「${form.name}」及高亮规则，下次打开 Hub 仍然可用`
-                : `已保存「${form.name}」的启动配置；高亮规则仍仅本次有效：${rulesResult.message}`);
+              setNotice(
+                rulesResult.ok
+                  ? `已保存「${form.name}」及高亮规则，下次打开 Hub 仍然可用`
+                  : `已保存「${form.name}」的启动配置；高亮规则仍仅本次有效：${rulesResult.message}`,
+              );
             } else {
               setNotice(`已保存「${form.name}」，下次打开 Hub 仍然可用`);
             }
@@ -746,6 +1019,34 @@ export default function App() {
             }}
             onAdd={onCreateTerminal}
             onAddApplication={onOpenAddApplication}
+            onManageGroups={() => {
+              if (!registry.live) {
+                onPreviewAction("场景分组");
+                return;
+              }
+              if (
+                sceneActive.current ||
+                manualStartBusy.current ||
+                occupancyPrompt !== null ||
+                openChoice !== null
+              ) {
+                setNotice("请先完成当前确认或组操作");
+                return;
+              }
+              if (
+                !uiPreferences.loaded ||
+                uiPreferences.loading ||
+                uiPreferences.readError !== null
+              ) {
+                setNotice(uiPreferences.readError ?? "正在读取已保存的场景分组，请稍后重试");
+                return;
+              }
+              setSceneGroupsError(null);
+              setSceneGroupsOpen(true);
+              setDrawerOpen(false);
+            }}
+            onGroupAction={onGroupAction}
+            groupBusy={sceneRun.run?.running ?? false}
             view={railView}
             onViewChange={setRailView}
             portSummary={ports.summary}
@@ -791,7 +1092,14 @@ export default function App() {
                   error={registry.configReportError}
                   sessionCount={diagnosticSessionCount}
                   reloading={configMaintenance.busy}
-                  onReload={registry.live ? () => { setConfigMaintenanceOpen(true); void configMaintenance.controller.reload(); } : undefined}
+                  onReload={
+                    registry.live
+                      ? () => {
+                          setConfigMaintenanceOpen(true);
+                          void configMaintenance.controller.reload();
+                        }
+                      : undefined
+                  }
                 />
                 {!registry.loading && (
                   <div className="workspace__empty-hint">
@@ -816,19 +1124,28 @@ export default function App() {
                   onAction={onSessionAction}
                   closing={registry.closingSessionIds.has(selected.config.id)}
                   pendingAction={registry.pendingLifecycleActions.get(selected.config.id) ?? null}
-                  onOpenHighlightRules={() => setHighlightRulesTarget({
-                    scope: "session",
-                    sessionId: selected.config.id,
-                    name: selected.config.name,
-                    temporary: selected.config.temporary === true,
-                  })}
+                  onOpenHighlightRules={() =>
+                    setHighlightRulesTarget({
+                      scope: "session",
+                      sessionId: selected.config.id,
+                      name: selected.config.name,
+                      temporary: selected.config.temporary === true,
+                    })
+                  }
                 />
                 <ConfigDiagnostics
                   report={registry.configReport}
                   error={registry.configReportError}
                   sessionCount={diagnosticSessionCount}
                   reloading={configMaintenance.busy}
-                  onReload={registry.live ? () => { setConfigMaintenanceOpen(true); void configMaintenance.controller.reload(); } : undefined}
+                  onReload={
+                    registry.live
+                      ? () => {
+                          setConfigMaintenanceOpen(true);
+                          void configMaintenance.controller.reload();
+                        }
+                      : undefined
+                  }
                 />
                 {registry.live && selected.runtime.status === "running" && (
                   <SessionResources key={selected.config.id} sessionId={selected.config.id} />
@@ -899,6 +1216,9 @@ export default function App() {
               }
             />
           )}
+          {sceneRun.run !== null && (
+            <SceneRunPanel run={sceneRun.run} onCancel={cancelScene} onClose={sceneRun.clear} />
+          )}
         </section>
       </div>
       <StatusBar counts={counts} connection={connection} notice={statusNotice} />
@@ -908,25 +1228,46 @@ export default function App() {
       {removeApplicationDialog}
       {openChoiceDialog}
       {occupancyDialog}
+      {sceneGroupsOpen && (
+        <SceneGroupsDialog
+          groups={uiPreferences.preferences.groups ?? []}
+          sessions={sessions.filter((session) => !session.config.temporary)}
+          saving={sceneGroupsSaving || uiPreferences.saving > 0}
+          error={sceneGroupsError}
+          onSave={saveSceneGroups}
+          onClose={() => setSceneGroupsOpen(false)}
+        />
+      )}
       {configMaintenanceOpen && (
-        <ConfigMaintenanceDialog maintenance={configMaintenance} onClose={() => setConfigMaintenanceOpen(false)} />
+        <ConfigMaintenanceDialog
+          maintenance={configMaintenance}
+          onClose={() => setConfigMaintenanceOpen(false)}
+        />
       )}
       {highlightRulesTarget !== null && (
         <HighlightRulesDialog
           key={highlightRulesTarget.scope === "global" ? "global" : highlightRulesTarget.sessionId}
           target={highlightRulesTarget}
-          initial={uiPreferences.loaded || (highlightRulesTarget.scope === "session" && highlightRulesTarget.temporary)
-            ? uiPreferences.draftFor(highlightRulesTarget)
-            : null}
+          initial={
+            uiPreferences.loaded ||
+            (highlightRulesTarget.scope === "session" && highlightRulesTarget.temporary)
+              ? uiPreferences.draftFor(highlightRulesTarget)
+              : null
+          }
           globalRules={uiPreferences.preferences.rules}
           loading={uiPreferences.loading}
           readError={uiPreferences.readError}
-          onReload={() => { void uiPreferences.reload(); }}
+          onReload={() => {
+            void uiPreferences.reload();
+          }}
           onSave={async (target, draft) => {
             const outcome = await uiPreferences.save(target, draft);
-            if (outcome.ok) setNotice(outcome.persistence === "memory"
-              ? "高亮规则已应用 · 仅本次会话有效，未写入磁盘"
-              : "高亮规则已保存");
+            if (outcome.ok)
+              setNotice(
+                outcome.persistence === "memory"
+                  ? "高亮规则已应用 · 仅本次会话有效，未写入磁盘"
+                  : "高亮规则已保存",
+              );
             return outcome;
           }}
           onClose={() => setHighlightRulesTarget(null)}

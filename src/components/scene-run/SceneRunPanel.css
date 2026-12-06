@@ -1,0 +1,108 @@
+.scene-run {
+  flex: none;
+  max-height: 30%;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+  font-size: 12px;
+}
+
+.scene-run__head,
+.scene-run__heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.scene-run__head {
+  justify-content: space-between;
+}
+
+.scene-run__heading strong,
+.scene-run__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scene-run__heading strong {
+  font-weight: 600;
+}
+
+.scene-run__heading > span,
+.scene-run__hint,
+.scene-run__message {
+  color: var(--muted-fg);
+}
+
+.scene-run__heading > span {
+  flex: none;
+}
+
+.scene-run__button {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--secondary);
+  color: var(--fg-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.scene-run__button:hover:not(:disabled) {
+  background: var(--accent-surface);
+}
+
+.scene-run__button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.scene-run__summary,
+.scene-run__hint {
+  margin: 4px 0;
+}
+
+.scene-run__summary {
+  color: var(--fg-dim);
+}
+
+.scene-run__items {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding-left: 24px;
+}
+
+.scene-run__item {
+  display: grid;
+  grid-template-columns: minmax(80px, 1fr) auto;
+  column-gap: 12px;
+  padding: 3px 0;
+  border-top: 1px solid var(--border-soft);
+}
+
+.scene-run__status {
+  color: var(--muted-fg);
+}
+
+.scene-run__status--running {
+  color: var(--status-busy);
+}
+
+.scene-run__status--success {
+  color: var(--status-run);
+}
+
+.scene-run__status--failed {
+  color: var(--status-err);
+}
+
+.scene-run__message {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
