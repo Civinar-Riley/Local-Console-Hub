@@ -1,5 +1,7 @@
 import { useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   ChevronRight,
   FolderPlus,
   Layers,
@@ -76,11 +78,69 @@ export function sessionGroupToggleName(label: string, expanded: boolean): string
  *
  * External is the long list, so it starts folded. Managed and unavailable
  * start open. The same disclosure helpers as session groups decide a search
- * and a title click; this set is only the starting choice, kept apart from
- * the session set.
+ * and title click; port IDs use a `port:` prefix in the shared collapse list
+ * so they cannot collide with scene IDs.
  */
 export function initialCollapsedPortGroups(): ReadonlySet<string> {
-  return new Set(["external"]);
+  return new Set(["port:external"]);
+}
+
+/** Port groups share the controlled collapse list without colliding with scenes. */
+export function portGroupCollapseId(groupId: string): string {
+  return `port:${groupId}`;
+}
+
+/** Reorders only eligible IDs in place, leaving every other ID at its position. */
+export function moveSessionOrder(
+  sessionOrder: readonly string[],
+  reorderableIds: readonly string[],
+  sessionId: string,
+  direction: -1 | 1,
+): string[] {
+  const ids = [...reorderableIds];
+  const index = ids.indexOf(sessionId);
+  const target = index + direction;
+  if (index < 0 || target < 0 || target >= ids.length) return [...sessionOrder];
+  [ids[index], ids[target]] = [ids[target]!, ids[index]!];
+
+  const reorderable = new Set(reorderableIds);
+  const next = [...sessionOrder];
+  let cursor = 0;
+  for (let slot = 0; slot < next.length; slot += 1) {
+    if (reorderable.has(next[slot]!)) {
+      const replacement = ids[cursor];
+      if (replacement !== undefined) next[slot] = replacement;
+      cursor += 1;
+    }
+  }
+  next.push(...ids.slice(cursor));
+  return next;
+}
+
+/** Applies the persisted order only to ungrouped, saved configured sessions. */
+export function orderedConfiguredSessions(
+  items: readonly SessionView[],
+  sessionOrder: readonly string[],
+): SessionView[] {
+  const ordered = [...items];
+  const positions: number[] = [];
+  const movable: SessionView[] = [];
+  ordered.forEach((item, index) => {
+    if (item.config.temporary !== true) {
+      positions.push(index);
+      movable.push(item);
+    }
+  });
+  const orderIndex = new Map(sessionOrder.map((id, index): [string, number] => [id, index]));
+  movable.sort((left, right) => {
+    const leftIndex = orderIndex.get(left.config.id) ?? Number.MAX_SAFE_INTEGER;
+    const rightIndex = orderIndex.get(right.config.id) ?? Number.MAX_SAFE_INTEGER;
+    return leftIndex - rightIndex;
+  });
+  positions.forEach((position, index) => {
+    ordered[position] = movable[index]!;
+  });
+  return ordered;
 }
 
 export interface SidebarProps {
@@ -109,6 +169,10 @@ export interface SidebarProps {
   selectedPortKey?: string;
   onSelectPort?: (key: string) => void;
   portEmpty?: string | null;
+  sessionOrder?: string[];
+  onSessionOrderChange?: (sessionOrder: string[]) => void;
+  collapsedGroupIds?: string[];
+  onCollapsedGroupIdsChange?: (ids: string[]) => void;
 }
 
 /** The compact grouped session rail (UI_STYLE_GUIDE §4). */
@@ -134,13 +198,29 @@ export default function Sidebar({
   selectedPortKey = "",
   onSelectPort,
   portEmpty = null,
+  sessionOrder,
+  onSessionOrderChange,
+  collapsedGroupIds,
+  onCollapsedGroupIdsChange,
 }: SidebarProps) {
   const ports = view === "ports";
-  // Two sets on purpose: a port title must not rewrite a session group's choice.
-  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
-  const [collapsedPortGroups, setCollapsedPortGroups] = useState<ReadonlySet<string>>(() =>
+  const [localCollapsedGroupIds, setLocalCollapsedGroupIds] = useState<ReadonlySet<string>>(() =>
     initialCollapsedPortGroups(),
   );
+  const [localSessionOrder, setLocalSessionOrder] = useState<string[]>([]);
+  const currentCollapsedGroupIds =
+    collapsedGroupIds === undefined ? localCollapsedGroupIds : new Set(collapsedGroupIds);
+  const currentSessionOrder = sessionOrder ?? localSessionOrder;
+
+  const changeCollapsedGroupIds = (next: ReadonlySet<string>) => {
+    if (collapsedGroupIds === undefined) setLocalCollapsedGroupIds(new Set(next));
+    onCollapsedGroupIdsChange?.([...next]);
+  };
+
+  const changeSessionOrder = (next: string[]) => {
+    if (sessionOrder === undefined) setLocalSessionOrder(next);
+    onSessionOrderChange?.(next);
+  };
   return (
     <div className="sidebar">
       <div className="sidebar__head">
@@ -204,9 +284,10 @@ export default function Sidebar({
       {ports ? (
         <div className="sidebar__groups">
           {portGroups.map((group) => {
+            const collapseId = portGroupCollapseId(group.id);
             const expanded = sessionGroupExpanded(
-              collapsedPortGroups,
-              group.id,
+              currentCollapsedGroupIds,
+              collapseId,
               portQuery,
               group.rows.length,
             );
@@ -220,10 +301,10 @@ export default function Sidebar({
                       aria-expanded={expanded}
                       aria-label={sessionGroupToggleName(group.title, expanded)}
                       onClick={() =>
-                        setCollapsedPortGroups((current) =>
+                        changeCollapsedGroupIds(
                           sessionGroupAfterTitleToggle(
-                            current,
-                            group.id,
+                            currentCollapsedGroupIds,
+                            collapseId,
                             portQuery,
                             group.rows.length,
                           ),
@@ -304,11 +385,21 @@ export default function Sidebar({
         <div className="sidebar__groups">
           {groups.map((group) => {
             const expanded = sessionGroupExpanded(
-              collapsedGroups,
+              currentCollapsedGroupIds,
               group.group.id,
               query,
               group.items.length,
             );
+            const items =
+              group.group.id === "configured"
+                ? orderedConfiguredSessions(group.items, currentSessionOrder)
+                : group.items;
+            const reorderableIds =
+              group.group.id === "configured" && !query.trim()
+                ? items
+                    .filter((item) => item.config.temporary !== true)
+                    .map((item) => item.config.id)
+                : [];
             return (
               <section key={group.group.id} className="sidebar__group">
                 <header className="sidebar__group-head">
@@ -319,9 +410,9 @@ export default function Sidebar({
                       aria-expanded={expanded}
                       aria-label={sessionGroupToggleName(group.group.label, expanded)}
                       onClick={() =>
-                        setCollapsedGroups((current) =>
+                        changeCollapsedGroupIds(
                           sessionGroupAfterTitleToggle(
-                            current,
+                            currentCollapsedGroupIds,
                             group.group.id,
                             query,
                             group.items.length,
@@ -368,15 +459,65 @@ export default function Sidebar({
                 </header>
                 {expanded && (
                   <ul className="sidebar__rows">
-                    {group.items.map((item) => (
-                      <SessionRow
-                        key={item.config.id}
-                        item={item}
-                        selected={item.config.id === selectedId}
-                        now={now}
-                        onSelect={onSelect}
-                      />
-                    ))}
+                    {items.map((item) => {
+                      const orderIndex = reorderableIds.indexOf(item.config.id);
+                      const canReorder = orderIndex >= 0;
+                      return (
+                        <li
+                          key={item.config.id}
+                          className={canReorder ? "sidebar__session-entry" : undefined}
+                        >
+                          <SessionRow
+                            item={item}
+                            selected={item.config.id === selectedId}
+                            now={now}
+                            onSelect={onSelect}
+                          />
+                          {canReorder && (
+                            <span className="sidebar__group-actions sidebar__session-order">
+                              <button
+                                type="button"
+                                className="sidebar__group-action"
+                                aria-label={`上移会话 ${item.config.name}`}
+                                title={`上移会话 ${item.config.name}`}
+                                disabled={orderIndex === 0}
+                                onClick={() =>
+                                  changeSessionOrder(
+                                    moveSessionOrder(
+                                      currentSessionOrder,
+                                      reorderableIds,
+                                      item.config.id,
+                                      -1,
+                                    ),
+                                  )
+                                }
+                              >
+                                <ArrowUp size={12} aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                className="sidebar__group-action"
+                                aria-label={`下移会话 ${item.config.name}`}
+                                title={`下移会话 ${item.config.name}`}
+                                disabled={orderIndex === reorderableIds.length - 1}
+                                onClick={() =>
+                                  changeSessionOrder(
+                                    moveSessionOrder(
+                                      currentSessionOrder,
+                                      reorderableIds,
+                                      item.config.id,
+                                      1,
+                                    ),
+                                  )
+                                }
+                              >
+                                <ArrowDown size={12} aria-hidden="true" />
+                              </button>
+                            </span>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </section>
@@ -440,36 +581,34 @@ function SessionRow({ item, selected, now, onSelect }: SessionRowProps) {
     live && isPresent(runtime.startedAt) ? formatDuration(runtime.startedAt, now) : badge.label;
   const meta = sidebarRowMeta(item);
   return (
-    <li>
-      <button
-        type="button"
-        className={`session-row${selected ? " session-row--selected" : ""}`}
-        aria-current={selected ? "true" : undefined}
-        onClick={() => onSelect(config.id)}
-      >
-        <span className={`pip pip--${tone}${pulse ? " pip--pulse" : ""}`} aria-hidden="true" />
-        <span className="session-row__main">
-          <span className="session-row__top">
-            <span className="session-row__name">{config.name}</span>
-            <span className="session-row__tail">{tail}</span>
-          </span>
-          <span className="session-row__meta">
-            {meta.map((chip, index) => (
-              <span
-                key={index}
-                className={[
-                  index > 0 ? "session-row__meta-part" : "",
-                  chip.tone ? `session-row__chip--${chip.tone}` : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
-              >
-                {chip.text}
-              </span>
-            ))}
-          </span>
+    <button
+      type="button"
+      className={`session-row${selected ? " session-row--selected" : ""}`}
+      aria-current={selected ? "true" : undefined}
+      onClick={() => onSelect(config.id)}
+    >
+      <span className={`pip pip--${tone}${pulse ? " pip--pulse" : ""}`} aria-hidden="true" />
+      <span className="session-row__main">
+        <span className="session-row__top">
+          <span className="session-row__name">{config.name}</span>
+          <span className="session-row__tail">{tail}</span>
         </span>
-      </button>
-    </li>
+        <span className="session-row__meta">
+          {meta.map((chip, index) => (
+            <span
+              key={index}
+              className={[
+                index > 0 ? "session-row__meta-part" : "",
+                chip.tone ? `session-row__chip--${chip.tone}` : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+            >
+              {chip.text}
+            </span>
+          ))}
+        </span>
+      </span>
+    </button>
   );
 }

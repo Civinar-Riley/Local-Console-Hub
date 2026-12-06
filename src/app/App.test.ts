@@ -210,6 +210,38 @@ describe("tray session navigation", () => {
   });
 });
 
+describe("backend workspace deep links", () => {
+  it("selects a real backend session whose id is not in the preview fixtures", () => {
+    const source = FIXTURE_SESSIONS[0]!;
+    const id = "backend-only-session";
+    registry.sessions = [
+      {
+        ...source,
+        group: "configured",
+        config: { ...source.config, id: "fallback-session" },
+        runtime: { ...source.runtime, sessionId: "fallback-session" },
+      },
+      {
+        ...source,
+        group: "configured",
+        config: { ...source.config, id, name: "Backend target" },
+        runtime: { ...source.runtime, sessionId: id },
+      },
+    ];
+    vi.stubGlobal("window", {
+      location: { hash: `#session=${id}` },
+      setInterval: vi.fn(),
+      clearInterval: vi.fn(),
+    });
+    navigation.capture = true;
+    navigation.railView = "sessions";
+
+    const markup = render();
+    expect(markup).toContain('aria-current="true"');
+    expect(markup).toContain('<h1 class="session-header__name">Backend target</h1>');
+  });
+});
+
 describe("empty workspace shell", () => {
   it.each(["missing", "loaded"] as const)(
     "keeps navigation and both creation entries with a %s config",

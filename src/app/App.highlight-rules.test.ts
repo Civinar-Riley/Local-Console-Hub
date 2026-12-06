@@ -137,6 +137,7 @@ beforeEach(() => {
     importPreferences: (apply) => apply(),
     save: vi.fn(async () => ({ ok: true as const, persistence: "disk" as const })),
     saveGroups: vi.fn(async () => ({ ok: true as const })),
+    saveLayout: vi.fn(async () => ({ ok: true as const })),
     draftFor: vi.fn(() => ({ rules: [], disabledGlobalRuleIds: [] })),
     rulesFor: vi.fn(() => createDefaultUiPreferences().rules),
   };

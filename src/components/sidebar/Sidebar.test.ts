@@ -6,6 +6,8 @@ import type { ListedPort, PortGroup } from "../../state/ports";
 import type { SessionView } from "../../state/session-view";
 import Sidebar, {
   initialCollapsedPortGroups,
+  moveSessionOrder,
+  portGroupCollapseId,
   sessionGroupAfterTitleToggle,
   sessionGroupExpanded,
   sessionGroupToggleName,
@@ -105,7 +107,9 @@ function visiblePorts(
   query: string,
   rows: readonly ListedPort[],
 ): readonly ListedPort[] {
-  return sessionGroupExpanded(collapsed, groupId, query, rows.length) ? rows : [];
+  return sessionGroupExpanded(collapsed, portGroupCollapseId(groupId), query, rows.length)
+    ? rows
+    : [];
 }
 
 describe("Sidebar", () => {
@@ -228,6 +232,139 @@ describe("Sidebar", () => {
     expect(markup).not.toContain("session-row");
     expect(markup).not.toContain("nginx.exe");
   });
+
+  it("uses controlled IDs for configured, temporary, scene, and port group collapse", () => {
+    const collapsedGroupIds = [
+      "configured",
+      "temporary",
+      "scene:work",
+      "port:managed",
+      "port:external",
+      "port:unavailable",
+    ];
+    const markup = render({
+      groups: [
+        group("configured", "Configured", "", ["Saved"]),
+        group("temporary", "Temporary", "", ["Scratch"]),
+        { ...group("scene:work", "工作", "", ["Scene app"]), sceneId: "work" },
+      ],
+      collapsedGroupIds,
+    });
+    const portMarkup = render({
+      view: "ports",
+      portGroups: [
+        portGroup("managed", "受管", "", [listener(8188, "managed.exe", "session")]),
+        portGroup("external", "外部", "", [listener(54321, "external.exe")]),
+        portGroup("unavailable", "信息不可用", "", [listener(7777, "unknown.exe", "unavailable")]),
+      ],
+      collapsedGroupIds,
+    });
+
+    expect(markup).toContain('aria-label="Configured，已折叠"');
+    expect(markup).toContain('aria-label="Temporary，已折叠"');
+    expect(markup).toContain('aria-label="工作，已折叠"');
+    expect(portMarkup).toContain('aria-label="受管，已折叠"');
+    expect(portMarkup).toContain('aria-label="外部，已折叠"');
+    expect(portMarkup).toContain('aria-label="信息不可用，已折叠"');
+  });
+
+  it("temporarily opens matching collapsed groups without reporting a saved change", () => {
+    const onCollapsedGroupIdsChange = vi.fn();
+    const collapsedGroupIds = ["configured"];
+    const matching = render({
+      groups: [group("configured", "Configured", "", ["ComfyUI"])],
+      query: "comfy",
+      collapsedGroupIds,
+      onCollapsedGroupIdsChange,
+    });
+    const cleared = render({
+      groups: [group("configured", "Configured", "", ["ComfyUI"])],
+      query: "",
+      collapsedGroupIds,
+      onCollapsedGroupIdsChange,
+    });
+
+    expect(matching).toContain('aria-label="Configured，已展开"');
+    expect(cleared).toContain('aria-label="Configured，已折叠"');
+    expect(onCollapsedGroupIdsChange).not.toHaveBeenCalled();
+    expect(collapsedGroupIds).toEqual(["configured"]);
+  });
+
+  it("shows manual move controls only for ungrouped saved sessions and disables the ends", () => {
+    const markup = render({
+      groups: [
+        group("configured", "Configured", "", ["Alpha", "Beta"]),
+        { ...group("scene:work", "工作", "", ["Scene A", "Scene B"]), sceneId: "work" },
+        group("temporary", "Temporary", "", ["Scratch"]),
+      ],
+      sessionOrder: ["beta", "alpha", "scene a", "scene b", "scratch"],
+    });
+    const rowNames = [...markup.matchAll(/class="session-row__name">([^<]+)</g)].map(
+      (match) => match[1],
+    );
+
+    expect(rowNames).toEqual(["Beta", "Alpha", "Scene A", "Scene B", "Scratch"]);
+    expect(markup).toMatch(/aria-label="上移会话 Beta"[^>]*disabled/);
+    expect(markup).toMatch(/aria-label="下移会话 Alpha"[^>]*disabled/);
+    expect(markup).not.toMatch(/aria-label="上移会话 Alpha"[^>]*disabled/);
+    expect(markup).not.toContain('aria-label="上移会话 Scene A"');
+    expect(markup).not.toContain('aria-label="上移会话 Scratch"');
+  });
+
+  it("keeps partial search results from moving hidden sessions", () => {
+    const onSessionOrderChange = vi.fn();
+    const markup = render({
+      groups: [group("configured", "Configured", "", ["Beta", "Gamma"])],
+      query: "matching",
+      sessionOrder: [],
+      onSessionOrderChange,
+    });
+
+    expect(markup).toContain("Beta");
+    expect(markup).toContain("Gamma");
+    expect(markup).not.toContain('aria-label="上移会话');
+    expect(markup).not.toContain('aria-label="下移会话');
+    expect(onSessionOrderChange).not.toHaveBeenCalled();
+
+    const cleared = render({
+      groups: [group("configured", "Configured", "", ["Alpha", "Beta", "Gamma"])],
+      query: "",
+      sessionOrder: [],
+    });
+    expect(
+      [...cleared.matchAll(/class="session-row__name">([^<]+)</g)].map((match) => match[1]),
+    ).toEqual(["Alpha", "Beta", "Gamma"]);
+    expect(cleared).toContain('aria-label="上移会话 Beta"');
+  });
+
+  it("moves ungrouped IDs while preserving the full session order and scene order", () => {
+    const sessionOrder = ["alpha", "scene-a", "beta", "missing", "scene-b", "gamma"];
+    const moved = moveSessionOrder(sessionOrder, ["alpha", "beta", "gamma"], "gamma", -1);
+    const boundary = moveSessionOrder(sessionOrder, ["alpha", "beta", "gamma"], "alpha", -1);
+
+    expect(moved).toEqual(["alpha", "scene-a", "gamma", "missing", "scene-b", "beta"]);
+    expect(boundary).toEqual(sessionOrder);
+    expect(sessionOrder).toEqual(["alpha", "scene-a", "beta", "missing", "scene-b", "gamma"]);
+  });
+
+  it("does not reorder scene membership when sessionOrder is supplied", () => {
+    const markup = render({
+      groups: [
+        {
+          ...group("scene:work", "工作", "", ["Second", "First"]),
+          sceneId: "work",
+        },
+      ],
+      sessionOrder: ["first", "second"],
+    });
+    const rowNames = [...markup.matchAll(/class="session-row__name">([^<]+)</g)].map(
+      (match) => match[1],
+    );
+
+    expect(rowNames).toEqual(["Second", "First"]);
+    expect(markup).not.toContain('aria-label="上移会话 Second"');
+    expect(markup).not.toContain('aria-label="上移会话 First"');
+  });
 });
 
 describe("session group collapse", () => {
@@ -282,7 +419,7 @@ describe("port group collapse", () => {
   it("starts with external collapsed and the other port groups expanded", () => {
     const collapsed = initialCollapsedPortGroups();
 
-    expect([...collapsed]).toEqual(["external"]);
+    expect([...collapsed]).toEqual(["port:external"]);
     expect(visiblePorts(collapsed, "external", "", external)).toEqual([]);
     expect(visiblePorts(collapsed, "managed", "", managed)).toEqual(managed);
     expect(visiblePorts(collapsed, "unavailable", "", unavailable)).toEqual(unavailable);
@@ -291,37 +428,42 @@ describe("port group collapse", () => {
   });
 
   it("toggles one port group from its title and leaves the others as they were", () => {
-    const opened = sessionGroupAfterTitleToggle(initialCollapsedPortGroups(), "external", "", 2);
+    const opened = sessionGroupAfterTitleToggle(
+      initialCollapsedPortGroups(),
+      "port:external",
+      "",
+      2,
+    );
     expect(visiblePorts(opened, "external", "", external)).toEqual(external);
     expect(visiblePorts(opened, "managed", "", managed)).toEqual(managed);
     expect(sessionGroupToggleName("外部", true)).toBe("外部，已展开");
 
-    const shut = sessionGroupAfterTitleToggle(opened, "external", "", 2);
+    const shut = sessionGroupAfterTitleToggle(opened, "port:external", "", 2);
     expect(visiblePorts(shut, "external", "", external)).toEqual([]);
 
     const foldedManaged = sessionGroupAfterTitleToggle(
       initialCollapsedPortGroups(),
-      "managed",
+      "port:managed",
       "",
       1,
     );
     expect(visiblePorts(foldedManaged, "managed", "", managed)).toEqual([]);
     expect(visiblePorts(foldedManaged, "unavailable", "", unavailable)).toEqual(unavailable);
     expect(visiblePorts(foldedManaged, "external", "", external)).toEqual([]);
-    const reopened = sessionGroupAfterTitleToggle(foldedManaged, "managed", "", 1);
+    const reopened = sessionGroupAfterTitleToggle(foldedManaged, "port:managed", "", 1);
     expect(visiblePorts(reopened, "managed", "", managed)).toEqual(managed);
   });
 
   it("opens external for a search hit, then restores the stored choice when the query is cleared", () => {
     const collapsed = initialCollapsedPortGroups();
     expect(visiblePorts(collapsed, "external", "nginx", [external[0]])).toEqual([external[0]]);
-    expect([...collapsed]).toEqual(["external"]);
+    expect([...collapsed]).toEqual(["port:external"]);
     expect(visiblePorts(collapsed, "external", "no-such-port", [])).toEqual([]);
     expect(visiblePorts(collapsed, "external", "", external)).toEqual([]);
     expect(visiblePorts(collapsed, "external", "   ", external)).toEqual([]);
 
-    const opened = sessionGroupAfterTitleToggle(collapsed, "external", "", external.length);
-    expect(opened.has("external")).toBe(false);
+    const opened = sessionGroupAfterTitleToggle(collapsed, "port:external", "", external.length);
+    expect(opened.has("port:external")).toBe(false);
     expect(visiblePorts(opened, "external", "nginx", [external[0]])).toEqual([external[0]]);
     expect(visiblePorts(opened, "external", "", external)).toEqual(external);
   });
@@ -329,12 +471,12 @@ describe("port group collapse", () => {
   it("does not let a port title toggle rewrite the session collapse set", () => {
     const sessions = new Set<string>();
     const ports = initialCollapsedPortGroups();
-    const nextPorts = sessionGroupAfterTitleToggle(ports, "managed", "", 1);
+    const nextPorts = sessionGroupAfterTitleToggle(ports, "port:managed", "", 1);
     const nextSessions = sessionGroupAfterTitleToggle(sessions, "configured", "", 2);
 
-    expect(ports.has("external")).toBe(true);
-    expect(ports.has("managed")).toBe(false);
-    expect([...nextPorts].sort()).toEqual(["external", "managed"]);
+    expect(ports.has("port:external")).toBe(true);
+    expect(ports.has("port:managed")).toBe(false);
+    expect([...nextPorts].sort()).toEqual(["port:external", "port:managed"]);
     expect([...nextSessions]).toEqual(["configured"]);
     expect(nextSessions.has("external")).toBe(false);
     expect(nextPorts.has("configured")).toBe(false);

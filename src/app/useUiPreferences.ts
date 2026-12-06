@@ -1,7 +1,13 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createDefaultUiPreferences, effectiveHighlightRules } from "../state/highlight-rules";
-import type { HighlightSessionOverrides, SceneGroup, UiPreferences } from "../types/ui-preferences";
+import type {
+  HighlightSessionOverrides,
+  SceneGroup,
+  UiPreferences,
+  WorkspaceLayout,
+} from "../types/ui-preferences";
+import { createDefaultWorkspaceLayout, isWorkspaceLayout } from "../state/workspace-layout";
 import {
   copyOverrides,
   isUiPreferences,
@@ -169,6 +175,54 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     return operation;
   };
 
+  const saveLayout = (
+    patch: Partial<WorkspaceLayout>,
+  ): Promise<{ ok: boolean; message?: string }> => {
+    // Freeze only the changed fields. Unchanged fields must come from the snapshot
+    // when the queued write runs, including any intervening import or layout edit.
+    const draft: Partial<WorkspaceLayout> = {
+      ...(patch.sessionOrder === undefined ? {} : { sessionOrder: [...patch.sessionOrder] }),
+      ...(patch.collapsedGroupIds === undefined
+        ? {}
+        : { collapsedGroupIds: [...patch.collapsedGroupIds] }),
+      ...(patch.selectedSessionId === undefined
+        ? {}
+        : { selectedSessionId: patch.selectedSessionId }),
+      ...(patch.lastLaunchSessionIds === undefined
+        ? {}
+        : { lastLaunchSessionIds: [...patch.lastLaunchSessionIds] }),
+    };
+    if (!isWorkspaceLayout({ ...createDefaultWorkspaceLayout(), ...draft })) {
+      return Promise.resolve({ ok: false, message: "布局格式无效，请检查会话标识和重复项。" });
+    }
+    if (!snapshot.loaded || snapshot.loading || snapshot.readError !== null) {
+      return Promise.resolve({
+        ok: false,
+        message: snapshot.readError ?? "尚未读取已保存偏好，请先重试读取。",
+      });
+    }
+    ++readRequest;
+    update({ saving: snapshot.saving + 1 });
+    const operation = writes.then(async () => {
+      try {
+        const layout = {
+          ...(snapshot.preferences.layout ?? createDefaultWorkspaceLayout()),
+          ...draft,
+        };
+        const raw = await host.save({ ...snapshot.preferences, layout });
+        if (!isUiPreferences(raw)) throw new Error("保存回复格式无效，尚未确认布局已保存。");
+        update({ preferences: raw });
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, message: preferencesError(error, "无法保存布局。") };
+      } finally {
+        update({ saving: snapshot.saving - 1 });
+      }
+    });
+    writes = operation;
+    return operation;
+  };
+
   const overridesFor = (sessionId: string) =>
     snapshot.temporarySessions[sessionId] ?? snapshot.preferences.sessions[sessionId];
 
@@ -186,6 +240,7 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     },
     save,
     saveGroups,
+    saveLayout,
     importPreferences,
     draftFor(target: HighlightRulesTarget): HighlightSessionOverrides {
       return target.scope === "global"
@@ -209,6 +264,7 @@ export function useUiPreferences() {
     reload: store.reload,
     save: store.save,
     saveGroups: store.saveGroups,
+    saveLayout: store.saveLayout,
     importPreferences: store.importPreferences,
     draftFor: store.draftFor,
     rulesFor: store.rulesFor,

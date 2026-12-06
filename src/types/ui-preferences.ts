@@ -17,12 +17,21 @@ export interface SceneGroup {
   sessionIds: string[];
 }
 
+export interface WorkspaceLayout {
+  sessionOrder: string[];
+  collapsedGroupIds: string[];
+  selectedSessionId: string | null;
+  lastLaunchSessionIds: string[];
+}
+
 export interface UiPreferences {
   schemaVersion: 1;
   rules: HighlightRule[];
   sessions: Record<string, HighlightSessionOverrides>;
   /** Absence preserves legacy backup behavior; [] explicitly clears groups. */
   groups?: SceneGroup[];
+  /** Missing on legacy files; workspace-specific and still schemaVersion 1. */
+  layout?: WorkspaceLayout;
 }
 
 export interface UiPreferencesError {

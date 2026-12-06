@@ -83,6 +83,21 @@ describe("scene groups", () => {
     );
   });
 
+  it("accepts v1 preferences with or without layout and validates present layout values", () => {
+    const defaults = createDefaultUiPreferences();
+    const layout = {
+      sessionOrder: ["saved"],
+      collapsedGroupIds: ["scene:work:folder"],
+      selectedSessionId: null,
+      lastLaunchSessionIds: [],
+    };
+    expect(isUiPreferences(defaults)).toBe(true);
+    expect(isUiPreferences({ ...defaults, layout })).toBe(true);
+    expect(
+      isUiPreferences({ ...defaults, layout: { ...layout, collapsedGroupIds: ["", ""] } }),
+    ).toBe(false);
+  });
+
   it.each(
     [
       [{ id: "中文", name: "工作", sessionIds: [] }],

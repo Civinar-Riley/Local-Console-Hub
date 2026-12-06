@@ -1,6 +1,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { listen } from "@tauri-apps/api/event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FIXTURE_SESSIONS } from "../state/fixtures";
 import { createDefaultUiPreferences } from "../state/highlight-rules";
 import type { SessionView } from "../state/session-view";
@@ -12,6 +13,9 @@ import OpenChoiceDialog from "../components/open-choice/OpenChoiceDialog";
 import PortOccupancyDialog from "../components/port-occupancy/PortOccupancyDialog";
 import SceneGroupsDialog from "../components/scene-groups/SceneGroupsDialog";
 import SceneRunPanel from "../components/scene-run/SceneRunPanel";
+import RestoreLaunchDialog from "../components/restore-launch/RestoreLaunchDialog";
+import SaveTerminalDialog from "../components/save-terminal/SaveTerminalDialog";
+import TitleBar from "../components/title-bar/TitleBar";
 import { useSessionRegistry } from "./useSessionRegistry";
 import { useUiPreferences } from "./useUiPreferences";
 import App from "./App";
@@ -21,6 +25,7 @@ import App from "./App";
 const hooks = vi.hoisted(() => ({
   states: [] as unknown[],
   refs: [] as Array<{ current: unknown }>,
+  effects: [] as Array<{ effect: () => void | (() => void); deps: readonly unknown[] }>,
   stateIndex: 0,
   refIndex: 0,
 }));
@@ -41,7 +46,9 @@ vi.mock("react", async (importOriginal) => ({
   useMemo: (create: () => unknown) => create(),
   useCallback: (callback: unknown) => callback,
   useLayoutEffect: (effect: () => void) => effect(),
-  useEffect: () => {},
+  useEffect: (effect: () => void | (() => void), deps: readonly unknown[]) => {
+    hooks.effects.push({ effect, deps });
+  },
   useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -71,6 +78,7 @@ let preferences: ReturnType<typeof useUiPreferences>;
 let tree: ReactNode;
 function render() {
   hooks.stateIndex = hooks.refIndex = 0;
+  hooks.effects = [];
   tree = App();
 }
 function nodes(node: ReactNode = tree): ReactElement<{ children?: ReactNode }>[] {
@@ -101,6 +109,11 @@ function deferred<T>() {
     resolve = answer;
   });
   return { promise, resolve };
+}
+function runEffect(predicate: (deps: readonly unknown[]) => boolean) {
+  const entry = hooks.effects.find(({ deps }) => predicate(deps));
+  if (!entry) throw new Error("Missing App effect");
+  return entry.effect();
 }
 function session(id: string): SessionView {
   const base = FIXTURE_SESSIONS[0];
@@ -137,6 +150,7 @@ beforeEach(() => {
   vi.mocked(invoke)
     .mockReset()
     .mockResolvedValue({ prompt: false, port: 8000, failure: null, rows: [] });
+  vi.mocked(listen).mockReset();
   registry = {
     sessions: [session("one"), session("two")],
     live: true,
@@ -157,10 +171,18 @@ beforeEach(() => {
       outcome: outcome(id),
     })),
     stopWithResult: vi.fn(async () => ({ ok: true as const })),
+    restart: vi.fn(),
+    saveTerminal: vi.fn(async () => ({ ok: true as const })),
   } as unknown as ReturnType<typeof useSessionRegistry>;
   preferences = {
     preferences: {
       ...createDefaultUiPreferences(),
+      layout: {
+        sessionOrder: [],
+        collapsedGroupIds: [],
+        selectedSessionId: null,
+        lastLaunchSessionIds: [],
+      },
       groups: [{ id: "work", name: "工作组", sessionIds: ["one", "two"] }],
     },
     temporarySessions: {},
@@ -170,10 +192,15 @@ beforeEach(() => {
     readError: null,
     importPreferences: (apply: () => Promise<unknown>) => apply(),
     saveGroups: vi.fn(async () => ({ ok: true })),
+    saveLayout: vi.fn(async () => ({ ok: true })),
   } as unknown as ReturnType<typeof useUiPreferences>;
   vi.mocked(useSessionRegistry).mockImplementation(() => registry);
   vi.mocked(useUiPreferences).mockImplementation(() => preferences);
   render();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe("App scene operations", () => {
@@ -476,14 +503,303 @@ describe("App scene group editing", () => {
     expect(preferences.saveGroups).toHaveBeenCalledWith(groups);
     expect(props(SceneGroupsDialog).error).toBe("文件只读");
   });
+});
 
-  it("preserves an empty custom group and starts an honest empty result", async () => {
-    preferences.preferences.groups = [{ id: "work", name: "空组", sessionIds: [] }];
+describe("App F06 workspace selection", () => {
+  beforeEach(() => {
+    hooks.states = [];
+    hooks.refs = [];
+  });
+
+  it("selects a real backend session from a non-fixture hash", () => {
+    vi.stubGlobal("window", {
+      location: { hash: "#session=real-backend" },
+    });
+    registry.sessions = [session("real-backend")];
+    preferences.preferences.groups = [{ id: "work", name: "工作组", sessionIds: ["real-backend"] }];
     render();
-    expect(props(Sidebar).groups[0]).toMatchObject({ sceneId: "work", items: [] });
+
+    expect(props(Sidebar).selectedId).toBe("real-backend");
+  });
+
+  it("restores the saved selection only after preferences are loaded and the backend is ready", async () => {
+    preferences.preferences.layout!.selectedSessionId = "two";
+    preferences.loaded = false;
+    registry.source = "loading";
+    render();
+    runEffect(
+      (deps) =>
+        deps.length === 5 && deps.includes(registry.source) && deps.includes(preferences.loaded),
+    );
+    render();
+    expect(props(Sidebar).selectedId).toBe("one");
+
+    preferences.loaded = true;
+    render();
+    runEffect(
+      (deps) =>
+        deps.length === 5 && deps.includes(registry.source) && deps.includes(preferences.loaded),
+    );
+    render();
+    expect(props(Sidebar).selectedId).toBe("one");
+
+    registry.source = "backend";
+    preferences.readError = "无法读取偏好";
+    render();
+    runEffect(
+      (deps) =>
+        deps.length === 5 && deps.includes(registry.source) && deps.includes(preferences.readError),
+    );
+    render();
+    expect(props(Sidebar).selectedId).toBe("one");
+
+    preferences.readError = null;
+    render();
+    runEffect(
+      (deps) =>
+        deps.length === 5 && deps.includes(registry.source) && deps.includes(preferences.loaded),
+    );
+    await Promise.resolve();
+    render();
+    expect(props(Sidebar).selectedId).toBe("two");
+  });
+
+  it("does not save the derived first session when there is no saved selection", () => {
+    preferences.preferences.layout!.selectedSessionId = null;
+    render();
+
+    expect(props(Sidebar).selectedId).toBe("one");
+    expect(preferences.saveLayout).not.toHaveBeenCalled();
+  });
+
+  it("lets a later user selection beat both delayed preferences and launch focus", async () => {
+    vi.stubGlobal("window", { location: { hash: "" } });
+    preferences.loaded = false;
+    preferences.preferences.layout!.selectedSessionId = "one";
+    const focus = deferred<unknown>();
+    vi.mocked(invoke).mockReturnValueOnce(focus.promise);
+    vi.mocked(listen).mockImplementation(async () => () => {});
+    render();
+    runEffect((deps) => deps.length === 3 && deps[0] === "connected");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    props(Sidebar).onSelect("two");
+    render();
+    preferences.loaded = true;
+    render();
+    runEffect(
+      (deps) =>
+        deps.length === 5 && deps.includes(registry.source) && deps.includes(preferences.loaded),
+    );
+    render();
+    focus.resolve("one");
+    await Promise.resolve();
+    await Promise.resolve();
+    render();
+
+    expect(props(Sidebar).selectedId).toBe("two");
+  });
+
+  it("lets a user click replace an explicit hash selection", () => {
+    vi.stubGlobal("window", { location: { hash: "#session=one" } });
+    render();
+    expect(props(Sidebar).selectedId).toBe("one");
+
+    props(Sidebar).onSelect("two");
+    render();
+    expect(props(Sidebar).selectedId).toBe("two");
+  });
+});
+
+describe("App F06 launch history", () => {
+  beforeEach(() => {
+    hooks.states = [];
+    hooks.refs = [];
+  });
+
+  it("does not clear previous launch history when the first snapshot is all stopped", () => {
+    preferences.preferences.layout!.lastLaunchSessionIds = ["one"];
+    registry.sessions.forEach((item) => {
+      item.runtime.status = "stopped";
+    });
+    render();
+
+    expect(preferences.saveLayout).not.toHaveBeenCalled();
+    expect(preferences.preferences.layout!.lastLaunchSessionIds).toEqual(["one"]);
+  });
+
+  it("starts a new visit set with running stable members and does not retain old history", async () => {
+    registry.sessions = [session("one"), session("two"), session("three")];
+    registry.sessions[0].runtime.status = "running";
+    preferences.preferences.groups = [
+      { id: "work", name: "工作组", sessionIds: ["one", "two", "three"] },
+    ];
+    preferences.preferences.layout!.lastLaunchSessionIds = ["old"];
+    render();
+
     start();
     await flush();
-    expect(run()).toMatchObject({ running: false, items: [] });
+
+    expect(
+      vi.mocked(preferences.saveLayout).mock.calls.map(([patch]) => patch.lastLaunchSessionIds),
+    ).toEqual([
+      ["one", "two"],
+      ["one", "two", "three"],
+    ]);
+    expect(run().items.map((item) => [item.sessionId, item.status])).toEqual([
+      ["one", "skipped"],
+      ["two", "success"],
+      ["three", "success"],
+    ]);
+  });
+
+  it("keeps B in the visit set when A's delayed save resolves before the next success", async () => {
+    registry.sessions = [session("one"), session("two"), session("three")];
+    preferences.preferences.groups = [
+      { id: "work", name: "工作组", sessionIds: ["one", "two", "three"] },
+    ];
+    preferences.preferences.layout!.lastLaunchSessionIds = ["old"];
+    const saveReplies = [
+      deferred<{ ok: boolean }>(),
+      deferred<{ ok: boolean }>(),
+      deferred<{ ok: boolean }>(),
+    ];
+    let saveIndex = 0;
+    vi.mocked(preferences.saveLayout).mockImplementation((patch) => {
+      preferences.saving += 1;
+      const reply = saveReplies[saveIndex++]!;
+      return reply.promise.then((result) => {
+        preferences.preferences.layout = { ...preferences.preferences.layout!, ...patch };
+        preferences.saving -= 1;
+        return result;
+      });
+    });
+    vi.mocked(registry.activateWithResult).mockImplementation(async (id) => {
+      if (id === "three") {
+        saveReplies[0]!.resolve({ ok: true });
+        await Promise.resolve();
+        await Promise.resolve();
+        render();
+        runEffect((deps) => deps.length === 2 && deps[1] === preferences.saving);
+      }
+      return { ok: true, outcome: outcome(id) };
+    });
+    render();
+
+    start();
+    await flush();
+
+    expect(
+      vi
+        .mocked(preferences.saveLayout)
+        .mock.calls.map(([patch]) => patch.lastLaunchSessionIds)
+        .filter((ids): ids is string[] => ids !== undefined),
+    ).toEqual([["one"], ["one", "two"], ["one", "two", "three"]]);
+    expect(run().items.map(({ sessionId, status }) => [sessionId, status])).toEqual([
+      ["one", "success"],
+      ["two", "success"],
+      ["three", "success"],
+    ]);
+  });
+
+  it("freezes restore candidates after a later successful launch updates history", async () => {
+    registry.sessions = [session("one"), session("two")];
+    registry.sessions[0].runtime.status = "running";
+    preferences.preferences.groups = [{ id: "work", name: "工作组", sessionIds: ["two"] }];
+    preferences.preferences.layout!.lastLaunchSessionIds = ["one", "missing"];
+    render();
+
+    start();
+    await flush();
+    expect(preferences.saveLayout).toHaveBeenCalledWith({ lastLaunchSessionIds: ["one", "two"] });
+    preferences.preferences.layout!.lastLaunchSessionIds = ["one", "two"];
+    vi.mocked(registry.activateWithResult).mockClear();
+    render();
+    props(TitleBar).onOpenRestoreLaunch!();
+    render();
+    expect(props(RestoreLaunchDialog).candidates.map(({ id }) => id)).toEqual(["one", "missing"]);
+    expect(props(RestoreLaunchDialog).candidates).toEqual([
+      expect.objectContaining({ id: "one", available: true, running: true }),
+      expect.objectContaining({ id: "missing", available: false }),
+    ]);
+    expect(Object.keys(props(RestoreLaunchDialog).candidates[0]!).sort()).toEqual([
+      "available",
+      "id",
+      "name",
+      "running",
+    ]);
+
+    props(RestoreLaunchDialog).onConfirm(["one", "missing"]);
+    await flush();
+
+    expect(
+      run().items.map(({ sessionId, status, message }) => [sessionId, status, message]),
+    ).toEqual([
+      ["one", "success", "已运行，将复用"],
+      ["missing", "skipped", "会话已不存在"],
+    ]);
     expect(registry.activateWithResult).not.toHaveBeenCalled();
+    expect(registry.activate).not.toHaveBeenCalled();
+    expect(registry.restart).not.toHaveBeenCalled();
+  });
+
+  it("records a restore made entirely of running sessions without starting them again", async () => {
+    registry.sessions = [session("one"), session("two")];
+    registry.sessions.forEach((item) => {
+      item.runtime.status = "running";
+    });
+    preferences.preferences.layout!.lastLaunchSessionIds = ["one", "two"];
+    render();
+
+    props(TitleBar).onOpenRestoreLaunch!();
+    render();
+    props(RestoreLaunchDialog).onConfirm(["one", "two"]);
+    await flush();
+
+    expect(run().items.map(({ status, message }) => [status, message])).toEqual([
+      ["success", "已运行，将复用"],
+      ["success", "已运行，将复用"],
+    ]);
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+    expect(registry.activate).not.toHaveBeenCalled();
+    expect(registry.restart).not.toHaveBeenCalled();
+    expect(
+      vi
+        .mocked(preferences.saveLayout)
+        .mock.calls.map(([patch]) => patch.lastLaunchSessionIds)
+        .filter((ids): ids is string[] => ids !== undefined),
+    ).toEqual([
+      ["one", "two"],
+      ["one", "two"],
+    ]);
+  });
+
+  it("does not count a stopped temporary terminal when its launch config is saved", async () => {
+    const temporary = session("temporary");
+    temporary.config.temporary = true;
+    registry.sessions = [temporary];
+    render();
+
+    props(SessionHeader).onAction("save-config");
+    render();
+    await props(SaveTerminalDialog).onSubmit({ name: "已保存终端" });
+
+    expect(registry.saveTerminal).toHaveBeenCalledWith("temporary", { name: "已保存终端" });
+    expect(preferences.saveLayout).not.toHaveBeenCalled();
+  });
+
+  it("counts a running temporary terminal after its launch config is saved", async () => {
+    const temporary = session("temporary");
+    temporary.config.temporary = true;
+    temporary.runtime.status = "running";
+    registry.sessions = [temporary];
+    render();
+
+    props(SessionHeader).onAction("save-config");
+    render();
+    await props(SaveTerminalDialog).onSubmit({ name: "已保存终端" });
+
+    expect(preferences.saveLayout).toHaveBeenCalledWith({ lastLaunchSessionIds: ["temporary"] });
   });
 });

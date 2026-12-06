@@ -30,15 +30,20 @@ import OpenChoiceDialog from "../components/open-choice/OpenChoiceDialog";
 import PortOccupancyDialog from "../components/port-occupancy/PortOccupancyDialog";
 import SceneGroupsDialog from "../components/scene-groups/SceneGroupsDialog";
 import SceneRunPanel from "../components/scene-run/SceneRunPanel";
+import RestoreLaunchDialog from "../components/restore-launch/RestoreLaunchDialog";
 import { useSceneRun } from "./useSceneRun";
 import { sceneSessionGroups } from "../state/scene-groups";
 import type { SceneAction, SceneItemOutcome } from "../types/scene-run";
-import type { SceneGroup } from "../types/ui-preferences";
+import type { SceneGroup, WorkspaceLayout } from "../types/ui-preferences";
+import {
+  createDefaultWorkspaceLayout,
+  requestedSessionId,
+  usedLaunchSessionIds,
+} from "../state/workspace-layout";
 import type { NewApplicationFormDto, SaveTerminalFormDto, SessionConfigDto } from "../types/config";
 import type { SessionView } from "../state/session-view";
 import {
   availableActions,
-  initialSelectedSessionId,
   isReady,
   isStandalone,
   liveCounts,
@@ -52,7 +57,7 @@ import {
   beforeOccupancyCheck,
   describeOccupants,
 } from "../state/port-occupancy";
-import { DEFAULT_SELECTED_SESSION_ID, FIXTURE_GROUPS, FIXTURE_SESSIONS } from "../state/fixtures";
+import { DEFAULT_SELECTED_SESSION_ID, FIXTURE_GROUPS } from "../state/fixtures";
 import { effectiveHighlightRules } from "../state/highlight-rules";
 import { LIVE_GROUPS } from "../state/session-view";
 import type { WorkspaceTab } from "../state/view";
@@ -117,13 +122,14 @@ export default function App() {
   const discovery = useApplicationDiscovery();
   const sessions = registry.sessions;
 
-  // `#session=<id>` deep link (tray/restore surfaces can target a session).
+  // Keep the raw deep-link id. It must survive the preview-to-backend handoff;
+  // filtering it against fixture ids would discard a real backend session.
+  const initialHashSessionId =
+    typeof window === "undefined" ? null : requestedSessionId(window.location.hash);
+  const selectionIntent = useRef(initialHashSessionId === null ? 0 : 1);
+  const initialHashWasExplicit = initialHashSessionId !== null;
   const [selectedId, setSelectedId] = useState(
-    () =>
-      initialSelectedSessionId(
-        typeof window === "undefined" ? null : window.location.hash,
-        FIXTURE_SESSIONS.map((session) => session.config.id),
-      ) || DEFAULT_SELECTED_SESSION_ID,
+    () => initialHashSessionId ?? DEFAULT_SELECTED_SESSION_ID,
   );
   const [tab, setTab] = useState<WorkspaceTab>("terminal");
   const [query, setQuery] = useState("");
@@ -139,6 +145,42 @@ export default function App() {
     setNoticeText(message);
     setNoticeAt(Date.now());
   }, []);
+  const persistedLayout = uiPreferences.preferences.layout ?? createDefaultWorkspaceLayout();
+  const [layoutDraft, setLayoutDraft] = useState<WorkspaceLayout>(persistedLayout);
+  const layoutDraftRef = useRef(layoutDraft);
+  const persistedLayoutRef = useRef(JSON.stringify(persistedLayout));
+  const [restoreLaunchIds, setRestoreLaunchIds] = useState<string[] | null>(null);
+  const launchVisitStartedRef = useRef(false);
+  const visitLaunchIdsRef = useRef<string[] | null>(null);
+  const savedSelectionAppliedRef = useRef(false);
+
+  useEffect(() => {
+    if (uiPreferences.saving > 0) return;
+    const serialized = JSON.stringify(persistedLayout);
+    if (serialized === persistedLayoutRef.current) return;
+    persistedLayoutRef.current = serialized;
+    layoutDraftRef.current = persistedLayout;
+    setLayoutDraft(persistedLayout);
+  }, [persistedLayout, uiPreferences.saving]);
+
+  if (restoreLaunchIds === null && uiPreferences.loaded && uiPreferences.readError === null) {
+    setRestoreLaunchIds([...persistedLayout.lastLaunchSessionIds]);
+  }
+
+  const saveLayout = uiPreferences.saveLayout;
+  const persistLayoutPatch = useCallback(
+    (patch: Partial<WorkspaceLayout>) => {
+      const next = { ...layoutDraftRef.current, ...patch };
+      layoutDraftRef.current = next;
+      setLayoutDraft(next);
+      if (typeof saveLayout !== "function") return;
+      void saveLayout(patch).then((result) => {
+        if (!result.ok) setNotice(result.message ?? "布局保存失败");
+      });
+    },
+    [setNotice, saveLayout],
+  );
+
   const [now, setNow] = useState(() => new Date());
   const narrow = useMediaQuery("(max-width: 767px)");
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -190,16 +232,49 @@ export default function App() {
   useLayoutEffect(() => {
     registryRef.current = registry;
   }, [registry]);
+  const recordSuccessfulLaunch = useCallback(
+    (sessionId: string, savedTemporary = false) => {
+      const session = registryRef.current.sessions.find((item) => item.config.id === sessionId);
+      if (!savedTemporary && (!session || session.config.temporary === true)) return;
+      const nextIds = launchVisitStartedRef.current
+        ? usedLaunchSessionIds(
+            visitLaunchIdsRef.current ?? [],
+            sessionId,
+            registryRef.current.sessions,
+          )
+        : usedLaunchSessionIds(null, sessionId, registryRef.current.sessions);
+      visitLaunchIdsRef.current = nextIds;
+      launchVisitStartedRef.current = true;
+      persistLayoutPatch({ lastLaunchSessionIds: nextIds });
+    },
+    [persistLayoutPatch],
+  );
+
+  const selectSession = useCallback(
+    (sessionId: string, focus = false) => {
+      selectionIntent.current += 1;
+      setSelectedId(sessionId);
+      if (focus) setFocusRequest((request) => request + 1);
+      persistLayoutPatch({ selectedSessionId: sessionId });
+      if (focus) setTab("terminal");
+      setRailView("sessions");
+      setDrawerOpen(false);
+    },
+    [persistLayoutPatch],
+  );
+
   // Keep the whole confirmation chain exclusive, including backend reads that
   // have not produced a dialog yet. A group and a manual start share two slots.
   const manualStartBusy = useRef(false);
   const sceneActive = useRef(false);
   const sceneCancelled = useRef(false);
+  const restoreRunIds = useRef<ReadonlySet<string>>(new Set());
   const occupancyAnswer = useRef<((proceed: boolean) => void) | null>(null);
   const openAnswer = useRef<((resolution: OpenResolutionDto | null) => void) | null>(null);
   const [sceneGroupsOpen, setSceneGroupsOpen] = useState(false);
   const [sceneGroupsSaving, setSceneGroupsSaving] = useState(false);
   const [sceneGroupsError, setSceneGroupsError] = useState<string | null>(null);
+  const [restoreLaunchOpen, setRestoreLaunchOpen] = useState(false);
 
   const retryEventKeys = useRef(new Set<string>());
   const retryPolicyFor = (session: SessionView): SessionRetryPolicy | null =>
@@ -444,19 +519,19 @@ export default function App() {
    * answered, and a tray row whose terminal the keyboard is not in is a look
    * that costs a second click.
    */
-  const showSession = useCallback((sessionId: string) => {
-    setRailView("sessions");
-    setSelectedId(sessionId);
-    setTab("terminal");
-    setFocusRequest((request) => request + 1);
-    setDrawerOpen(false);
-  }, []);
+  const showSession = useCallback(
+    (sessionId: string) => {
+      selectSession(sessionId, true);
+    },
+    [selectSession],
+  );
 
-  const openPortSession = useCallback((sessionId: string) => {
-    setRailView("sessions");
-    setSelectedId(sessionId);
-    setDrawerOpen(false);
-  }, []);
+  const openPortSession = useCallback(
+    (sessionId: string) => {
+      selectSession(sessionId);
+    },
+    [selectSession],
+  );
 
   /**
    * "Show me this session" — two requests, from two places, doing two things.
@@ -499,10 +574,15 @@ export default function App() {
         }
       }),
     ]);
+    const focusReadIntent = selectionIntent.current;
     void subscription
       .then(() => invoke<unknown>("take_launch_focus"))
       .then((pending) => {
-        if (typeof pending === "string") showSession(pending);
+        // A cold-start focus read is asynchronous. A later tray event or user
+        // click wins over the older answer instead of being overwritten by it.
+        if (typeof pending === "string" && selectionIntent.current === focusReadIntent) {
+          showSession(pending);
+        }
       })
       // A window that cannot read this is still a usable window: the event
       // above is what a running Hub uses, and this is only the cold-start half.
@@ -513,6 +593,37 @@ export default function App() {
       });
     };
   }, [connection.state, showSession, openPortSession]);
+
+  useEffect(() => {
+    if (
+      savedSelectionAppliedRef.current ||
+      uiPreferences.loaded === false ||
+      uiPreferences.readError !== null ||
+      registry.source !== "backend"
+    ) {
+      return;
+    }
+    if (initialHashWasExplicit || selectionIntent.current > 0) {
+      savedSelectionAppliedRef.current = true;
+      return;
+    }
+    const saved = persistedLayout.selectedSessionId;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled || savedSelectionAppliedRef.current || selectionIntent.current > 0) return;
+      savedSelectionAppliedRef.current = true;
+      if (saved !== null) setSelectedId(saved);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    initialHashWasExplicit,
+    persistedLayout.selectedSessionId,
+    registry.source,
+    uiPreferences.loaded,
+    uiPreferences.readError,
+  ]);
 
   const groups = useMemo(
     () =>
@@ -532,6 +643,15 @@ export default function App() {
   // show. `selectedId` keeps whatever the user last chose, so a session that
   // comes back is still selected.
   const selected = sessions.find((session) => session.config.id === selectedId) ?? sessions[0];
+  const restoreCandidates = (restoreLaunchIds ?? []).map((id) => {
+    const session = sessions.find((item) => item.config.id === id);
+    return {
+      id,
+      name: session?.config.name ?? id,
+      available: session !== undefined && session.config.temporary !== true,
+      running: session?.runtime.status === "running",
+    };
+  });
   const selectedHighlightSessionId = selected?.config.id;
   const selectedRetry = selected ? retry.notices.get(selected.config.id) : undefined;
   const selectedTermination = selected?.runtime.termination;
@@ -653,7 +773,7 @@ export default function App() {
     const result = await registry.addApplication(form);
     if (result.ok) {
       setAddApplicationOpen(false);
-      setSelectedId(result.sessionId);
+      selectSession(result.sessionId);
       setTab("terminal");
       setNotice(`已保存「${form.name}」，下次打开 Hub 仍然可用`);
     }
@@ -775,6 +895,20 @@ export default function App() {
       message: "已取消，后续操作不再执行",
     });
     if (sceneCancelled.current) return cancelled();
+    if (action === "start" && restoreRunIds.current.has(sessionId)) {
+      const current = registryRef.current.sessions.find((item) => item.config.id === sessionId);
+      if (
+        current !== undefined &&
+        registryRef.current.live &&
+        current.config.temporary !== true &&
+        current.runtime.status === "running" &&
+        !registryRef.current.pendingLifecycleActions.has(sessionId) &&
+        !registryRef.current.closingSessionIds.has(sessionId)
+      ) {
+        recordSuccessfulLaunch(sessionId);
+        return { status: "success", message: "已运行，将复用" };
+      }
+    }
     const ineligible = sceneEligibility(sessionId, action);
     if (ineligible) return ineligible;
     if (action === "stop") {
@@ -841,11 +975,12 @@ export default function App() {
       result = await registryRef.current.resolveOpenWithResult(sessionId, resolution);
     }
     if (!result.ok) return { status: "failed", message: result.message };
+    recordSuccessfulLaunch(sessionId);
     return {
       status: "success",
       message:
         result.outcome.window?.notice ??
-        (result.outcome.started ? "已启动" : "已打开或关联已有实例"),
+        (result.outcome.started ? "已启动" : "已启动或关联已有实例"),
     };
   };
 
@@ -871,6 +1006,51 @@ export default function App() {
       setOpenChoice(null);
       answer(null);
     }
+  };
+
+  const openRestoreLaunch = () => {
+    if (!registry.live) {
+      onPreviewAction("恢复上次启动项");
+      return;
+    }
+    if (!uiPreferences.loaded || uiPreferences.loading || uiPreferences.readError !== null) {
+      setNotice(uiPreferences.readError ?? "正在读取已保存的恢复启动项，请稍后重试");
+      return;
+    }
+    if (
+      sceneActive.current ||
+      sceneRun.run?.running ||
+      manualStartBusy.current ||
+      occupancyPrompt !== null ||
+      openChoice !== null
+    ) {
+      setNotice("请先完成当前确认或组操作");
+      return;
+    }
+    setRestoreLaunchOpen(true);
+    setDrawerOpen(false);
+  };
+
+  const confirmRestoreLaunch = (sessionIds: string[]) => {
+    setRestoreLaunchOpen(false);
+    if (sessionIds.length === 0) return;
+    if (sceneActive.current || sceneRun.run?.running) {
+      setNotice("请先等待当前组操作结束，或取消后续操作");
+      return;
+    }
+    for (const sessionId of sessionIds) {
+      retry.cancel(sessionId, "手动恢复启动项使本轮自动重试失效");
+    }
+    restoreRunIds.current = new Set(sessionIds);
+    sceneActive.current = true;
+    sceneCancelled.current = false;
+    setDrawerOpen(false);
+    void sceneRun
+      .start({ groupId: "restore-launch", groupName: "恢复上次启动项", sessionIds }, "start")
+      .finally(() => {
+        restoreRunIds.current = new Set();
+        sceneActive.current = false;
+      });
   };
 
   const onGroupAction = (groupId: string, action: SceneAction) => {
@@ -944,6 +1124,7 @@ export default function App() {
         return;
       }
       manualStartBusy.current = false;
+      recordSuccessfulLaunch(sessionId);
       const notice = outcome?.window?.notice;
       if (notice) setNotice(notice);
     });
@@ -1068,6 +1249,7 @@ export default function App() {
     void registry.resolveOpen(sessionId, resolution).then((outcome) => {
       manualStartBusy.current = false;
       if (outcome === null) return;
+      recordSuccessfulLaunch(sessionId);
       const fallback =
         resolution.kind === "new"
           ? "已由 Hub 启动它自己的一份；此前运行的那份没有被结束"
@@ -1207,8 +1389,15 @@ export default function App() {
       <SaveTerminalDialog
         config={saveTerminalTarget}
         onSubmit={async (form: SaveTerminalFormDto) => {
+          const wasRunning =
+            registryRef.current.sessions.find((item) => item.config.id === saveTerminalTarget.id)
+              ?.runtime.status === "running";
           const result = await registry.saveTerminal(saveTerminalTarget.id, form);
           if (result.ok) {
+            const remainsRunning =
+              registryRef.current.sessions.find((item) => item.config.id === saveTerminalTarget.id)
+                ?.runtime.status === "running";
+            if (wasRunning || remainsRunning) recordSuccessfulLaunch(saveTerminalTarget.id, true);
             setSaveTerminalTarget(null);
             const target: HighlightRulesTarget = {
               scope: "session",
@@ -1261,6 +1450,7 @@ export default function App() {
         onOpenUpdates={() => setUpdatesOpen(true)}
         onOpenHighlightRules={() => setHighlightRulesTarget({ scope: "global" })}
         onOpenConfig={registry.live ? () => setConfigMaintenanceOpen(true) : undefined}
+        onOpenRestoreLaunch={registry.live ? openRestoreLaunch : undefined}
         onNotice={setNotice}
       />
       <div className={`app-main${narrow ? " app-main--narrow" : ""}`}>
@@ -1279,12 +1469,15 @@ export default function App() {
             summary={sidebarSummaryText(counts)}
             query={query}
             onQueryChange={setQuery}
-            onSelect={(sessionId) => {
-              setSelectedId(sessionId);
-              setDrawerOpen(false);
-            }}
+            onSelect={(sessionId) => selectSession(sessionId)}
             onAdd={onCreateTerminal}
             onAddApplication={onOpenAddApplication}
+            sessionOrder={layoutDraft.sessionOrder}
+            onSessionOrderChange={(sessionOrder) => persistLayoutPatch({ sessionOrder })}
+            collapsedGroupIds={layoutDraft.collapsedGroupIds}
+            onCollapsedGroupIdsChange={(collapsedGroupIds) =>
+              persistLayoutPatch({ collapsedGroupIds })
+            }
             onManageGroups={() => {
               if (!registry.live) {
                 onPreviewAction("场景分组");
@@ -1519,6 +1712,14 @@ export default function App() {
       {removeApplicationDialog}
       {openChoiceDialog}
       {occupancyDialog}
+      {restoreLaunchOpen && (
+        <RestoreLaunchDialog
+          candidates={restoreCandidates}
+          initialSelectedIds={restoreLaunchIds ?? []}
+          onConfirm={confirmRestoreLaunch}
+          onClose={() => setRestoreLaunchOpen(false)}
+        />
+      )}
       {sceneGroupsOpen && (
         <SceneGroupsDialog
           groups={uiPreferences.preferences.groups ?? []}

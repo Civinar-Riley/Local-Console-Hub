@@ -1,0 +1,42 @@
+.restore-launch__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.restore-launch__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+}
+
+.restore-launch__check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.restore-launch__check input {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--primary);
+}
+
+.restore-launch__check code {
+  margin-left: 6px;
+  color: var(--muted-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.restore-launch__item .dialog__hint {
+  margin: 0 0 0 22px;
+}

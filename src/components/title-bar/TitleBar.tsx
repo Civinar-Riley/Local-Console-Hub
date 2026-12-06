@@ -1,4 +1,4 @@
-import { Menu, RefreshCw } from "lucide-react";
+import { History, Menu, RefreshCw } from "lucide-react";
 import hubMarkUrl from "../../../assets/brand/hub-mark.svg";
 import WindowControls from "./WindowControls";
 import "./TitleBar.css";
@@ -18,6 +18,7 @@ export interface TitleBarProps {
   onOpenUpdates: () => void;
   onOpenHighlightRules?: () => void;
   onOpenConfig?: () => void;
+  onOpenRestoreLaunch?: () => void;
   /** Where a window control that the OS refused is reported. */
   onNotice?: (message: string) => void;
 }
@@ -49,6 +50,7 @@ export default function TitleBar({
   onOpenUpdates,
   onOpenHighlightRules,
   onOpenConfig,
+  onOpenRestoreLaunch,
   onNotice,
 }: TitleBarProps) {
   return (
@@ -90,6 +92,12 @@ export default function TitleBar({
       )}
       {onOpenConfig && (
         <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenConfig}>配置</button>
+      )}
+      {onOpenRestoreLaunch && (
+        <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenRestoreLaunch}>
+          <History size={13} aria-hidden="true" />
+          恢复上次启动项
+        </button>
       )}
       <WindowControls onNotice={onNotice} />
     </header>

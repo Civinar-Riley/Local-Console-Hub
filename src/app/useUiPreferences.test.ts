@@ -161,6 +161,64 @@ describe("app-level UI preferences", () => {
     expect(store.getSnapshot().saving).toBe(0);
   });
 
+  it("applies the backend's final imported preferences without a second full-document save", async () => {
+    const ipc = host();
+    const store = createUiPreferencesStore(ipc);
+    await store.reload();
+    const imported = {
+      ...createDefaultUiPreferences(),
+      layout: {
+        sessionOrder: ["selected", "local"],
+        collapsedGroupIds: ["scene:work"],
+        selectedSessionId: "selected",
+        lastLaunchSessionIds: ["selected"],
+      },
+    };
+    const result = await store.importPreferences(async () => ({ preferences: imported }));
+
+    expect(result.preferences).toEqual(imported);
+    expect(store.getSnapshot().preferences).toEqual(imported);
+    expect(ipc.save).not.toHaveBeenCalled();
+  });
+
+  it("merges a queued layout edit with the latest successful rule and group snapshot", async () => {
+    const firstReply = deferred<unknown>();
+    const ipc = host();
+    ipc.save.mockReturnValueOnce(firstReply.promise);
+    const store = createUiPreferencesStore(ipc);
+    await store.reload();
+    const groups = [{ id: "work", name: "工作", sessionIds: ["app"] }];
+    const savingGroups = store.saveGroups(groups);
+    const savingLayout = store.saveLayout({ sessionOrder: ["app"] });
+    await flush();
+    expect(ipc.save).toHaveBeenCalledTimes(1);
+    firstReply.resolve({ ...ipc.save.mock.calls[0][0], groups });
+    await savingGroups;
+    expect(await savingLayout).toEqual({ ok: true });
+    expect(ipc.save.mock.calls[1][0]).toMatchObject({
+      groups,
+      layout: {
+        sessionOrder: ["app"],
+        collapsedGroupIds: ["port:external"],
+        selectedSessionId: null,
+        lastLaunchSessionIds: [],
+      },
+    });
+  });
+
+  it("does not write layout when the saved preferences could not be read", async () => {
+    const ipc = host();
+    ipc.read.mockRejectedValueOnce(new Error("读取失败"));
+    const store = createUiPreferencesStore(ipc);
+    await store.reload();
+
+    expect(await store.saveLayout({ selectedSessionId: "app" })).toEqual({
+      ok: false,
+      message: "读取失败",
+    });
+    expect(ipc.save).not.toHaveBeenCalled();
+  });
+
   it("invalidates pending reads on import and continues saving after a failed import", async () => {
     const ipc = host();
     const store = createUiPreferencesStore(ipc);

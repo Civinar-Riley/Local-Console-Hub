@@ -442,3 +442,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.sidebar__session-entry {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sidebar__session-entry > .session-row {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.sidebar__session-order {
+  flex-direction: column;
+  justify-content: center;
+  gap: 0;
+}

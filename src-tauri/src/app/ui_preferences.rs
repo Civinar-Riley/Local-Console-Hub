@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::{is_filesystem_safe_component, AppPaths};
 
@@ -52,6 +52,35 @@ pub struct SceneGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceLayout {
+    pub session_order: Vec<String>,
+    pub collapsed_group_ids: Vec<String>,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub selected_session_id: Option<String>,
+    pub last_launch_session_ids: Vec<String>,
+}
+
+impl Default for WorkspaceLayout {
+    fn default() -> Self {
+        Self {
+            session_order: Vec::new(),
+            collapsed_group_ids: vec!["port:external".to_owned()],
+            selected_session_id: None,
+            last_launch_session_ids: Vec::new(),
+        }
+    }
+}
+
+fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UiPreferences {
     pub schema_version: u32,
     pub rules: Vec<HighlightRule>,
@@ -60,6 +89,9 @@ pub struct UiPreferences {
     /// explicitly removes the selected sessions from their local groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<Vec<SceneGroup>>,
+    /// Older preference files and backups omit layout and keep local layout on import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<WorkspaceLayout>,
 }
 
 impl Default for UiPreferences {
@@ -86,6 +118,7 @@ impl Default for UiPreferences {
             rules,
             sessions: BTreeMap::new(),
             groups: None,
+            layout: None,
         }
     }
 }
@@ -196,6 +229,24 @@ impl UiPreferencesState {
                 }
             }
         }
+        if let Some(incoming_layout) = &incoming.layout {
+            let selected_order: Vec<_> = incoming_layout
+                .session_order
+                .iter()
+                .filter(|id| selected_ids.contains(*id))
+                .cloned()
+                .collect();
+            if !selected_order.is_empty() {
+                let layout = preferences
+                    .layout
+                    .get_or_insert_with(WorkspaceLayout::default);
+                let selected_order_set: HashSet<_> = selected_order.iter().collect();
+                layout
+                    .session_order
+                    .retain(|id| !selected_order_set.contains(id));
+                layout.session_order.splice(0..0, selected_order);
+            }
+        }
         validate(&preferences).map_err(|message| UiPreferencesError::new(IMPORT, message))?;
         self.write(preferences, IMPORT)
     }
@@ -280,6 +331,49 @@ pub(crate) fn validate(preferences: &UiPreferences) -> Result<(), String> {
     }
     if let Some(groups) = &preferences.groups {
         validate_groups(groups)?;
+    }
+    if let Some(layout) = &preferences.layout {
+        validate_layout(layout)?;
+    }
+    Ok(())
+}
+
+fn validate_layout(layout: &WorkspaceLayout) -> Result<(), String> {
+    validate_unique_session_ids(&layout.session_order, "sessionOrder")?;
+    validate_unique_session_ids(&layout.last_launch_session_ids, "lastLaunchSessionIds")?;
+    if let Some(session_id) = &layout.selected_session_id {
+        validate_layout_session_id(session_id, "selectedSessionId")?;
+    }
+    let mut group_ids = HashSet::new();
+    for group_id in &layout.collapsed_group_ids {
+        if group_id.trim().is_empty() {
+            return Err("collapsedGroupIds 中的分组 id 不能为空。".to_owned());
+        }
+        if !group_ids.insert(group_id) {
+            return Err(format!(
+                "collapsedGroupIds 中的分组 id 不得重复：{group_id}。"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_unique_session_ids(ids: &[String], field: &str) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        validate_layout_session_id(id, field)?;
+        if !seen.insert(id) {
+            return Err(format!("{field} 中的会话 id 不得重复：{id}。"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_layout_session_id(id: &str, field: &str) -> Result<(), String> {
+    if !is_filesystem_safe_component(id) {
+        return Err(format!(
+            "{field} 中的会话 id {id} 无效：须为 1–64 个 ASCII 字母、数字、连字符或下划线，以字母或数字开头，且不能为系统保留名。"
+        ));
     }
     Ok(())
 }
@@ -447,6 +541,7 @@ mod tests {
             rules,
             sessions: BTreeMap::new(),
             groups: None,
+            layout: None,
         }
     }
 
@@ -591,6 +686,52 @@ mod tests {
     }
 
     #[test]
+    fn layout_uses_camel_case_and_round_trips_all_fields() {
+        let preferences = UiPreferences {
+            layout: Some(WorkspaceLayout {
+                session_order: vec!["first".to_owned(), "second".to_owned()],
+                collapsed_group_ids: vec!["group:opaque".to_owned()],
+                selected_session_id: Some("second".to_owned()),
+                last_launch_session_ids: vec!["first".to_owned()],
+            }),
+            ..UiPreferences::default()
+        };
+
+        let value = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(
+            value["layout"],
+            serde_json::json!({
+                "sessionOrder": ["first", "second"],
+                "collapsedGroupIds": ["group:opaque"],
+                "selectedSessionId": "second",
+                "lastLaunchSessionIds": ["first"]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<UiPreferences>(value).unwrap(),
+            preferences
+        );
+        let missing_selected = serde_json::json!({
+            "sessionOrder": [],
+            "collapsedGroupIds": [],
+            "lastLaunchSessionIds": []
+        });
+        assert!(serde_json::from_value::<WorkspaceLayout>(missing_selected).is_err());
+        let explicit_null = serde_json::json!({
+            "sessionOrder": [],
+            "collapsedGroupIds": [],
+            "selectedSessionId": null,
+            "lastLaunchSessionIds": []
+        });
+        assert_eq!(
+            serde_json::from_value::<WorkspaceLayout>(explicit_null)
+                .unwrap()
+                .selected_session_id,
+            None
+        );
+    }
+
+    #[test]
     fn old_preferences_round_trip_without_groups_and_explicit_empty_groups_stay_distinct() {
         let temp = TempDir::new();
         let paths = temp.paths();
@@ -599,6 +740,7 @@ mod tests {
         write_existing(&paths, serde_json::to_vec(&old).unwrap());
         let mut preferences = state.get().unwrap();
         assert_eq!(preferences.groups, None);
+        assert_eq!(preferences.layout, None);
         assert_eq!(UiPreferences::default().groups, None);
         state.save(preferences.clone()).unwrap();
         let saved: serde_json::Value =
@@ -617,6 +759,57 @@ mod tests {
                 .groups,
             Some(Vec::new())
         );
+    }
+
+    #[test]
+    fn invalid_layout_ids_and_duplicates_are_rejected() {
+        let invalid_layouts = vec![
+            WorkspaceLayout {
+                session_order: vec!["valid".to_owned(), "valid".to_owned()],
+                ..WorkspaceLayout::default()
+            },
+            WorkspaceLayout {
+                session_order: vec!["bad:id".to_owned()],
+                ..WorkspaceLayout::default()
+            },
+            WorkspaceLayout {
+                selected_session_id: Some("bad/id".to_owned()),
+                ..WorkspaceLayout::default()
+            },
+            WorkspaceLayout {
+                last_launch_session_ids: vec!["COM1".to_owned()],
+                ..WorkspaceLayout::default()
+            },
+            WorkspaceLayout {
+                last_launch_session_ids: vec!["valid".to_owned(), "valid".to_owned()],
+                ..WorkspaceLayout::default()
+            },
+            WorkspaceLayout {
+                collapsed_group_ids: vec![String::new()],
+                ..WorkspaceLayout::default()
+            },
+            WorkspaceLayout {
+                collapsed_group_ids: vec![" \t ".to_owned()],
+                ..WorkspaceLayout::default()
+            },
+            WorkspaceLayout {
+                collapsed_group_ids: vec!["group:one".to_owned(), "group:one".to_owned()],
+                ..WorkspaceLayout::default()
+            },
+        ];
+        let original = UiPreferences::default();
+        for layout in invalid_layouts {
+            let mut preferences = original.clone();
+            preferences.layout = Some(layout);
+            assert!(validate(&preferences).is_err());
+        }
+
+        let mut opaque_group = original;
+        opaque_group.layout = Some(WorkspaceLayout {
+            collapsed_group_ids: vec!["custom:group/id".to_owned()],
+            ..WorkspaceLayout::default()
+        });
+        validate(&opaque_group).unwrap();
     }
 
     #[test]

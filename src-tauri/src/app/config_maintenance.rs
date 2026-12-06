@@ -717,7 +717,9 @@ fn file_problem(file_status: ConfigFileStatusDto, message: String) -> ConfigRepo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::ui_preferences::{HighlightEmphasis, HighlightRule, HighlightSessionOverrides};
+    use crate::app::ui_preferences::{
+        HighlightEmphasis, HighlightRule, HighlightSessionOverrides, WorkspaceLayout,
+    };
     use crate::config::AppPaths;
     use std::collections::BTreeMap;
     use std::fs;
@@ -828,6 +830,35 @@ mod tests {
             ui_preferences: Some(preferences),
         })
         .unwrap()
+    }
+
+    fn workspace_layout(
+        session_order: &[&str],
+        collapsed_group_ids: &[&str],
+        selected_session_id: Option<&str>,
+        last_launch_session_ids: &[&str],
+    ) -> WorkspaceLayout {
+        WorkspaceLayout {
+            session_order: session_order.iter().map(|id| (*id).to_owned()).collect(),
+            collapsed_group_ids: collapsed_group_ids
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+            selected_session_id: selected_session_id.map(str::to_owned),
+            last_launch_session_ids: last_launch_session_ids
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+        }
+    }
+
+    fn assert_sessions_stopped(fixture: &Fixture, ids: &[&str]) {
+        for id in ids {
+            assert_eq!(
+                fixture.core.snapshot(id).unwrap().status,
+                crate::session::state::SessionStatus::Stopped
+            );
+        }
     }
 
     #[test]
@@ -1148,6 +1179,145 @@ mod tests {
     }
 
     #[test]
+    fn exported_layout_round_trips_and_legacy_backup_preserves_local_layout() {
+        let original = document(&[("keep", "Keep"), ("other", "Other")]);
+        let fixture = Fixture::new(Some(&original));
+        let local_layout = workspace_layout(
+            &["keep", "other"],
+            &["local:collapsed"],
+            Some("keep"),
+            &["other"],
+        );
+        let local = UiPreferences {
+            layout: Some(local_layout.clone()),
+            ..UiPreferences::default()
+        };
+        fixture.preferences.save(local.clone()).unwrap();
+
+        let exported = fixture
+            .state
+            .export_content(&fixture.preferences, true)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            value["uiPreferences"]["layout"]["sessionOrder"],
+            serde_json::json!(["keep", "other"])
+        );
+        assert_eq!(decode_import(&exported).unwrap().1.unwrap(), local);
+
+        let old_backup = backup(&document(&[("keep", "Keep")]), UiPreferences::default());
+        let result = fixture.apply(&old_backup, &[1], true).unwrap();
+        assert_eq!(result.preferences.unwrap().layout, Some(local_layout));
+        assert_sessions_stopped(&fixture, &["keep", "other"]);
+        assert_eq!(fixture.text(), original);
+    }
+
+    #[test]
+    fn selected_layout_order_moves_selected_ids_ahead_and_keeps_local_runtime_fields() {
+        let original = document(&[("keep", "Keep"), ("a", "A"), ("b", "B"), ("tail", "Tail")]);
+        let fixture = Fixture::new(Some(&original));
+        let local_layout = workspace_layout(
+            &["keep", "b", "tail", "a"],
+            &["local:collapsed"],
+            Some("keep"),
+            &["tail"],
+        );
+        fixture
+            .preferences
+            .save(UiPreferences {
+                layout: Some(local_layout.clone()),
+                ..UiPreferences::default()
+            })
+            .unwrap();
+        let incoming_layout = workspace_layout(
+            &["b", "skip", "a", "unselected"],
+            &["incoming:collapsed"],
+            Some("a"),
+            &["a", "b"],
+        );
+        let incoming = UiPreferences {
+            layout: Some(incoming_layout),
+            ..UiPreferences::default()
+        };
+        let payload = backup(
+            &document(&[("b", "B"), ("skip", "Skip"), ("a", "A")]),
+            incoming,
+        );
+
+        let result = fixture.apply(&payload, &[1, 3], true).unwrap();
+        let saved = result.preferences.unwrap();
+        assert_eq!(
+            saved.layout,
+            Some(workspace_layout(
+                &["b", "a", "keep", "tail"],
+                &["local:collapsed"],
+                Some("keep"),
+                &["tail"],
+            ))
+        );
+        assert_sessions_stopped(&fixture, &["keep", "a", "b", "tail"]);
+        assert_eq!(fixture.text(), original);
+    }
+
+    #[test]
+    fn unmatched_incoming_order_preserves_layout_and_missing_local_layout_starts_empty() {
+        let fixture = Fixture::new(Some(EMPTY_CONFIG));
+        let local_layout = workspace_layout(
+            &["local-only"],
+            &["local:group"],
+            Some("local-only"),
+            &["local-only"],
+        );
+        fixture
+            .preferences
+            .save(UiPreferences {
+                layout: Some(local_layout.clone()),
+                ..UiPreferences::default()
+            })
+            .unwrap();
+        let payload = backup(
+            &document(&[("new", "New")]),
+            UiPreferences {
+                layout: Some(workspace_layout(
+                    &["not-selected"],
+                    &["incoming:group"],
+                    Some("not-selected"),
+                    &["not-selected"],
+                )),
+                ..UiPreferences::default()
+            },
+        );
+        let result = fixture.apply(&payload, &[1], true).unwrap();
+        assert_eq!(result.preferences.unwrap().layout, Some(local_layout));
+        assert_sessions_stopped(&fixture, &["new"]);
+
+        let fixture = Fixture::new(Some(EMPTY_CONFIG));
+        let payload = backup(
+            &document(&[("first", "First"), ("second", "Second")]),
+            UiPreferences {
+                layout: Some(workspace_layout(
+                    &["second", "first"],
+                    &[],
+                    Some("first"),
+                    &["second"],
+                )),
+                ..UiPreferences::default()
+            },
+        );
+        let result = fixture.apply(&payload, &[1, 2], true).unwrap();
+        assert_eq!(
+            result.preferences.unwrap().layout,
+            Some(workspace_layout(
+                &["second", "first"],
+                &["port:external"],
+                None,
+                &[],
+            ))
+        );
+        assert_sessions_stopped(&fixture, &["first", "second"]);
+    }
+
+    #[test]
     fn preferences_import_replaces_global_rules_but_only_selected_session_overrides() {
         let fixture = Fixture::new(Some(&document(&[("keep", "Keep"), ("remove", "Remove")])));
         let original = UiPreferences {
@@ -1163,6 +1333,7 @@ mod tests {
             schema_version: 1,
             rules: Vec::new(),
             groups: None,
+            layout: None,
             sessions: BTreeMap::from([
                 ("new".to_owned(), overrides("incoming")),
                 ("unselected".to_owned(), overrides("skip")),
