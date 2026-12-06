@@ -38,6 +38,7 @@ use crate::health;
 use crate::logging::{
     self, policy_state, BufferLimits, LogError, LogPlan, LogRoots, LogStatus, OutputSink, RunLog,
     RunLogHandle, RunOutcome, Stream, TerminalBuffer, DEFAULT_LOG_LIMITS,
+    DEFAULT_PRE_FAILURE_LIMITS,
 };
 use crate::process::independent::IndependentProcess;
 use crate::process::{
@@ -51,7 +52,10 @@ use super::event::{
     AppSummary, AppSummaryChanged, RunRecordUpdated, SessionCreated, SessionEvent, SessionRemoved,
     SessionSaved, SessionStateChanged, TerminalOutput,
 };
-use super::runtime::{RunId, RunRecord, ServiceState, SessionErrorInfo, SessionRuntime, Timestamp};
+use super::runtime::{
+    RunId, RunRecord, RunTermination, RunTerminationKind, ServiceState, SessionErrorInfo,
+    SessionRuntime, Timestamp,
+};
 use super::service_tracking::ServiceTracking;
 use super::state::SessionStatus;
 use super::temporary::{self, ShellLookup};
@@ -260,6 +264,10 @@ struct SessionState {
     /// the logging policy is. Shared rather than owned so a reader outside this
     /// lock can hold the scrollback while a batch arrives.
     buffer: Arc<Mutex<TerminalBuffer>>,
+    /// A separate bounded tail for the current run, reset on every start.
+    recent_output: TerminalBuffer,
+    /// The generation allowed to contribute to `recent_output`.
+    recent_output_generation: Option<u64>,
     /// How this session's output becomes the batches the UI is sent (T07).
     ///
     /// Driven under this lock, so the offset it reports and the scrollback it
@@ -1123,6 +1131,8 @@ impl SessionCore {
                 generation: 0,
                 record: None,
                 buffer: Arc::new(Mutex::new(TerminalBuffer::new(self.scrollback))),
+                recent_output: TerminalBuffer::new(DEFAULT_PRE_FAILURE_LIMITS),
+                recent_output_generation: None,
                 relay: OutputRelay::new(),
                 log: None,
                 pump_drain: None,
@@ -1374,6 +1384,26 @@ impl SessionCore {
         self.publish_run(session_id);
     }
 
+    /// An explicit stop after a natural failure still cancels any pending retry.
+    fn request_ended_unexpected(
+        &self,
+        session_id: &str,
+        handle: &Arc<Mutex<SessionState>>,
+        operation: &str,
+    ) -> Option<SessionRuntime> {
+        {
+            let mut state = lock(handle);
+            let termination = state.runtime.termination.as_mut()?;
+            if termination.kind != RunTerminationKind::Unexpected {
+                return None;
+            }
+            termination.kind = RunTerminationKind::Requested;
+            termination.reason = format!("{operation} requested after this run ended");
+        }
+        self.publish_state_and_summary(session_id);
+        self.snapshot(session_id)
+    }
+
     /// Start a service session, and publish the states it passes through.
     ///
     /// On success the session is `Running` with a fresh run id and the run's
@@ -1437,6 +1467,9 @@ impl SessionCore {
             let service = ServiceTracking::prepare(&state.config, planned.started_at);
             state.runtime.status = SessionStatus::Starting;
             state.runtime.last_error = None;
+            state.runtime.termination = None;
+            state.recent_output = TerminalBuffer::new(DEFAULT_PRE_FAILURE_LIMITS);
+            state.recent_output_generation = None;
             state.runtime.launch = service.as_ref().map(ServiceTracking::snapshot);
             (spec, planned, service)
         };
@@ -1499,6 +1532,7 @@ impl SessionCore {
                     // to confuse its tail with this one's head.
                     let generation = state.generation;
                     state.relay.begin(generation);
+                    state.recent_output_generation = Some(generation);
                     state.record = Some(record);
                     state.log = Some(Arc::clone(&log));
                     state.log_problem = planned.plan.problem.clone();
@@ -1604,6 +1638,7 @@ impl SessionCore {
                         operation: "start".to_owned(),
                         message: message.clone(),
                     });
+                    state.set_termination(RunTerminationKind::Failed, message.clone());
                     Err(SessionError::failed(
                         session_id,
                         "start",
@@ -1834,6 +1869,9 @@ impl SessionCore {
                 buffer.push(stream, bytes);
                 buffer.summary()
             };
+            if state.recent_output_generation == Some(generation) {
+                state.recent_output.push(stream, bytes);
+            }
 
             // Published after the lock is released: the relay advances the
             // offset an attachment reads at the same moment the scrollback
@@ -1967,6 +2005,8 @@ impl SessionCore {
         if status == SessionStatus::Running || unsettled {
             // The barrier. When this returns, nothing of the old run is left.
             self.stop(session_id)?;
+        } else {
+            let _ = self.request_ended_unexpected(session_id, &handle, "restart");
         }
 
         self.start(session_id)
@@ -2133,6 +2173,7 @@ impl SessionCore {
             state.runtime.started_at = crate::process::started_unix_secs(identity.created_at())
                 .and_then(Timestamp::from_unix_secs);
             state.runtime.exit_code = None;
+            state.runtime.termination = None;
             state.runtime.external = true;
             // Association cannot capture somebody else's stdout. Application
             // logs and separately owned log viewers keep their configured source.
@@ -2429,6 +2470,19 @@ impl SessionCore {
         // A run the Hub does not own is not one it may end (#66).
         require_managed(&handle, session_id, operation)?;
 
+        // A stop may arrive after the watcher has published an unexpected
+        // exit, while the frontend is waiting before attempting its retry.
+        // Reclassify that exact run and announce the cancellation even though
+        // there is no live process left to stop.
+        if matches!(
+            lock(&handle).runtime.status,
+            SessionStatus::Exited | SessionStatus::Error
+        ) {
+            if let Some(runtime) = self.request_ended_unexpected(session_id, &handle, operation) {
+                return Ok(runtime);
+            }
+        }
+
         // Claim `Stopping` under the lock, then release it: the wait itself is
         // the slow part, and `session` is the only session it may hold up.
         //
@@ -2469,6 +2523,7 @@ impl SessionCore {
                 operation: operation.to_owned(),
                 message: message.clone(),
             });
+            state.set_termination(RunTerminationKind::Failed, message.clone());
             drop(state);
             self.publish_state_and_summary(session_id);
             return Err(SessionError::failed(
@@ -2538,6 +2593,10 @@ impl SessionCore {
                         SessionStatus::Exited
                     };
                     state.close_run(ended, report.exit.code);
+                    state.set_termination(
+                        RunTerminationKind::Requested,
+                        format!("{operation} completed successfully"),
+                    );
                     Ok(state.runtime.clone())
                 }
                 Err(message) => {
@@ -2546,6 +2605,7 @@ impl SessionCore {
                         operation: operation.to_owned(),
                         message: message.clone(),
                     });
+                    state.set_termination(RunTerminationKind::Failed, message.clone());
                     Err(SessionError::failed(
                         session_id,
                         operation,
@@ -2628,6 +2688,7 @@ impl SessionCore {
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
             launch: None,
+            retry: None,
             // `off`/`none` rather than `auto`: `auto` exists to *choose* a
             // policy, and for a temporary shell every choice it could make
             // would be a file the user did not ask for (decision 16).
@@ -3927,6 +3988,35 @@ impl RunEnding {
     }
 }
 
+fn natural_termination(
+    exit_code: Option<u32>,
+    managed: bool,
+    confirmed: bool,
+) -> (RunTerminationKind, String) {
+    match exit_code {
+        Some(0) if confirmed => (
+            RunTerminationKind::Completed,
+            "the run exited with code 0".to_owned(),
+        ),
+        Some(code) if !confirmed => (
+            RunTerminationKind::Unconfirmed,
+            format!("the entry exited with code {code} without confirming the service"),
+        ),
+        Some(code) if managed && confirmed => (
+            RunTerminationKind::Unexpected,
+            format!("the run ended on its own with exit code {code}"),
+        ),
+        Some(code) => (
+            RunTerminationKind::Unconfirmed,
+            format!("the nonzero exit code {code} was not confirmed for a managed run"),
+        ),
+        None => (
+            RunTerminationKind::Unconfirmed,
+            "the run ended without a confirmed exit code".to_owned(),
+        ),
+    }
+}
+
 /// Everything a run needs that is decided before it starts.
 ///
 /// The run id and start time are minted here rather than after the spawn
@@ -4028,6 +4118,33 @@ impl PumpDrain {
 }
 
 impl SessionState {
+    fn recent_output_text(&self) -> String {
+        let mut bytes = Vec::with_capacity(self.recent_output.bytes());
+        for chunk in self.recent_output.chunks() {
+            bytes.extend_from_slice(chunk.bytes());
+        }
+        let mut output = String::from_utf8_lossy(&bytes).into_owned();
+        let max_bytes = DEFAULT_PRE_FAILURE_LIMITS.max_bytes;
+        if output.len() > max_bytes {
+            let cutoff = output.len() - max_bytes;
+            let cutoff = output
+                .char_indices()
+                .find_map(|(index, _)| (index >= cutoff).then_some(index))
+                .unwrap_or(output.len());
+            output.drain(..cutoff);
+        }
+        output
+    }
+
+    fn set_termination(&mut self, kind: RunTerminationKind, reason: impl Into<String>) {
+        let recent_output = self.recent_output_text();
+        self.runtime.termination = Some(RunTermination {
+            kind,
+            reason: reason.into(),
+            recent_output,
+        });
+    }
+
     fn holds_owned_run(&self) -> bool {
         self.run.as_ref().is_some_and(Run::holds_live_process)
             || self.service.as_ref().is_some_and(|service| {
@@ -4317,7 +4434,7 @@ fn watch_run(
     session_id: String,
     generation: u64,
 ) {
-    let (run, polled_port, service) = {
+    let (run, polled_port, service, managed) = {
         let state = lock(&handle);
         if state.generation != generation {
             return;
@@ -4327,6 +4444,7 @@ fn watch_run(
                 run.clone(),
                 health_port(&state.config, run),
                 state.service.clone(),
+                state.config.is_managed(),
             ),
             None => return,
         }
@@ -4382,16 +4500,34 @@ fn watch_run(
     let settled = run.settle_tree();
     let tree_ended = settled.is_ok();
     let code = run.exit_status().and_then(|exit| exit.code);
-    let (ended, ending, problem) = match settled {
-        Err(message) => (SessionStatus::Error, RunEnding::Failed, Some(message)),
-        Ok(()) => match code {
-            Some(0) | None => (SessionStatus::Exited, RunEnding::OnItsOwn, None),
-            Some(code) => (
-                SessionStatus::Error,
-                RunEnding::Failed,
-                Some(format!("the run ended on its own with exit code {code}")),
-            ),
-        },
+    let (ended, ending, termination_kind, reason, problem) = match settled {
+        Err(message) => (
+            SessionStatus::Error,
+            RunEnding::Failed,
+            RunTerminationKind::Failed,
+            message.clone(),
+            Some(message),
+        ),
+        Ok(()) => {
+            let (kind, reason) = natural_termination(code, managed, true);
+            if code.is_some_and(|code| code != 0) {
+                (
+                    SessionStatus::Error,
+                    RunEnding::Failed,
+                    kind,
+                    reason.clone(),
+                    Some(reason),
+                )
+            } else {
+                (
+                    SessionStatus::Exited,
+                    RunEnding::OnItsOwn,
+                    kind,
+                    reason,
+                    None,
+                )
+            }
+        }
     };
     // Failed tree cleanup leaves an open run, which may still need force-stop.
     let exit = tree_ended.then_some(ExitStatus { code });
@@ -4413,6 +4549,7 @@ fn watch_run(
         } else {
             state.runtime.status = SessionStatus::Error;
         }
+        state.set_termination(termination_kind, reason);
     }
     core.publish_ending(&session_id);
 }
@@ -4513,19 +4650,56 @@ fn watch_launcher(
     } else {
         run.settle_tree()
     };
-    let code = lock(&service).exit_code();
-    let (ending, status, problem) = match &settled {
-        Err(message) => (
+    let (code, confirmed) = {
+        let tracking = lock(&service);
+        (tracking.exit_code(), tracking.was_confirmed())
+    };
+    let previous_failure = {
+        let state = lock(&handle);
+        state
+            .runtime
+            .termination
+            .as_ref()
+            .filter(|termination| termination.kind == RunTerminationKind::Failed)
+            .map(|termination| termination.reason.clone())
+    };
+    let (ending, status, termination_kind, reason, problem) = if let Err(message) = &settled {
+        (
             RunEnding::Failed,
             SessionStatus::Error,
+            RunTerminationKind::Failed,
+            message.clone(),
             Some(message.clone()),
-        ),
-        Ok(()) if code.is_some_and(|code| code != 0) => (
+        )
+    } else if let Some(reason) = previous_failure {
+        // A failed explicit stop/cleanup remains a failure if this watcher later
+        // observes the already-owned run leaving on its own.
+        (
             RunEnding::Failed,
             SessionStatus::Error,
-            Some(format!("服务进程已退出，退出码 {}", code.unwrap())),
-        ),
-        Ok(()) => (RunEnding::OnItsOwn, SessionStatus::Exited, None),
+            RunTerminationKind::Failed,
+            reason.clone(),
+            Some(reason),
+        )
+    } else {
+        let (kind, reason) = natural_termination(code, managed, confirmed);
+        if code.is_some_and(|code| code != 0) {
+            (
+                RunEnding::Failed,
+                SessionStatus::Error,
+                kind,
+                reason.clone(),
+                Some(reason),
+            )
+        } else {
+            (
+                RunEnding::OnItsOwn,
+                SessionStatus::Exited,
+                kind,
+                reason,
+                None,
+            )
+        }
     };
     let snapshot = {
         let mut tracking = lock(&service);
@@ -4562,6 +4736,7 @@ fn watch_launcher(
         } else {
             state.runtime.status = SessionStatus::Error;
         }
+        state.set_termination(termination_kind, reason);
     }
     core.publish_ending(&session_id);
 }
@@ -4794,6 +4969,7 @@ mod tests {
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
             launch: None,
+            retry: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Always,
                 source: LogSource::Captured,
@@ -4851,6 +5027,230 @@ mod tests {
         config.command = Some(command.to_owned());
         core.register(config).expect("registration succeeds");
         (core, sink)
+    }
+
+    mod termination_tests {
+        use super::*;
+
+        #[test]
+        fn natural_exit_classification_requires_a_confirmed_managed_run_for_unexpected() {
+            assert_eq!(
+                natural_termination(Some(17), true, true).0,
+                RunTerminationKind::Unexpected
+            );
+            assert_eq!(
+                natural_termination(Some(0), true, true).0,
+                RunTerminationKind::Completed
+            );
+            assert_eq!(
+                natural_termination(Some(17), false, true).0,
+                RunTerminationKind::Unconfirmed
+            );
+            assert_eq!(
+                natural_termination(Some(17), true, false).0,
+                RunTerminationKind::Unconfirmed
+            );
+            assert_eq!(
+                natural_termination(Some(0), true, false).0,
+                RunTerminationKind::Unconfirmed
+            );
+            assert_eq!(
+                natural_termination(None, true, true).0,
+                RunTerminationKind::Unconfirmed
+            );
+        }
+
+        #[test]
+        fn output_from_the_previous_generation_is_excluded_from_the_termination_tail() {
+            let (core, _) = core_with("svc");
+            let handle = core.handle("svc").unwrap();
+            {
+                let mut state = lock(&handle);
+                state.generation = 1;
+                state.recent_output_generation = None;
+            }
+            core.take_output_batch("svc", 1, Stream::Stdout, b"late old output");
+            {
+                let mut state = lock(&handle);
+                state.generation = 2;
+                state.recent_output = TerminalBuffer::new(DEFAULT_PRE_FAILURE_LIMITS);
+                state.recent_output_generation = Some(2);
+            }
+            core.take_output_batch("svc", 2, Stream::Stdout, b"current run output");
+
+            let state = lock(&handle);
+            let recent = state.recent_output_text();
+            assert!(recent.contains("current run output"));
+            assert!(!recent.contains("late old output"));
+        }
+    }
+
+    #[cfg(windows)]
+    mod termination_native_tests {
+        use super::*;
+        use crate::app::external::native_tests::Fixture;
+        use crate::config::{LaunchBehavior, LaunchConfig, ServiceTarget};
+        use std::time::Duration;
+
+        const WAIT: Duration = Duration::from_secs(30);
+        const RECENT_OUTPUT_LIMIT: usize = DEFAULT_PRE_FAILURE_LIMITS.max_bytes;
+
+        fn powershell7_command(script: &str) -> String {
+            let program = PathBuf::from(
+                std::env::var_os("ProgramFiles").expect("Program Files is configured"),
+            )
+            .join("PowerShell")
+            .join("7")
+            .join("pwsh.exe");
+            format!(
+                "\"{}\" -NoLogo -NoProfile -NonInteractive -Command \"{script}\"",
+                program.display()
+            )
+        }
+
+        fn wait_termination(core: &SessionCore, id: &str) -> SessionRuntime {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let runtime = core.snapshot(id).expect("the session remains registered");
+                if runtime.termination.is_some() {
+                    return runtime;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "termination was not published: {runtime:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn natural_nonzero_exit_has_bounded_current_run_output_only() {
+            let first_command = powershell7_command(
+                "Write-Output ('x' * 100000); Write-Output 'F05-FIRST-RUN'; exit 7",
+            );
+            let (core, _) = core_with_command("svc", &first_command);
+            let first = core.start("svc").expect("the first run starts");
+            let ended = wait_termination(&core, "svc");
+            let termination = ended.termination.as_ref().unwrap();
+            assert_eq!(termination.kind, RunTerminationKind::Unexpected);
+            assert_eq!(ended.run_id, first.run_id);
+            assert!(termination.recent_output.len() <= RECENT_OUTPUT_LIMIT);
+            assert!(termination.recent_output.contains("F05-FIRST-RUN"));
+
+            let mut config = core.session_config("svc").unwrap();
+            config.command = Some(powershell7_command("Write-Output 'F05-SECOND-RUN'; exit 8"));
+            core.update_config("svc", config)
+                .expect("an ended run permits updating its next command");
+            let second = core.start("svc").expect("the replacement run starts");
+            assert_ne!(second.run_id, first.run_id);
+            assert!(second.termination.is_none(), "a new run clears termination");
+            let ended = wait_termination(&core, "svc");
+            let termination = ended.termination.as_ref().unwrap();
+            assert_eq!(termination.kind, RunTerminationKind::Unexpected);
+            assert!(termination.recent_output.contains("F05-SECOND-RUN"));
+            assert!(!termination.recent_output.contains("F05-FIRST-RUN"));
+        }
+
+        #[test]
+        fn natural_zero_exit_is_completed() {
+            let command = powershell7_command("Write-Output 'F05-COMPLETED'; exit 0");
+            let (core, _) = core_with_command("svc", &command);
+            core.start("svc").expect("the run starts");
+            let ended = wait_termination(&core, "svc");
+            let termination = ended.termination.unwrap();
+            assert_eq!(termination.kind, RunTerminationKind::Completed);
+            assert!(termination.recent_output.contains("F05-COMPLETED"));
+        }
+
+        #[test]
+        fn force_stop_is_requested() {
+            let command = powershell7_command("Start-Sleep -Seconds 120");
+            let (core, _) = core_with_command("svc", &command);
+            core.start("svc").expect("the run starts");
+            let stopped = core.force_stop("svc").expect("the run is stopped");
+            assert_eq!(
+                stopped.termination.unwrap().kind,
+                RunTerminationKind::Requested
+            );
+        }
+
+        #[test]
+        fn explicit_stop_after_unexpected_exit_reclassifies_and_publishes() {
+            let command = powershell7_command("Write-Output 'F05-STOP-AFTER-EXIT'; exit 9");
+            let (core, sink) = core_with_command("svc", &command);
+            let started = core.start("svc").expect("the run starts");
+            let failed = wait_termination(&core, "svc");
+            assert_eq!(
+                failed.termination.as_ref().unwrap().kind,
+                RunTerminationKind::Unexpected
+            );
+            let event_start = sink.events().len();
+
+            let stopped = core
+                .stop("svc")
+                .expect("late stop cancels the pending retry");
+            assert_eq!(stopped.run_id, started.run_id);
+            assert_eq!(
+                stopped.termination.unwrap().kind,
+                RunTerminationKind::Requested
+            );
+            let published = sink.events().into_iter().skip(event_start).any(|event| {
+                matches!(event, SessionEvent::StateChanged(changed)
+                    if changed.runtime.run_id == started.run_id
+                        && changed.runtime.termination.as_ref().is_some_and(|termination|
+                            termination.kind == RunTerminationKind::Requested))
+            });
+            assert!(
+                published,
+                "the updated termination must reach Core listeners"
+            );
+        }
+
+        #[test]
+        fn launcher_entry_handoff_is_not_a_run_termination() {
+            let fixture = Fixture::new("f05-handoff");
+            let mut config = fixture.config();
+            let (program, args) = split_command(config.command.as_deref().unwrap()).unwrap();
+            let service_path = program.display().to_string().replace('\'', "''");
+            config.command = Some(powershell7_command(&format!(
+                "Start-Process -FilePath '{service_path}' -ArgumentList '-n 120 127.0.0.1'; exit 0"
+            )));
+            config.display = DisplayMode::Internal;
+            config.launch = Some(LaunchConfig {
+                behavior: LaunchBehavior::Launcher,
+                target: Some(ServiceTarget {
+                    program: program.display().to_string(),
+                    args,
+                    pid_file: None,
+                }),
+                wait_seconds: 10,
+            });
+            let core = SessionCore::without_listener();
+            core.register(config)
+                .expect("the launcher session registers");
+            let _cleanup = StopSessions {
+                core: &core,
+                ids: &["fixture"],
+            };
+            core.start("fixture").expect("the launcher starts");
+
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let runtime = core.snapshot("fixture").unwrap();
+                if runtime.launch.as_ref().is_some_and(|launch| {
+                    launch.entry_ended && launch.service_state == ServiceState::Confirmed
+                }) {
+                    assert_eq!(runtime.status, SessionStatus::Running);
+                    assert!(runtime.termination.is_none());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "launcher did not hand off: {runtime:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -5068,6 +5468,10 @@ mod tests {
             let failed = core.snapshot("launcher").unwrap();
             let launch = failed.launch.as_ref().unwrap();
             assert_eq!(launch.service_state, ServiceState::Exited);
+            assert_eq!(
+                failed.termination.as_ref().unwrap().kind,
+                RunTerminationKind::Failed
+            );
             assert!(launch.entry_ended);
             assert!(launch.members.is_empty());
             assert!(failed.pid.is_none());
@@ -5088,7 +5492,11 @@ mod tests {
             assert!(core.owns_live_run("launcher"));
             assert!(core.start("launcher").is_err());
 
-            core.force_stop("launcher").unwrap();
+            let stopped = core.force_stop("launcher").unwrap();
+            assert_eq!(
+                stopped.termination.unwrap().kind,
+                RunTerminationKind::Requested
+            );
             assert!(run.tree_pids().unwrap().is_empty());
             assert!(!core.owns_live_run("launcher"));
             assert!(lock(&handle).record.as_ref().unwrap().ended_at.is_some());
@@ -5250,6 +5658,10 @@ mod tests {
                 assert!(outside.is_alive());
                 let failed = core.snapshot("launcher").unwrap();
                 assert_eq!(failed.status, SessionStatus::Error);
+                assert_eq!(
+                    failed.termination.as_ref().unwrap().kind,
+                    RunTerminationKind::Failed
+                );
                 assert_eq!(failed.run_id, started.run_id);
                 assert_eq!(failed.pid, Some(member.pid));
                 assert!(Arc::ptr_eq(
@@ -5267,6 +5679,10 @@ mod tests {
                 if retry {
                     let stopped = core.force_stop("launcher").unwrap();
                     assert_eq!(stopped.launch.unwrap().service_state, ServiceState::Exited);
+                    assert_eq!(
+                        stopped.termination.unwrap().kind,
+                        RunTerminationKind::Requested
+                    );
                 } else {
                     end_member(&member);
                     wait_launch(&core, |launch| launch.service_state == ServiceState::Exited);
@@ -5278,6 +5694,11 @@ mod tests {
                         );
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    assert_eq!(
+                        core.snapshot("launcher").unwrap().termination.unwrap().kind,
+                        RunTerminationKind::Failed,
+                        "a prior stop failure remains a failure, not a crash"
+                    );
                 }
                 assert!(!outside.is_alive());
                 assert!(!core.owns_live_run("launcher"));
@@ -7275,6 +7696,10 @@ mod tests {
 
         let runtime = core.snapshot("svc").expect("registered");
         assert_eq!(runtime.status, SessionStatus::Error);
+        assert_eq!(
+            runtime.termination.as_ref().unwrap().kind,
+            RunTerminationKind::Failed
+        );
         assert_eq!(runtime.pid, None);
         let recorded = runtime.last_error.expect("the reason is recorded");
         assert_eq!(recorded.operation, "start");
@@ -9552,6 +9977,7 @@ mod tests {
                 display: DisplayMode::Internal,
                 lifecycle: LifecycleOwner::Managed,
                 launch: None,
+                retry: None,
                 // A terminal's default policy: nothing is persisted
                 // (`docs/LOGGING.md` §1.2), while its scrollback is still kept.
                 logging: EffectiveLogging {

@@ -177,6 +177,16 @@ pub struct RawLaunchConfig {
     pub wait_seconds: Option<u32>,
 }
 
+/// Optional retry budget for an unexpected service exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryConfig {
+    /// Total attempts in the retry budget; validated as 1..=10.
+    pub max_attempts: u32,
+    /// Delay before each retry; validated as 1..=3600 seconds.
+    pub interval_seconds: u32,
+}
+
 /// Serde can read structs from positional sequences. The launch contract uses
 /// named YAML fields, so `launch: []` must not become a persistent entry.
 fn optional_config_mapping<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -336,6 +346,9 @@ pub struct RawSessionConfig {
     /// Service only; absence preserves the existing persistent-entry behavior.
     #[serde(default, deserialize_with = "optional_config_mapping")]
     pub launch: Option<RawLaunchConfig>,
+    /// Optional bounded retries after an unexpected service exit.
+    #[serde(default, deserialize_with = "optional_config_mapping")]
+    pub retry: Option<RetryConfig>,
     /// Logging policy; defaults are derived per session type.
     pub logging: Option<LoggingConfig>,
 }
@@ -401,6 +414,9 @@ pub struct SessionConfig {
     pub lifecycle: LifecycleOwner,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch: Option<LaunchConfig>,
+    /// Service only; absent means automatic retry is disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryConfig>,
     pub logging: EffectiveLogging,
 }
 

@@ -478,7 +478,15 @@ fn exit_plan_in(core: &SessionCore) -> actions::ExitPlan {
 /// action started another one while those stops were waiting. A new run is
 /// reported for a fresh confirmation, rather than silently killed on exit.
 fn clear_for_exit(core: &SessionCore) -> Vec<SessionError> {
-    let mut failures = stop_all_targets(core, exit_plan_in(core).stop);
+    let mut targets = exit_plan_in(core).stop;
+    // Ended failures may still have a frontend retry waiting. An approved exit
+    // cancels those through the same explicit-stop event before leaving.
+    for id in actions::stop_targets(&core.snapshots(), &core.entries()) {
+        if !targets.contains(&id) {
+            targets.push(id);
+        }
+    }
+    let mut failures = stop_all_targets(core, targets);
     let remaining = exit_plan_in(core);
     failures.extend(blockers_as_failures(remaining.blockers));
     for session_id in remaining.stop {
@@ -565,6 +573,7 @@ mod tests {
             display: "internal".to_owned(),
             lifecycle: "managed".to_owned(),
             launch: None,
+            retry: None,
             logging: crate::config::EffectiveLoggingDto {
                 mode: "off".to_owned(),
                 source: "none".to_owned(),
@@ -715,6 +724,7 @@ mod tests {
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
             launch: None,
+            retry: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,
@@ -875,6 +885,44 @@ mod tests {
             "a session that was never running must not be started or stopped"
         );
         assert_eq!(core.summary().running, 0);
+    }
+
+    #[test]
+    fn termination_tray_stop_and_exit_cancel_ended_unexpected_run() {
+        use crate::session::runtime::RunTerminationKind;
+        use crate::session::state::SessionStatus;
+
+        let program = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+            .join("PowerShell/7/pwsh.exe");
+        let command = format!(
+            "\"{}\" -NoProfile -NonInteractive -Command \"exit 23\"",
+            program.display()
+        );
+        let core = SessionCore::without_listener();
+        core.register(service("failed", &command)).unwrap();
+        for shutdown in [false, true] {
+            core.start("failed").unwrap();
+            wait_for_status(
+                &core,
+                "failed",
+                SessionStatus::Error,
+                std::time::Duration::from_secs(30),
+            );
+            assert_eq!(
+                core.snapshot("failed").unwrap().termination.unwrap().kind,
+                RunTerminationKind::Unexpected
+            );
+            let failures = if shutdown {
+                clear_for_exit(&core)
+            } else {
+                stop_all_in(&core)
+            };
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(
+                core.snapshot("failed").unwrap().termination.unwrap().kind,
+                RunTerminationKind::Requested
+            );
+        }
     }
 
     /// Restart Failed's contract: the failed session gets a *new* run, and a

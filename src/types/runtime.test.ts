@@ -107,6 +107,29 @@ describe("the wire's nulls", () => {
     ).toBe(true);
   });
 
+  it("accepts lifecycle termination details and rejects incomplete ones", () => {
+    expect(
+      isSessionRuntimeDto(
+        wireSnapshot({
+          termination: {
+            kind: "unexpected",
+            reason: "服务进程退出，退出码 23",
+            recentOutput: "startup failed",
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isSessionRuntimeDto(wireSnapshot({ termination: { kind: "unexpected", reason: "x" } })),
+    ).toBe(false);
+    expect(
+      isSessionRuntimeDto(
+        wireSnapshot({ termination: { kind: "other", reason: "x", recentOutput: "" } }),
+      ),
+    ).toBe(false);
+    expect(isSessionRuntimeDto(wireSnapshot({ termination: null }))).toBe(true);
+  });
+
   it("accepts a run record whose optionals are null", () => {
     expect(isRunRecordDto(wireRun())).toBe(true);
   });

@@ -86,6 +86,16 @@ export interface SessionErrorInfoDto {
   message: string;
 }
 
+/** Confirmed outcome of the current run, used for durable lifecycle notices. */
+export type SessionTerminationKindValue =
+  "requested" | "completed" | "unexpected" | "unconfirmed" | "failed";
+
+export interface SessionTerminationDto {
+  kind: SessionTerminationKindValue;
+  reason: string;
+  recentOutput: string;
+}
+
 /**
  * What one HTTP GET returned (`health::HttpProbe`).
  *
@@ -160,6 +170,8 @@ export interface SessionRuntimeDto {
   startedAt?: string | null;
   /** Known once a run has ended, including an unexpected exit. */
   exitCode?: number | null;
+  /** The most recent confirmed or reported lifecycle outcome for this run. */
+  termination?: SessionTerminationDto | null;
   ptyAttached: boolean;
   /**
    * Whether this run is one the Hub did **not** start — an instance the user
@@ -378,6 +390,7 @@ export function isSessionRuntimeDto(value: unknown): value is SessionRuntimeDto 
     optionalString(candidate, "runId") &&
     optionalString(candidate, "startedAt") &&
     optionalInteger(candidate, "exitCode") &&
+    isTerminationDtoOrAbsent(candidate.termination) &&
     typeof candidate.ptyAttached === "boolean" &&
     typeof candidate.external === "boolean" &&
     (candidate.launch === undefined ||
@@ -432,6 +445,20 @@ export function isServiceHealthDto(value: unknown): value is ServiceHealthDto {
  */
 function isServiceHealthDtoOrAbsent(value: unknown): boolean {
   return value === undefined || value === null || isServiceHealthDto(value);
+}
+
+function isTerminationDtoOrAbsent(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (!isObject(value) || Array.isArray(value)) return false;
+  return (
+    (value.kind === "requested" ||
+      value.kind === "completed" ||
+      value.kind === "unexpected" ||
+      value.kind === "unconfirmed" ||
+      value.kind === "failed") &&
+    typeof value.reason === "string" &&
+    typeof value.recentOutput === "string"
+  );
 }
 
 function isSessionErrorInfoDtoOrAbsent(value: unknown): boolean {

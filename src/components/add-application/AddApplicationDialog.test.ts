@@ -80,9 +80,17 @@ describe("AddApplicationDialog", () => {
     // Three `必填` marks, in that order: the fields the spec names as required
     // (spec #59 decision 7) and no others.
     expect(markup.match(/dialog__required/g)).toHaveLength(3);
-    for (const optional of ["端口", "网页地址", "用途", "关闭影响", "日志策略"]) {
+    for (const optional of [
+      "端口",
+      "网页地址",
+      "用途",
+      "关闭影响",
+      "日志策略",
+      "异常退出后有限重试",
+    ]) {
       expect(markup).toContain(optional);
     }
+    expect(markup).toContain("达到次数后停止；仅异常退出会重试；启动成功不会立即重置重试预算。");
   });
 
   it("starts with persistent behavior and reveals service identity only for a launcher", () => {
@@ -154,6 +162,25 @@ describe("errorPlacement", () => {
     // A field the form does not render must not swallow its own message.
     expect(errorPlacement({ field: "logging.mode", message: "no" }, "")).toBeNull();
     expect(errorPlacement({ field: "initial_command", message: "no" }, "")).toBeNull();
+    expect(
+      errorPlacement(
+        { field: "retry.max_attempts", message: "no" },
+        "",
+        "persistent",
+        "internal",
+        false,
+      ),
+    ).toBeNull();
+    expect(
+      errorPlacement(
+        { field: "retry.max_attempts", message: "no" },
+        "",
+        "persistent",
+        "window",
+        true,
+        false,
+      ),
+    ).toBeNull();
   });
 
   it("places the log-path refusal only while that input is on screen", () => {
@@ -172,10 +199,13 @@ describe("errorPlacement", () => {
       ["launch.target.pid_file", "launch.target.pidFile"],
       ["launch.waitSeconds", "launch.waitSeconds"],
       ["launch.wait_seconds", "launch.waitSeconds"],
+      ["retry.maxAttempts", "retry.maxAttempts"],
+      ["retry.max_attempts", "retry.maxAttempts"],
+      ["retry.interval_seconds", "retry.intervalSeconds"],
     ];
     for (const [field, placed] of fields) {
       expect(errorPlacement({ field, message: "no" }, "cmd", "launcher")).toBe(placed);
-      if (field !== "launch.behavior")
+      if (field.startsWith("launch.") && field !== "launch.behavior")
         expect(errorPlacement({ field, message: "no" }, "cmd", "persistent")).toBeNull();
     }
     expect(

@@ -1,0 +1,100 @@
+.session-exit {
+  flex: none;
+  min-width: 0;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+  font-size: 12px;
+}
+
+.session-exit__head,
+.session-exit__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-exit__head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.session-exit__head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--status-err);
+  font-weight: 600;
+}
+
+.session-exit--running .session-exit__head strong {
+  color: var(--status-run);
+}
+
+.session-exit--waiting .session-exit__head strong,
+.session-exit--starting .session-exit__head strong {
+  color: var(--status-busy);
+}
+
+.session-exit__actions {
+  flex-wrap: wrap;
+}
+
+.session-exit__button {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--secondary);
+  color: var(--fg-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.session-exit__button:hover:not(:disabled) {
+  background: var(--accent-surface);
+}
+
+.session-exit__button:focus-visible,
+.session-exit__output summary:focus-visible {
+  outline: 1px solid var(--fg-dim);
+  outline-offset: 2px;
+}
+
+.session-exit__button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.session-exit__reason,
+.session-exit__status {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.session-exit__reason {
+  color: var(--fg-dim);
+}
+
+.session-exit__status,
+.session-exit__output {
+  color: var(--muted-fg);
+}
+
+.session-exit__output summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.session-exit__output pre {
+  max-height: 120px;
+  overflow: auto;
+  margin: 6px 0 0;
+  padding: 8px;
+  border: 1px solid var(--border-soft);
+  color: var(--fg-dim);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

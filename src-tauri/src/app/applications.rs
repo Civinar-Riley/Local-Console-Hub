@@ -37,7 +37,8 @@ use serde::Deserialize;
 
 use crate::config::{
     save_session, session_ids, update_saved_session, validate_entry, DisplayMode, LaunchConfigDto,
-    LifecycleOwner, LoggingConfig, RawLaunchConfig, RawSessionConfig, SessionType,
+    LifecycleOwner, LoggingConfig, RawLaunchConfig, RawSessionConfig, RetryConfig, RetryConfigDto,
+    SessionType,
 };
 use crate::session::core::{CreatedSession, SessionCore};
 
@@ -71,6 +72,8 @@ pub struct NewApplication {
     /// one that keeps its window.
     pub lifecycle: Option<LifecycleOwner>,
     pub launch: Option<LaunchConfigDto>,
+    /// Optional retry policy for unexpected service exits.
+    pub retry: Option<RetryConfigDto>,
     /// The `logging:` block verbatim, so the form cannot invent a policy the
     /// config layer would not accept.
     pub logging: Option<LoggingConfig>,
@@ -311,6 +314,7 @@ fn raw_config(
         display: form.display,
         lifecycle: form.lifecycle,
         launch: form.launch.as_ref().map(RawLaunchConfig::from),
+        retry: form.retry.as_ref().map(RetryConfig::from),
         logging: form.logging.clone(),
     }
 }
@@ -429,6 +433,7 @@ mod tests {
             display: None,
             lifecycle: None,
             launch: None,
+            retry: None,
             logging: None,
         }
     }
@@ -559,24 +564,32 @@ mod tests {
             "cwd": cwd,
             "command": "start-app",
             "display": "window",
+            "lifecycle": "managed",
             "launch": {
                 "behavior": "launcher",
                 "target": {"program": "pythonw.exe", "args": ["server.py"], "pidFile": "run/app.pid"},
                 "waitSeconds": 45
             },
-            "logging": {"source": "command", "command": "python console_tail.py", "cwd": cwd}
+            "logging": {"source": "command", "command": "python console_tail.py", "cwd": cwd},
+            "retry": {"maxAttempts": 3, "intervalSeconds": 12}
         })).unwrap();
         let added = add_application(&core, Some(config.path()), application.clone()).unwrap();
         let loaded = load_from_file(config.path()).unwrap();
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert_eq!(loaded.sessions[0], added.config);
         assert_eq!(added.config.launch.as_ref().unwrap().wait_seconds, 45);
+        assert_eq!(added.config.retry.unwrap().max_attempts, 3);
+        assert_eq!(added.config.retry.unwrap().interval_seconds, 12);
         assert_eq!(
             added.config.logging.mode,
             crate::config::EffectiveLogMode::Off
         );
         let saved = config.read();
         assert!(saved.contains("wait_seconds: 45"));
+        assert!(saved.contains("max_attempts: 3"));
+        assert!(saved.contains("interval_seconds: 12"));
+        assert!(!saved.contains("maxAttempts"));
+        assert!(!saved.contains("intervalSeconds"));
         assert!(saved.contains("pid_file: run/app.pid"));
         assert!(!saved.contains("waitSeconds"));
         assert!(!saved.contains("pidFile"));
@@ -587,6 +600,10 @@ mod tests {
         target.args = vec!["changed.py".to_owned()];
         target.pid_file = None;
         application.logging.as_mut().unwrap().cwd = None;
+        application.retry = Some(RetryConfigDto {
+            max_attempts: 4,
+            interval_seconds: 60,
+        });
         let edited = update_application(
             &core,
             Some(config.path()),
@@ -613,14 +630,17 @@ mod tests {
 
         application.launch = None;
         application.logging = None;
+        application.retry = None;
         let cleared =
             update_application(&core, Some(config.path()), &added.config.id, application).unwrap();
         let loaded = load_from_file(config.path()).unwrap();
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert_eq!(loaded.sessions[0], cleared.config);
         assert!(cleared.config.launch.is_none());
+        assert!(cleared.config.retry.is_none());
         assert!(cleared.config.logging.command.is_none());
         assert!(!config.read().contains("launch:"));
+        assert!(!config.read().contains("retry:"));
         assert!(!config.read().contains("logging:"));
     }
 
@@ -628,7 +648,7 @@ mod tests {
     fn f08_import_preview_apply_and_reload_keep_the_same_contract() {
         use crate::app::config_maintenance::ConfigState;
         use crate::app::ui_preferences::UiPreferencesState;
-        use crate::config::{LaunchBehavior, LogSource};
+        use crate::config::{LaunchBehavior, LogSource, RetryConfigDto};
 
         let config = TempConfig::with(None);
         let core = SessionCore::without_listener();
@@ -638,7 +658,7 @@ mod tests {
             load_from_file(config.path()).unwrap().to_dto(),
         );
         let preferences = UiPreferencesState::new(None);
-        let incoming = "sessions:\n  - id: app\n    name: Imported\n    type: service\n    command: start-app\n    launch:\n      behavior: launcher\n      target:\n        program: node\n        args: [server.js]\n        pid_file: run/app.pid\n      wait_seconds: 40\n    logging:\n      source: command\n      mode: auto\n      command: read-logs\n";
+        let incoming = "sessions:\n  - id: app\n    name: Imported\n    type: service\n    command: start-app\n    launch:\n      behavior: launcher\n      target:\n        program: node\n        args: [server.js]\n        pid_file: run/app.pid\n      wait_seconds: 40\n    logging:\n      source: command\n      mode: auto\n      command: read-logs\n    retry:\n      max_attempts: 2\n      interval_seconds: 20\n";
         let preview = state.preview_import(&core, incoming).unwrap();
         assert!(preview.errors.is_empty(), "{:?}", preview.errors);
         let proposed = preview.entries[0].incoming.as_ref().unwrap().clone();
@@ -647,6 +667,13 @@ mod tests {
             LaunchBehavior::Launcher
         );
         assert_eq!(proposed.launch.as_ref().unwrap().wait_seconds, 40);
+        assert_eq!(
+            proposed.retry,
+            Some(RetryConfigDto {
+                max_attempts: 2,
+                interval_seconds: 20,
+            })
+        );
         assert_eq!(proposed.logging.command.as_deref(), Some("read-logs"));
         let applied = state
             .apply_import(
@@ -687,6 +714,7 @@ mod tests {
         let loaded = load_from_file(config.path()).unwrap();
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert!(loaded.sessions[0].launch.is_none());
+        assert!(loaded.sessions[0].retry.is_none());
         assert_eq!(loaded.sessions[0].logging.source, LogSource::Captured);
         assert!(loaded.sessions[0].logging.command.is_none());
         assert_eq!(core.session_config("app"), Some(loaded.sessions[0].clone()));

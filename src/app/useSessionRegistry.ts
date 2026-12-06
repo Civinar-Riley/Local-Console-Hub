@@ -19,6 +19,7 @@ import {
   sessionErrorMessage,
   type ActivationOutcomeDto,
   type OpenResolutionDto,
+  type SessionRuntimeDto,
 } from "../types/runtime";
 import { FIXTURE_SESSIONS } from "../state/fixtures";
 import type { SessionView } from "../state/session-view";
@@ -48,6 +49,8 @@ export interface SessionRegistry {
   loading: boolean;
   /** Whether a backend is answering; this is separate from session lifecycle. */
   live: boolean;
+  /** Actual state events received after subscribing; snapshot rows are excluded. */
+  observedRuntimeEvents: readonly SessionRuntimeDto[];
   /** The most recent failed action, for the status bar. */
   error: string | null;
   /**
@@ -194,6 +197,10 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
     connection: BackendConnection;
     snapshot: SessionRegistrySnapshot;
   } | null>(null);
+  const [observedRuntimeEvents, setObservedRuntimeEvents] = useState<{
+    connection: BackendConnection;
+    events: SessionRuntimeDto[];
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorAt, setErrorAt] = useState(0);
   /**
@@ -253,6 +260,13 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
           lastSessionRevision = snapshot.sessionRevision;
           setError(null);
         }
+      },
+      (runtime) => {
+        setObservedRuntimeEvents((previous) => {
+          const events = previous?.connection === activeConnection ? previous.events : [];
+          const next = [...events, runtime];
+          return { connection: activeConnection, events: next.slice(-128) };
+        });
       },
     );
     controller.current = watching;
@@ -587,6 +601,10 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       source,
       loading,
       live,
+      observedRuntimeEvents:
+        live && observedRuntimeEvents?.connection === connection
+          ? observedRuntimeEvents.events
+          : [],
       error,
       errorAt,
       initializationError,
@@ -626,6 +644,8 @@ export function useSessionRegistry(connection: BackendConnection): SessionRegist
       source,
       loading,
       live,
+      observedRuntimeEvents,
+      connection,
       error,
       errorAt,
       initializationError,

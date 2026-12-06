@@ -69,6 +69,17 @@ vi.mock("./useConfigMaintenance", () => ({
   useConfigMaintenance: () => ({ busy: false, controller: { reload: vi.fn() } }),
 }));
 vi.mock("./useSessionRegistry", () => ({ useSessionRegistry: vi.fn() }));
+vi.mock("./useSessionRetry", () => ({
+  useSessionRetry: () => ({
+    notices: new Map(),
+    observe: vi.fn(),
+    cancel: vi.fn(),
+    cancelAll: vi.fn(),
+    reconnect: vi.fn(),
+    validate: vi.fn(),
+    clear: vi.fn(),
+  }),
+}));
 vi.mock("./useDisplayAdvice", () => ({ useDisplayAdvice: () => vi.fn() }));
 vi.mock("./useApplicationDiscovery", () => ({
   useApplicationDiscovery: () => ({ pick: vi.fn(), scan: vi.fn() }),

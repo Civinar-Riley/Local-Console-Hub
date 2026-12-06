@@ -107,6 +107,7 @@ export const MAX_BUFFERED_SESSION_EVENTS = 256;
 export function watchSessionRegistry(
   backend: SessionRegistryBackend,
   report: (snapshot: SessionRegistrySnapshot) => void,
+  observeRuntime?: (runtime: SessionRuntimeDto) => void,
 ): SessionRegistryController {
   let stopped = false;
   let generation = 0;
@@ -123,6 +124,9 @@ export function watchSessionRegistry(
   let configuredIds: Set<string> | null = null;
   let unlisten: (() => void) | undefined;
   const bufferedEvents = new Map<string, SessionRuntimeDto>();
+  // Preserve actual state events received during the first read. Snapshot
+  // failures never pass through this path, so reconnecting cannot create a run.
+  const bufferedObservedRuntimes: SessionRuntimeDto[] = [];
   /**
    * Configurations announced before the snapshot was ready, by id — a creation
    * and a save are the same fact here, and the newest one is the one a row
@@ -265,10 +269,15 @@ export function watchSessionRegistry(
         if (runtime.sessionId !== sessionId) return;
         if (!ready()) {
           remember(runtime);
+          bufferedObservedRuntimes.push(runtime);
+          if (bufferedObservedRuntimes.length > MAX_BUFFERED_SESSION_EVENTS) {
+            bufferedObservedRuntimes.shift();
+          }
           return;
         }
         if (!configuredIds!.has(sessionId)) return;
 
+        observeRuntime?.(runtime);
         const next = replaceRuntime(sessions, sessionId, runtime);
         if (next === sessions) return;
         sessions = next;
@@ -336,6 +345,10 @@ export function watchSessionRegistry(
           configuredIds.delete(sessionId);
           next = next.filter((session) => session.config.id !== sessionId);
         }
+        for (const runtime of bufferedObservedRuntimes) {
+          if (configuredIds.has(runtime.sessionId)) observeRuntime?.(runtime);
+        }
+        bufferedObservedRuntimes.length = 0;
         bufferedEvents.clear();
         bufferedConfigs.clear();
         bufferedRemovals.clear();

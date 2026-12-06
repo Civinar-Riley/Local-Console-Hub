@@ -11,6 +11,7 @@ import HighlightRulesDialog from "../components/highlight-rules/HighlightRulesDi
 import type { HighlightRulesTarget } from "../components/highlight-rules/preferences";
 import Sidebar from "../components/sidebar/Sidebar";
 import SessionHeader from "../components/session-header/SessionHeader";
+import { SessionExitNotice } from "../components/session-exit/SessionExitNotice";
 import WorkspaceTabs from "../components/workspace/WorkspaceTabs";
 import TerminalHost from "../components/terminal/TerminalHost";
 import StandalonePanel from "../components/workspace/StandalonePanel";
@@ -34,6 +35,7 @@ import { sceneSessionGroups } from "../state/scene-groups";
 import type { SceneAction, SceneItemOutcome } from "../types/scene-run";
 import type { SceneGroup } from "../types/ui-preferences";
 import type { NewApplicationFormDto, SaveTerminalFormDto, SessionConfigDto } from "../types/config";
+import type { SessionView } from "../state/session-view";
 import {
   availableActions,
   initialSelectedSessionId,
@@ -64,6 +66,12 @@ import { useBackendPing } from "./useBackendPing";
 import { useDisplayAdvice } from "./useDisplayAdvice";
 import { useApplicationDiscovery } from "./useApplicationDiscovery";
 import { useSessionRegistry } from "./useSessionRegistry";
+import { useSessionRetry } from "./useSessionRetry";
+import {
+  sessionRetryPolicy,
+  type SessionRetryPolicy,
+  type SessionRetryStartResult,
+} from "../state/session-retry";
 import { useMediaQuery } from "./useMediaQuery";
 import "./App.css";
 
@@ -140,8 +148,8 @@ export default function App() {
     sessions.map((session) => ({ id: session.config.id, name: session.config.name })),
     now.getTime(),
   );
-  /** Bumped for each "新建 PowerShell" the workspace carried out (#62). */
   const [focusRequest, setFocusRequest] = useState(0);
+  const [dismissedRetryRuns, setDismissedRetryRuns] = useState<ReadonlySet<string>>(new Set());
   /** Whether the "添加应用" form is open (#64). */
   const [addApplicationOpen, setAddApplicationOpen] = useState(false);
   /** The configured application whose launch configuration is being edited. */
@@ -192,6 +200,214 @@ export default function App() {
   const [sceneGroupsOpen, setSceneGroupsOpen] = useState(false);
   const [sceneGroupsSaving, setSceneGroupsSaving] = useState(false);
   const [sceneGroupsError, setSceneGroupsError] = useState<string | null>(null);
+
+  const retryEventKeys = useRef(new Set<string>());
+  const retryPolicyFor = (session: SessionView): SessionRetryPolicy | null =>
+    sessionRetryPolicy(session.config, session.runtime);
+  const retryConfigChangeReason = (sessionId: string, fingerprint: string): string | null => {
+    const session = registryRef.current.sessions.find((item) => item.config.id === sessionId);
+    if (!registryRef.current.live) return "后端已断开，本轮自动重试已取消";
+    if (!session) return "会话已移除，本轮自动重试已取消";
+    if (JSON.stringify(session.config) !== fingerprint) return "会话配置已更改，本轮自动重试已取消";
+    if (retryPolicyFor(session) === null) return "自动重试配置已关闭或不再适用";
+    return null;
+  };
+  const retryCanProceed = (
+    sessionId: string,
+    runId: string,
+    fingerprint: string,
+  ): string | null => {
+    const changed = retryConfigChangeReason(sessionId, fingerprint);
+    if (changed !== null) return changed;
+    const session = registryRef.current.sessions.find((item) => item.config.id === sessionId);
+    if (
+      !session ||
+      session.runtime.runId !== runId ||
+      session.runtime.termination?.kind !== "unexpected"
+    )
+      return "当前运行已改变，本轮自动重试已失效";
+    if (["running", "starting", "stopping"].includes(session.runtime.status))
+      return "会话已经运行或正在启停，本轮自动重试已取消";
+    if (
+      manualStartBusy.current ||
+      sceneActive.current ||
+      occupancyPrompt !== null ||
+      openChoice !== null ||
+      occupancyChecks.current.size > 0 ||
+      sceneGroupsOpen ||
+      registryRef.current.pendingLifecycleActions.has(sessionId) ||
+      registryRef.current.closingSessionIds.has(sessionId)
+    ) {
+      return "另一个会话操作或确认正在进行，本轮自动重试已取消";
+    }
+    return null;
+  };
+  const retrySourceStillValid = (sessionId: string, runId: string, fingerprint: string) => {
+    if (retryConfigChangeReason(sessionId, fingerprint) !== null) return false;
+    const session = registryRef.current.sessions.find((item) => item.config.id === sessionId);
+    return (
+      session?.runtime.runId === runId &&
+      session.runtime.termination?.kind === "unexpected" &&
+      !sceneActive.current
+    );
+  };
+  async function startRetryAttempt(
+    sessionId: string,
+    runId: string,
+    isCurrent: () => boolean,
+    onCancel: (cancel: () => void) => void,
+  ): Promise<SessionRetryStartResult> {
+    const session = registryRef.current.sessions.find((item) => item.config.id === sessionId);
+    const policy = session && retryPolicyFor(session);
+    if (
+      !session ||
+      !policy ||
+      !isCurrent() ||
+      !retrySourceStillValid(sessionId, runId, policy.fingerprint)
+    ) {
+      return { ok: false, cancelled: true, message: "重试前会话状态或配置已改变" };
+    }
+    if (
+      manualStartBusy.current ||
+      sceneActive.current ||
+      occupancyPrompt !== null ||
+      openChoice !== null
+    ) {
+      return { ok: false, cancelled: true, message: "另一个操作正在进行，本轮自动重试已取消" };
+    }
+
+    manualStartBusy.current = true;
+    const stillValid = () =>
+      isCurrent() && retrySourceStillValid(sessionId, runId, policy.fingerprint);
+    try {
+      const current = registryRef.current.sessions.find((item) => item.config.id === sessionId);
+      if (!current) return { ok: false, cancelled: true, message: "会话已移除" };
+      const step = beforeOccupancyCheck({
+        live: registryRef.current.live,
+        port: current.config.port,
+        status: current.runtime.status,
+      });
+      if (step.kind === "preview") return { ok: false, cancelled: true, message: "后端已断开" };
+      if (step.kind === "check") {
+        const port = current.config.port!;
+        let prompt: {
+          sessionId: string;
+          sessionName: string;
+          port: number;
+          mode: "occupied" | "unreadable";
+          rows: ListenerRowDto[];
+        } | null = null;
+        try {
+          const raw = await invoke<unknown>(PORT_OCCUPANCY_COMMAND, { sessionId });
+          if (!stillValid())
+            return { ok: false, cancelled: true, message: "端口检查期间运行或配置已改变" };
+          const follow = isPortOccupancyDto(raw)
+            ? afterOccupancyCheck(raw)
+            : ({ kind: "prompt", mode: "unreadable" } as const);
+          if (follow.kind === "prompt") {
+            prompt = {
+              sessionId,
+              sessionName: current.config.name,
+              port: isPortOccupancyDto(raw) ? (raw.port ?? port) : port,
+              mode: follow.mode,
+              rows: follow.mode === "occupied" ? follow.rows : [],
+            };
+          }
+        } catch {
+          if (!stillValid())
+            return { ok: false, cancelled: true, message: "端口检查期间运行或配置已改变" };
+          prompt = {
+            sessionId,
+            sessionName: current.config.name,
+            port,
+            mode: "unreadable",
+            rows: [],
+          };
+        }
+        if (prompt !== null) {
+          const question = prompt;
+          const proceed = await new Promise<boolean>((resolve) => {
+            const answer = (value: boolean) => resolve(value);
+            occupancyAnswer.current = answer;
+            setOccupancyPrompt(question);
+            onCancel(() => {
+              if (occupancyAnswer.current === answer) {
+                occupancyAnswer.current = null;
+                setOccupancyPrompt(null);
+              }
+              answer(false);
+            });
+          });
+          if (!proceed) return { ok: false, cancelled: true, message: "已取消端口确认" };
+          if (!stillValid())
+            return { ok: false, cancelled: true, message: "确认期间运行或配置已改变" };
+        }
+      }
+      if (!stillValid()) return { ok: false, cancelled: true, message: "启动前运行或配置已改变" };
+      let result = await registryRef.current.activateWithResult(sessionId);
+      while (result.ok && result.outcome.choice !== undefined) {
+        if (!stillValid())
+          return { ok: false, cancelled: true, message: "实例确认期间运行或配置已改变" };
+        const choice = result.outcome.choice;
+        const resolution = await new Promise<OpenResolutionDto | null>((resolve) => {
+          const answer = (value: OpenResolutionDto | null) => resolve(value);
+          openAnswer.current = answer;
+          setOpenChoice({ sessionId, sessionName: current.config.name, choice });
+          onCancel(() => {
+            if (openAnswer.current === answer) {
+              openAnswer.current = null;
+              setOpenChoice(null);
+            }
+            answer(null);
+          });
+        });
+        if (resolution === null) return { ok: false, cancelled: true, message: "已取消实例选择" };
+        if (!stillValid())
+          return { ok: false, cancelled: true, message: "确认期间运行或配置已改变" };
+        result = await registryRef.current.resolveOpenWithResult(sessionId, resolution);
+      }
+      if (!isCurrent()) return { ok: false, cancelled: true, message: "本轮自动重试已取消" };
+      if (!result.ok) return { ok: false, message: result.message };
+      if (!result.outcome.started) {
+        return { ok: false, cancelled: true, message: "已选择现有实例，不继续自动重试" };
+      }
+      const nextRunId = result.outcome.runtime.runId;
+      if (typeof nextRunId !== "string" || nextRunId.length === 0) {
+        return { ok: false, message: "启动结果没有新的 runId" };
+      }
+      return { ok: true, runId: nextRunId };
+    } finally {
+      manualStartBusy.current = false;
+    }
+  }
+  const retry = useSessionRetry({
+    canProceed: retryCanProceed,
+    configChangeReason: retryConfigChangeReason,
+    start: startRetryAttempt,
+    onChange: () => {},
+  });
+  const retryRef = useRef(retry);
+  useLayoutEffect(() => {
+    retryRef.current = retry;
+  }, [retry]);
+
+  useEffect(() => {
+    if (!registry.live) {
+      retryRef.current.cancelAll();
+      retryEventKeys.current.clear();
+      return;
+    }
+    retryRef.current.reconnect();
+    for (const runtime of registry.observedRuntimeEvents) {
+      const key = `${runtime.sessionId}\u0000${runtime.runId ?? "none"}\u0000${runtime.termination?.kind ?? "none"}\u0000${runtime.status}`;
+      if (retryEventKeys.current.has(key)) continue;
+      retryEventKeys.current.add(key);
+      const session = registry.sessions.find((item) => item.config.id === runtime.sessionId);
+      const policy = session ? retryPolicyFor(session) : null;
+      retryRef.current.observe(runtime.sessionId, runtime, policy);
+    }
+    retryRef.current.validate();
+  }, [registry.live, registry.observedRuntimeEvents, registry.sessions]);
 
   useEffect(
     () => () => {
@@ -317,6 +533,43 @@ export default function App() {
   // comes back is still selected.
   const selected = sessions.find((session) => session.config.id === selectedId) ?? sessions[0];
   const selectedHighlightSessionId = selected?.config.id;
+  const selectedRetry = selected ? retry.notices.get(selected.config.id) : undefined;
+  const selectedTermination = selected?.runtime.termination;
+  const showExitTermination =
+    selectedTermination?.kind === "unexpected" ||
+    selectedTermination?.kind === "unconfirmed" ||
+    selectedTermination?.kind === "failed";
+  const selectedRetryPolicy = selected ? retryPolicyFor(selected) : null;
+  const exitRunKey =
+    selected && showExitTermination
+      ? `${selected.config.id}\u0000${selected.runtime.runId ?? "none"}`
+      : null;
+  const exitNoticeState =
+    selectedRetry?.phase === "waiting"
+      ? "waiting"
+      : selectedRetry?.phase === "starting"
+        ? "starting"
+        : selectedRetry?.phase === "monitoring"
+          ? "running"
+          : selectedRetry?.phase === "cancelled"
+            ? "cancelled"
+            : selectedRetry?.phase === "exhausted"
+              ? "exhausted"
+              : selectedRetryPolicy === null
+                ? "disabled"
+                : "failed";
+  const exitNoticeDetail =
+    selectedRetry?.reason ??
+    (selectedRetryPolicy !== null &&
+    selectedRetry === undefined &&
+    selectedTermination?.kind === "unexpected"
+      ? "这是连接时读取到的既有退出；本次连接没有新退出事件，因此未自动启动重试。"
+      : selectedTermination?.kind === "unconfirmed"
+        ? "服务退出状态未确认，不会触发自动重试。"
+        : selectedTermination?.kind === "failed"
+          ? "运行以失败状态结束；只有已确认的自然非零退出才会触发自动重试。"
+          : undefined);
+  const exitNoticeDismissed = exitRunKey !== null && dismissedRetryRuns.has(exitRunKey);
   const { preferences: uiPreferenceData, temporarySessions } = uiPreferences;
   const highlightRules = useMemo(() => {
     if (selectedHighlightSessionId === undefined) return [];
@@ -644,6 +897,9 @@ export default function App() {
       setNotice("此场景分组已不存在");
       return;
     }
+    for (const sessionId of group.sessionIds) {
+      retry.cancel(sessionId, "手动场景操作使本轮自动重试失效");
+    }
     sceneActive.current = true;
     sceneCancelled.current = false;
     setDrawerOpen(false);
@@ -702,6 +958,7 @@ export default function App() {
    * stay on the path they had before.
    */
   const requestStart = (sessionId: string, previewLabel: string) => {
+    retry.cancel(sessionId, "用户开始了新的手动启动轮次");
     if (
       sceneActive.current ||
       manualStartBusy.current ||
@@ -832,6 +1089,15 @@ export default function App() {
     if (!registry.live) {
       onPreviewAction(label);
       return;
+    }
+    if (
+      action === "stop" ||
+      action === "restart" ||
+      action === "force-stop" ||
+      action === "remove-application" ||
+      action === "remove-session"
+    ) {
+      retry.cancel(selected.config.id, "用户手动控制会话，本轮自动重试已取消");
     }
     switch (action) {
       // Opening, not starting (#64): the activation semantics are what keep a
@@ -1133,6 +1399,31 @@ export default function App() {
                     })
                   }
                 />
+                {showExitTermination && exitRunKey !== null && !exitNoticeDismissed && (
+                  <SessionExitNotice
+                    name={selected.config.name}
+                    exitCode={selected.runtime.exitCode ?? selectedRetry?.exitCode ?? null}
+                    reason={selectedTermination.reason}
+                    recentOutput={selectedTermination.recentOutput}
+                    attempts={selectedRetry?.attempt ?? 0}
+                    maxAttempts={
+                      selectedRetry?.maxAttempts ?? selectedRetryPolicy?.maxAttempts ?? 0
+                    }
+                    state={exitNoticeState}
+                    detail={exitNoticeDetail}
+                    busy={registry.pendingLifecycleActions.has(selected.config.id)}
+                    onRestart={() =>
+                      requestStart(selected.config.id, `重新启动 ${selected.config.name}`)
+                    }
+                    onCancel={() => retry.cancel(selected.config.id, "已取消本轮自动重试")}
+                    onDismiss={() => {
+                      if (exitRunKey !== null) {
+                        setDismissedRetryRuns((previous) => new Set(previous).add(exitRunKey));
+                        retry.clear(selected.config.id);
+                      }
+                    }}
+                  />
+                )}
                 <ConfigDiagnostics
                   report={registry.configReport}
                   error={registry.configReportError}

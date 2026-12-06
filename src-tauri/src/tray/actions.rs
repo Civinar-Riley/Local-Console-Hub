@@ -75,8 +75,14 @@ pub(super) fn accepts_stop(runtime: &SessionRuntime) -> bool {
                 || !launch.members.is_empty()
                 || !launch.entry_ended
         });
+    let pending_retry = !runtime.external
+        && runtime.run_id.is_some()
+        && runtime.termination.as_ref().is_some_and(|termination| {
+            termination.kind == crate::session::runtime::RunTerminationKind::Unexpected
+        });
     runtime.status == SessionStatus::Running
         || (runtime.status == SessionStatus::Error && (runtime.pid.is_some() || launcher_recovery))
+        || pending_retry
 }
 
 /// Sessions Exit and the updater must stop before leaving the Hub.
@@ -276,6 +282,7 @@ mod tests {
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
             launch: None,
+            retry: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,
@@ -328,6 +335,30 @@ mod tests {
     #[test]
     fn restart_failed_targets_error_sessions_only() {
         assert_eq!(restart_targets(&every_status(), &[]), vec!["error"]);
+    }
+
+    #[test]
+    fn ended_unexpected_runs_remain_stop_targets_to_cancel_retry() {
+        use crate::session::runtime::{RunId, RunTermination, RunTerminationKind};
+
+        let mut ended = snapshot("failed", SessionStatus::Error);
+        ended.run_id = Some(RunId::mint());
+        ended.termination = Some(RunTermination {
+            kind: RunTerminationKind::Unexpected,
+            reason: "exit 23".to_owned(),
+            recent_output: String::new(),
+        });
+        assert_eq!(
+            stop_targets(std::slice::from_ref(&ended), &[]),
+            vec!["failed"]
+        );
+        assert!(super::super::model::build(&[], std::slice::from_ref(&ended)).can_stop);
+        assert!(stop_targets(std::slice::from_ref(&ended), &[independent("failed")]).is_empty());
+        ended.external = true;
+        assert!(stop_targets(std::slice::from_ref(&ended), &[]).is_empty());
+        ended.external = false;
+        ended.termination.as_mut().unwrap().kind = RunTerminationKind::Requested;
+        assert!(stop_targets(&[ended], &[]).is_empty());
     }
 
     #[test]

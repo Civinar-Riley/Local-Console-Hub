@@ -1166,6 +1166,7 @@ mod tests {
             display: None,
             lifecycle: None,
             launch: None,
+            retry: None,
             logging: None,
         };
         validate_entry(0, &raw).expect("the fixture validates")
@@ -1326,6 +1327,7 @@ pub(crate) mod native_tests {
                 display: Some(DisplayMode::Window),
                 lifecycle: Some(LifecycleOwner::Managed),
                 launch: None,
+                retry: None,
                 logging: None,
             };
             validate_entry(0, &raw).expect("the fixture entry validates")

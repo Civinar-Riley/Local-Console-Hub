@@ -87,6 +87,10 @@ impl ServiceTracking {
         self.snapshot.clone()
     }
 
+    pub(super) fn was_confirmed(&self) -> bool {
+        self.ever_confirmed
+    }
+
     pub(super) fn is_live(&self) -> bool {
         self.snapshot.service_state == ServiceState::Confirmed
             && self

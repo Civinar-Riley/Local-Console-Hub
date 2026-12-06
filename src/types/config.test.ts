@@ -4,6 +4,7 @@ import {
   isEffectiveLoggingDto,
   isFormErrorDto,
   isLaunchConfigDto,
+  isRetryConfigDto,
   isSessionConfigDto,
   type ConfigReportDto,
 } from "./config";
@@ -72,6 +73,34 @@ describe("config DTO guards", () => {
     for (const session of backendReport.sessions) {
       expect(isSessionConfigDto(session)).toBe(true);
     }
+  });
+
+  it("accepts only bounded retries on Hub-managed services", () => {
+    const retry = { maxAttempts: 3, intervalSeconds: 30 };
+    expect(isRetryConfigDto(retry)).toBe(true);
+    expect(isSessionConfigDto({ ...backendReport.sessions[0], retry })).toBe(true);
+    expect(isRetryConfigDto({ maxAttempts: 1, intervalSeconds: 1 })).toBe(true);
+    expect(isRetryConfigDto({ maxAttempts: 10, intervalSeconds: 3600 })).toBe(true);
+    for (const invalid of [
+      { maxAttempts: 0, intervalSeconds: 30 },
+      { maxAttempts: 11, intervalSeconds: 30 },
+      { maxAttempts: 1.5, intervalSeconds: 30 },
+      { maxAttempts: 3, intervalSeconds: 0 },
+      { maxAttempts: 3, intervalSeconds: 3601 },
+      { maxAttempts: 3, intervalSeconds: 1.5 },
+    ]) {
+      expect(isRetryConfigDto(invalid)).toBe(false);
+      expect(isSessionConfigDto({ ...backendReport.sessions[0], retry: invalid })).toBe(false);
+    }
+    expect(isSessionConfigDto({ ...backendReport.sessions[2], retry })).toBe(false);
+    expect(
+      isSessionConfigDto({
+        ...backendReport.sessions[0],
+        display: "window",
+        lifecycle: "independent",
+        retry,
+      }),
+    ).toBe(false);
   });
 
   it("accepts every documented effective logging combination", () => {

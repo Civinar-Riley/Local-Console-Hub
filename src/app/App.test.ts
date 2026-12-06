@@ -13,7 +13,17 @@ const navigation = vi.hoisted(() => ({
   railView: "ports",
   tab: "logs",
   selectedId: null as string | null,
-  effects: [] as Array<() => void | (() => void)>,
+  effects: [] as Array<{
+    effect: () => void | (() => void);
+    deps: readonly unknown[];
+  }>,
+}));
+
+const retryHarness = vi.hoisted(() => ({
+  observe: vi.fn(),
+  cancelAll: vi.fn(),
+  reconnect: vi.fn(),
+  validate: vi.fn(),
 }));
 
 vi.mock("react", async (importOriginal) => {
@@ -50,7 +60,7 @@ vi.mock("react", async (importOriginal) => {
       return result;
     },
     useEffect: (effect: () => void | (() => void), deps: readonly unknown[]) => {
-      if (navigation.capture) navigation.effects.push(effect);
+      if (navigation.capture) navigation.effects.push({ effect, deps });
       else actual.useEffect(effect, deps);
     },
   };
@@ -81,6 +91,17 @@ vi.mock("./useBackendPing", () => ({
   useBackendPing: () => ({ state: "connected", version: "0.1.0" }),
 }));
 vi.mock("./useSessionRegistry", () => ({ useSessionRegistry: vi.fn() }));
+vi.mock("./useSessionRetry", () => ({
+  useSessionRetry: () => ({
+    notices: new Map(),
+    observe: retryHarness.observe,
+    cancel: vi.fn(),
+    cancelAll: retryHarness.cancelAll,
+    reconnect: retryHarness.reconnect,
+    validate: retryHarness.validate,
+    clear: vi.fn(),
+  }),
+}));
 vi.mock("./useMediaQuery", () => ({ useMediaQuery: vi.fn() }));
 vi.mock("./tauriWindowHost", () => ({ tauriWindowHost: () => null }));
 // xterm needs a browser; the empty workspace must never mount it.
@@ -95,6 +116,10 @@ beforeEach(() => {
   navigation.tab = "logs";
   navigation.selectedId = null;
   navigation.effects = [];
+  retryHarness.observe.mockReset();
+  retryHarness.cancelAll.mockReset();
+  retryHarness.reconnect.mockReset();
+  retryHarness.validate.mockReset();
   vi.mocked(listen)
     .mockReset()
     .mockResolvedValue(() => {});
@@ -102,6 +127,7 @@ beforeEach(() => {
     sessions: [],
     source: "backend",
     live: true,
+    observedRuntimeEvents: [],
     loading: false,
     error: null,
     errorAt: 0,
@@ -141,6 +167,14 @@ function render() {
   return renderToStaticMarkup(createElement(App));
 }
 
+function runRetryEffect() {
+  const entry = navigation.effects.find(
+    ({ deps }) => deps.includes(registry.observedRuntimeEvents) && deps.includes(registry.sessions),
+  );
+  if (!entry) throw new Error("App did not register the session retry observer");
+  entry.effect();
+}
+
 describe("tray session navigation", () => {
   it("returns from ports to the requested session while preserving its content tab", async () => {
     navigation.capture = true;
@@ -157,7 +191,7 @@ describe("tray session navigation", () => {
     });
 
     expect(render()).toContain('class="ports-workspace"');
-    const cleanups = navigation.effects.splice(0).map((effect) => effect());
+    const cleanups = navigation.effects.splice(0).map(({ effect }) => effect());
     const target = FIXTURE_SESSIONS[5];
     requests.get(SESSION_FOCUS_REQUESTED)!(target.config.id);
     const markup = render();
@@ -217,5 +251,60 @@ describe("empty workspace shell", () => {
     expect(markup).toContain('aria-label="打开会话列表"');
     expect(markup).toContain("请打开左上角会话列表");
     expect(markup).not.toContain("左下方");
+  });
+});
+
+describe("session retry App wiring", () => {
+  it("ignores snapshot failures after reconnect and forwards each new failure event once", () => {
+    const source = FIXTURE_SESSIONS[0]!;
+    const config = {
+      ...source.config,
+      sessionType: "service" as const,
+      lifecycle: "managed" as const,
+      temporary: false,
+      retry: { maxAttempts: 2, intervalSeconds: 1 },
+    };
+    const oldFailure = {
+      ...source.runtime,
+      sessionId: config.id,
+      status: "error" as const,
+      runId: "old-run",
+      exitCode: 23,
+      termination: {
+        kind: "unexpected" as const,
+        reason: "退出码 23",
+        recentOutput: "old output",
+      },
+      external: false,
+    };
+    registry.sessions = [{ ...source, config, runtime: oldFailure }];
+    registry.live = false;
+    registry.observedRuntimeEvents = [];
+    navigation.capture = true;
+
+    render();
+    runRetryEffect();
+    expect(retryHarness.cancelAll).toHaveBeenCalledOnce();
+    expect(retryHarness.observe).not.toHaveBeenCalled();
+
+    registry.live = true;
+    navigation.effects = [];
+    render();
+    runRetryEffect();
+    expect(retryHarness.reconnect).toHaveBeenCalledOnce();
+    expect(retryHarness.observe).not.toHaveBeenCalled();
+
+    const newFailure = { ...oldFailure, runId: "new-run" };
+    registry.observedRuntimeEvents = [newFailure, newFailure];
+    navigation.effects = [];
+    render();
+    runRetryEffect();
+
+    expect(retryHarness.observe).toHaveBeenCalledOnce();
+    expect(retryHarness.observe).toHaveBeenCalledWith(
+      config.id,
+      newFailure,
+      expect.objectContaining({ maxAttempts: 2, intervalSeconds: 1 }),
+    );
   });
 });

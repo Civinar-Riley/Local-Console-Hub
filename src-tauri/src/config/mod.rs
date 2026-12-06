@@ -14,14 +14,14 @@ mod save;
 mod validate;
 
 pub use dto::{
-    ConfigFileStatusDto, ConfigReportDto, EffectiveLoggingDto, LaunchConfigDto, ServiceTargetDto,
-    SessionConfigDto, SessionConfigErrorDto,
+    ConfigFileStatusDto, ConfigReportDto, EffectiveLoggingDto, LaunchConfigDto, RetryConfigDto,
+    ServiceTargetDto, SessionConfigDto, SessionConfigErrorDto,
 };
 pub use maintenance::{inspect_document, ConfigDocument};
 pub use model::{
     DisplayMode, EffectiveLogMode, EffectiveLogging, LaunchBehavior, LaunchConfig, LifecycleOwner,
     LogMode, LogSource, LoggingConfig, RawConfigFile, RawLaunchConfig, RawSessionConfig,
-    ServiceTarget, SessionConfig, SessionType,
+    RetryConfig, ServiceTarget, SessionConfig, SessionType,
 };
 pub use paths::{
     is_filesystem_safe_component, local_utc_offset_secs, run_file_name, run_log_filename,
@@ -214,6 +214,12 @@ fn deserialization_error_field(
 ) -> Option<String> {
     let message = error.to_string();
     if let Some(field) = quoted_error_field(&message, "missing field") {
+        if matches!(field.as_str(), "max_attempts" | "interval_seconds")
+            && mapping_value(entry, "retry")
+                .is_some_and(|retry| mapping_value(retry, &field).is_none())
+        {
+            return Some(format!("retry.{field}"));
+        }
         if field == "program"
             && mapping_value(entry, "launch")
                 .and_then(|launch| mapping_value(launch, "target"))
@@ -245,6 +251,7 @@ fn deserialization_error_field(
         ("display", FieldShape::OptionalDisplay),
         ("lifecycle", FieldShape::OptionalLifecycle),
         ("launch", FieldShape::OptionalMapping),
+        ("retry", FieldShape::OptionalMapping),
         ("logging", FieldShape::OptionalMapping),
     ] {
         let Some(value) = fields.get(serde_yaml::Value::String(name.to_owned())) else {
@@ -281,6 +288,15 @@ fn deserialization_error_field(
             }
         }
     }
+    if let Some(retry) = mapping_value(entry, "retry") {
+        for name in ["max_attempts", "interval_seconds"] {
+            if let Some(value) = mapping_value(retry, name) {
+                if !FieldShape::RetryCount.matches(value) {
+                    return Some(format!("retry.{name}"));
+                }
+            }
+        }
+    }
     if let Some(logging) = mapping_value(entry, "logging") {
         for (name, expected) in [
             ("mode", FieldShape::OptionalLogMode),
@@ -312,6 +328,15 @@ fn unknown_session_field_path(entry: &serde_yaml::Value) -> Option<String> {
                     let logging_name = logging_key.as_str()?;
                     if !matches!(logging_name, "mode" | "source" | "path" | "command" | "cwd") {
                         return Some(format!("logging.{logging_name}"));
+                    }
+                }
+            }
+        } else if name == "retry" {
+            if let Some(retry) = value.as_mapping() {
+                for (retry_key, _) in retry {
+                    let retry_name = retry_key.as_str()?;
+                    if !matches!(retry_name, "max_attempts" | "interval_seconds") {
+                        return Some(format!("retry.{retry_name}"));
                     }
                 }
             }
@@ -517,6 +542,7 @@ enum FieldShape {
     OptionalString,
     OptionalPort,
     OptionalSeconds,
+    RetryCount,
     OptionalMapping,
     OptionalDisplay,
     OptionalLifecycle,
@@ -539,6 +565,7 @@ impl FieldShape {
                         .as_u64()
                         .is_some_and(|seconds| seconds <= u32::MAX as u64)
             }
+            FieldShape::RetryCount => value.as_u64().is_some_and(|count| count <= u32::MAX as u64),
             FieldShape::OptionalLaunchBehavior => {
                 matches!(value, Value::Null)
                     || matches!(value.as_str(), Some("persistent" | "launcher"))
@@ -978,6 +1005,83 @@ mod tests {
         let loaded = load_from_str(&config(&[entry]));
         assert!(loaded.sessions.is_empty());
         assert_eq!(loaded.errors[0].field.as_deref(), Some("purpose"));
+    }
+
+    #[test]
+    fn bounded_retry_is_optional_service_only_and_requires_hub_management() {
+        let default = load_from_str(&config(&[session_yaml(
+            "legacy",
+            "service",
+            "command: run",
+        )]));
+        assert!(default.errors.is_empty(), "{:?}", default.errors);
+        assert_eq!(default.sessions[0].retry, None);
+
+        for (max_attempts, interval_seconds) in [(1, 1), (10, 3600)] {
+            let entry = session_yaml(
+                "retry",
+                "service",
+                &format!("command: run\nretry: {{max_attempts: {max_attempts}, interval_seconds: {interval_seconds}}}"),
+            );
+            let loaded = load_from_str(&config(&[entry]));
+            assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+            assert_eq!(loaded.sessions[0].retry.unwrap().max_attempts, max_attempts);
+            assert_eq!(
+                loaded.sessions[0].retry.unwrap().interval_seconds,
+                interval_seconds
+            );
+        }
+
+        let managed_window = session_yaml(
+            "managed-window",
+            "service",
+            "command: run\ndisplay: window\nlifecycle: managed\nretry: {max_attempts: 2, interval_seconds: 15}",
+        );
+        let loaded = load_from_str(&config(&[managed_window]));
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.sessions[0].retry.unwrap().max_attempts, 2);
+
+        for (policy, field) in [
+            (
+                "{max_attempts: 0, interval_seconds: 1}",
+                "retry.max_attempts",
+            ),
+            (
+                "{max_attempts: 11, interval_seconds: 1}",
+                "retry.max_attempts",
+            ),
+            (
+                "{max_attempts: 1, interval_seconds: 0}",
+                "retry.interval_seconds",
+            ),
+            (
+                "{max_attempts: 1, interval_seconds: 3601}",
+                "retry.interval_seconds",
+            ),
+            (
+                "{max_attempts: 1.5, interval_seconds: 1}",
+                "retry.max_attempts",
+            ),
+            ("{max_attempts: 1}", "retry.interval_seconds"),
+        ] {
+            let entry = session_yaml(
+                "invalid-retry",
+                "service",
+                &format!("command: run\nretry: {policy}"),
+            );
+            let loaded = load_from_str(&config(&[entry]));
+            assert_eq!(loaded.errors.len(), 1, "{policy}: {:?}", loaded.errors);
+            assert_eq!(loaded.errors[0].field.as_deref(), Some(field), "{policy}");
+        }
+
+        for (session_type, extra, field) in [
+            ("terminal", "shell: pwsh\nretry: {max_attempts: 1, interval_seconds: 1}", "retry"),
+            ("service", "command: run\ndisplay: window\nlifecycle: independent\nretry: {max_attempts: 1, interval_seconds: 1}", "retry"),
+        ] {
+            let loaded = load_from_str(&config(&[session_yaml("ineligible", session_type, extra)]));
+            assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+            assert_eq!(loaded.errors[0].field.as_deref(), Some(field));
+        }
     }
 
     #[test]

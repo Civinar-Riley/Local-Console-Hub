@@ -100,6 +100,10 @@ function change(id: string, value: string) {
   field(id).props.onChange!({ target: { value } });
   render();
 }
+function check(id: string, checked: boolean) {
+  field(id).props.onChange!({ target: { value: "", checked } });
+  render();
+}
 function picker() {
   const node = nodes().find((n) => n.type === LaunchCandidatePicker);
   if (!node) throw new Error("Missing candidate preview");
@@ -169,6 +173,72 @@ afterEach(() => {
 });
 
 describe("F08 launch and log source form", () => {
+  it("leaves retry disabled by default and submits enabled limits for managed services", async () => {
+    expect(nodes().some((node) => node.props.id === "application-retry-enabled")).toBe(true);
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith({ name: "", cwd: "", command: "" });
+
+    check("application-retry-enabled", true);
+    expect(field("application-retry-max-attempts").props.value).toBe("3");
+    expect(field("application-retry-interval").props.value).toBe("10");
+    change("application-retry-max-attempts", "10");
+    change("application-retry-interval", "3600");
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ retry: { maxAttempts: 10, intervalSeconds: 3600 } }),
+    );
+    expect(
+      nodes().some(
+        (node) =>
+          node.props.children ===
+          "达到次数后停止；仅异常退出会重试；启动成功不会立即重置重试预算。",
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["application-retry-max-attempts", "0"],
+    ["application-retry-max-attempts", "11"],
+    ["application-retry-interval", "0"],
+    ["application-retry-interval", "3601"],
+  ])("refuses retry value %s=%s before IPC", async (id, value) => {
+    check("application-retry-enabled", true);
+    change(id, value);
+    await submitForm();
+    expect(props.onSubmit).not.toHaveBeenCalled();
+    expect(field(id).props["aria-invalid"]).toBe(true);
+  });
+
+  it("prefills and clears a saved retry policy in edit mode", async () => {
+    const initial = savedApplication({
+      display: "window",
+      lifecycle: "managed",
+      retry: { maxAttempts: 4, intervalSeconds: 45 },
+    });
+    mountInitial(initial);
+    expect(field("application-retry-enabled").props.checked).toBe(true);
+    expect(field("application-retry-max-attempts").props.value).toBe("4");
+    expect(field("application-retry-interval").props.value).toBe("45");
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ retry: { maxAttempts: 4, intervalSeconds: 45 } }),
+    );
+    check("application-retry-enabled", false);
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ retry: expect.anything() }),
+    );
+  });
+
+  it("does not offer retry for a Hub-independent application", async () => {
+    mountInitial(savedApplication({ display: "window", lifecycle: "independent" }));
+    expect(nodes().some((node) => node.props.id === "application-retry-enabled")).toBe(false);
+    await submitForm();
+    expect(props.onSubmit).not.toHaveBeenLastCalledWith(
+      expect.objectContaining({ retry: expect.anything() }),
+    );
+  });
+
   it("leaves the default persistent block absent and keeps explicit saved persistent behavior", async () => {
     await submitForm();
     expect(props.onSubmit).toHaveBeenLastCalledWith({ name: "", cwd: "", command: "" });

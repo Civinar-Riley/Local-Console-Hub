@@ -174,6 +174,7 @@ mod tests {
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
             launch: None,
+            retry: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,

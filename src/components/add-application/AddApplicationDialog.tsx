@@ -86,12 +86,16 @@ const RENDERED_FIELDS: ReadonlySet<string> = new Set([
   "launch.target.args",
   "launch.target.pidFile",
   "launch.waitSeconds",
+  "retry.maxAttempts",
+  "retry.intervalSeconds",
 ]);
 
 const FIELD_ALIASES: Readonly<Record<string, string>> = {
   closeImpact: "close_impact",
   "launch.target.pid_file": "launch.target.pidFile",
   "launch.wait_seconds": "launch.waitSeconds",
+  "retry.max_attempts": "retry.maxAttempts",
+  "retry.interval_seconds": "retry.intervalSeconds",
 };
 
 /**
@@ -108,6 +112,8 @@ export function errorPlacement(
   policy: string,
   behavior: LaunchBehaviorValue = "persistent",
   display: DisplayModeValue = "window",
+  retryEnabled = true,
+  retryEligible = true,
 ): string | null {
   if (error?.field === undefined) return null;
   const field = FIELD_ALIASES[error.field] ?? error.field;
@@ -116,6 +122,7 @@ export function errorPlacement(
   if ((field === "logging.command" || field === "logging.cwd") && policy !== "cmd") return null;
   if (field.startsWith("launch.") && field !== "launch.behavior" && behavior !== "launcher")
     return null;
+  if (field.startsWith("retry.") && (!retryEnabled || !retryEligible)) return null;
   if (field === "lifecycle" && display !== "window") return null;
   return field;
 }
@@ -335,6 +342,13 @@ export default function AddApplicationDialog({
   const [targetArgs, setTargetArgs] = useState(initial?.launch?.target?.args.join("\n") ?? "");
   const [targetPidFile, setTargetPidFile] = useState(initial?.launch?.target?.pidFile ?? "");
   const [waitSeconds, setWaitSeconds] = useState(String(initial?.launch?.waitSeconds ?? 30));
+  const [retryEnabled, setRetryEnabled] = useState(initial?.retry !== undefined);
+  const [retryMaxAttempts, setRetryMaxAttempts] = useState(
+    String(initial?.retry?.maxAttempts ?? 3),
+  );
+  const [retryIntervalSeconds, setRetryIntervalSeconds] = useState(
+    String(initial?.retry?.intervalSeconds ?? 10),
+  );
   const [scan, setScan] = useState<DirectoryScan | null>(null);
   const [goal, setGoal] = useState<CandidateGoal>("managed");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -400,6 +414,7 @@ export default function AddApplicationDialog({
   const [manageLifecycle, setManageLifecycle] = useState(
     initial?.display === "window" && initial.lifecycle === "managed",
   );
+  const retryEligible = display === "internal" || manageLifecycle;
   const [advice, setAdvice] = useState<DisplayAdviceDto | null>(null);
   /**
    * The command the current advice is about.
@@ -682,6 +697,22 @@ export default function AddApplicationDialog({
       // An explicit saved block belongs to the user; new defaults stay omitted.
       form.launch = initial.launch;
     }
+    if (retryEnabled && retryEligible) {
+      const maxAttempts = Number(retryMaxAttempts);
+      if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) {
+        setError({ field: "retry.maxAttempts", message: "重试次数必须是 1-10 之间的整数。" });
+        return;
+      }
+      const intervalSeconds = Number(retryIntervalSeconds);
+      if (!Number.isInteger(intervalSeconds) || intervalSeconds < 1 || intervalSeconds > 3600) {
+        setError({
+          field: "retry.intervalSeconds",
+          message: "重试间隔必须是 1-3600 之间的整数秒。",
+        });
+        return;
+      }
+      form.retry = { maxAttempts, intervalSeconds };
+    }
     if (policy === "cmd" && logCommand.trim() === "") {
       setError({ field: "logging.command", message: "请填写只负责查看日志的命令。" });
       return;
@@ -706,7 +737,14 @@ export default function AddApplicationDialog({
     }
   };
 
-  const placedField = errorPlacement(error, policy, launchBehavior, display);
+  const placedField = errorPlacement(
+    error,
+    policy,
+    launchBehavior,
+    display,
+    retryEnabled,
+    retryEligible,
+  );
   /** The advice, only while it is still about the command on screen. */
   const shownAdvice =
     scan === null && advisedFor?.command === command.trim() && advisedFor.cwd === cwd.trim()
@@ -1208,6 +1246,62 @@ export default function AddApplicationDialog({
                 <span className="dialog__field-error">{errorFor("lifecycle")}</span>
               )}
             </label>
+          )}
+
+          {retryEligible && (
+            <>
+              <label
+                className="dialog__field dialog__field--check"
+                htmlFor="application-retry-enabled"
+              >
+                <input
+                  id="application-retry-enabled"
+                  type="checkbox"
+                  checked={retryEnabled}
+                  onChange={(event) => setRetryEnabled(event.target.checked)}
+                />
+                <span className="dialog__label">异常退出后有限重试</span>
+                <span className="dialog__hint">
+                  达到次数后停止；仅异常退出会重试；启动成功不会立即重置重试预算。
+                </span>
+              </label>
+              {retryEnabled && (
+                <div className="dialog__row">
+                  <label className="dialog__field" htmlFor="application-retry-max-attempts">
+                    <span className="dialog__label">最大重试次数</span>
+                    <input
+                      id="application-retry-max-attempts"
+                      className="dialog__input dialog__input--mono"
+                      inputMode="numeric"
+                      value={retryMaxAttempts}
+                      aria-invalid={Boolean(errorFor("retry.maxAttempts"))}
+                      onChange={(event) => setRetryMaxAttempts(event.target.value)}
+                    />
+                    <span className="dialog__hint">1-10 次。</span>
+                    {errorFor("retry.maxAttempts") && (
+                      <span className="dialog__field-error">{errorFor("retry.maxAttempts")}</span>
+                    )}
+                  </label>
+                  <label className="dialog__field" htmlFor="application-retry-interval">
+                    <span className="dialog__label">重试间隔（秒）</span>
+                    <input
+                      id="application-retry-interval"
+                      className="dialog__input dialog__input--mono"
+                      inputMode="numeric"
+                      value={retryIntervalSeconds}
+                      aria-invalid={Boolean(errorFor("retry.intervalSeconds"))}
+                      onChange={(event) => setRetryIntervalSeconds(event.target.value)}
+                    />
+                    <span className="dialog__hint">1-3600 秒。</span>
+                    {errorFor("retry.intervalSeconds") && (
+                      <span className="dialog__field-error">
+                        {errorFor("retry.intervalSeconds")}
+                      </span>
+                    )}
+                  </label>
+                </div>
+              )}
+            </>
           )}
 
           {error && placedField === null && (

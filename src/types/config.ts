@@ -58,6 +58,12 @@ export interface LaunchConfigDto {
   waitSeconds: number;
 }
 
+/** Bounded retries after an unexpected managed-service exit. */
+export interface RetryConfigDto {
+  maxAttempts: number;
+  intervalSeconds: number;
+}
+
 /** Effective logging state of a session (LOGGING.md §1.4: the UI must
  * reveal whether persistence is active and where it writes). */
 export interface EffectiveLoggingDto {
@@ -97,6 +103,8 @@ export interface SessionConfigDto {
   lifecycle: LifecycleOwnerValue;
   /** Service sessions only; omission retains the existing persistent entry behavior. */
   launch?: LaunchConfigDto;
+  /** Service sessions only; omission means automatic retry is disabled. */
+  retry?: RetryConfigDto;
   logging: EffectiveLoggingDto;
   /**
    * Whether this session was created from the window rather than loaded from
@@ -153,6 +161,7 @@ export interface NewApplicationFormDto {
   /** Who ends the run (#66); only meaningful together with `display: "window"`. */
   lifecycle?: LifecycleOwnerValue;
   launch?: LaunchConfigDto;
+  retry?: RetryConfigDto;
   logging?: {
     /** `auto` is accepted and resolved by the config layer. */
     mode?: "off" | "always" | "on_error" | "manual" | "auto";
@@ -328,6 +337,14 @@ export function isSessionConfigDto(value: unknown): value is SessionConfigDto {
   ) {
     return false;
   }
+  if (
+    candidate.retry !== undefined &&
+    (candidate.sessionType !== "service" ||
+      candidate.lifecycle !== "managed" ||
+      !isRetryConfigDto(candidate.retry))
+  ) {
+    return false;
+  }
   if (!isEffectiveLoggingDto(candidate.logging)) return false;
   return candidate.sessionType === "service" || candidate.logging.source !== "command";
 }
@@ -357,6 +374,20 @@ export function isLaunchConfigDto(value: unknown): value is LaunchConfigDto {
     target.args.every((arg) => typeof arg === "string") &&
     optionalString(target, "pidFile") &&
     (target.pidFile === undefined || (target.pidFile as string).trim() !== "")
+  );
+}
+
+export function isRetryConfigDto(value: unknown): value is RetryConfigDto {
+  if (!isObject(value) || Array.isArray(value)) return false;
+  return (
+    typeof value.maxAttempts === "number" &&
+    Number.isInteger(value.maxAttempts) &&
+    value.maxAttempts >= 1 &&
+    value.maxAttempts <= 10 &&
+    typeof value.intervalSeconds === "number" &&
+    Number.isInteger(value.intervalSeconds) &&
+    value.intervalSeconds >= 1 &&
+    value.intervalSeconds <= 3600
   );
 }
 

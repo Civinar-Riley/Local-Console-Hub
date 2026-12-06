@@ -355,6 +355,7 @@ mod tests {
             display: "internal".to_owned(),
             lifecycle: "managed".to_owned(),
             launch: None,
+            retry: None,
             logging: crate::config::EffectiveLoggingDto {
                 mode: "off".to_owned(),
                 source: "none".to_owned(),

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{
     default_launch_wait_seconds, EffectiveLogging, LaunchBehavior, LaunchConfig, RawLaunchConfig,
-    ServiceTarget, SessionConfig,
+    RetryConfig, ServiceTarget, SessionConfig,
 };
 use super::validate::SessionConfigError;
 
@@ -106,6 +106,31 @@ impl From<&LaunchConfigDto> for RawLaunchConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetryConfigDto {
+    pub max_attempts: u32,
+    pub interval_seconds: u32,
+}
+
+impl From<&RetryConfig> for RetryConfigDto {
+    fn from(retry: &RetryConfig) -> Self {
+        Self {
+            max_attempts: retry.max_attempts,
+            interval_seconds: retry.interval_seconds,
+        }
+    }
+}
+
+impl From<&RetryConfigDto> for RetryConfig {
+    fn from(retry: &RetryConfigDto) -> Self {
+        Self {
+            max_attempts: retry.max_attempts,
+            interval_seconds: retry.interval_seconds,
+        }
+    }
+}
+
 /// Effective logging state of a session after `auto` resolution — the
 /// thing the UI must display ("is persistence active, and where does it
 /// write?", `docs/LOGGING.md` §1.4).
@@ -165,6 +190,8 @@ pub struct SessionConfigDto {
     pub lifecycle: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch: Option<LaunchConfigDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryConfigDto>,
     pub logging: EffectiveLoggingDto,
     /// Whether this session lives only in memory (#62): created from the
     /// window rather than loaded from the config file, removable once it has
@@ -250,6 +277,7 @@ impl From<&SessionConfig> for SessionConfigDto {
             display: config.display.as_str().to_owned(),
             lifecycle: config.lifecycle.as_str().to_owned(),
             launch: config.launch.as_ref().map(LaunchConfigDto::from),
+            retry: config.retry.as_ref().map(RetryConfigDto::from),
             logging: EffectiveLoggingDto::from(&config.logging),
             // Provenance is the registry's to state, not the configuration's:
             // a config loaded from the file is never a temporary session, and
@@ -293,6 +321,7 @@ mod tests {
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
             launch: None,
+            retry: None,
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::OnError,
                 source: LogSource::Captured,
@@ -448,6 +477,25 @@ mod tests {
 
     /// A temporary session says so (`#62`); a configured one does not, so its
     /// payload is exactly what every existing reader already expects.
+    #[test]
+    fn retry_dto_uses_camel_case_and_is_omitted_when_disabled() {
+        let mut session = sample_session();
+        let old = serde_json::to_value(SessionConfigDto::from(&session)).unwrap();
+        assert!(old.get("retry").is_none());
+
+        session.retry = Some(RetryConfig {
+            max_attempts: 4,
+            interval_seconds: 30,
+        });
+        let value = serde_json::to_value(SessionConfigDto::from(&session)).unwrap();
+        assert_eq!(value["retry"]["maxAttempts"], 4);
+        assert_eq!(value["retry"]["intervalSeconds"], 30);
+        assert!(value["retry"].get("max_attempts").is_none());
+
+        let received: RetryConfigDto = serde_json::from_value(value["retry"].clone()).unwrap();
+        assert_eq!(RetryConfig::from(&received), session.retry.unwrap());
+    }
+
     #[test]
     fn only_a_temporary_session_carries_the_flag() {
         let configured = serde_json::to_value(SessionConfigDto::from(&sample_session()))

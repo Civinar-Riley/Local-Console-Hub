@@ -463,7 +463,7 @@ fn interior_comments(block: &str, significant_end: usize) -> Vec<String> {
 /// A key outside this list is either hand-written documentation or a field a
 /// newer build understands; neither is something this build may delete, so
 /// [`merge_known_fields`] leaves it alone.
-const ENTRY_FIELDS: [&str; 15] = [
+const ENTRY_FIELDS: [&str; 16] = [
     "id",
     "name",
     "type",
@@ -478,6 +478,7 @@ const ENTRY_FIELDS: [&str; 15] = [
     "display",
     "lifecycle",
     "launch",
+    "retry",
     "logging",
 ];
 
@@ -641,6 +642,18 @@ fn entry_mapping(entry: &RawSessionConfig) -> Value {
             );
         }
         put("launch", Value::Mapping(block));
+    }
+    if let Some(retry) = &entry.retry {
+        let mut block = serde_yaml::Mapping::new();
+        block.insert(
+            Value::String("max_attempts".to_owned()),
+            Value::Number(retry.max_attempts.into()),
+        );
+        block.insert(
+            Value::String("interval_seconds".to_owned()),
+            Value::Number(retry.interval_seconds.into()),
+        );
+        put("retry", Value::Mapping(block));
     }
     if let Some(logging) = &entry.logging {
         let mut block = serde_yaml::Mapping::new();
@@ -956,6 +969,7 @@ mod tests {
             display: None,
             lifecycle: None,
             launch: None,
+            retry: None,
             logging: Some(LoggingConfig {
                 mode: Some(LogMode::OnError),
                 source: Some(LogSource::Captured),
@@ -1063,7 +1077,9 @@ mod tests {
         save_session(file.path(), &bare).expect("a fresh config saves");
 
         let updated = file.read();
-        for absent in ["cwd:", "url:", "port:", "purpose:", "launch:", "logging:"] {
+        for absent in [
+            "cwd:", "url:", "port:", "purpose:", "launch:", "retry:", "logging:",
+        ] {
             assert!(
                 !updated.contains(absent),
                 "{absent} should not be written: {updated}"
@@ -1618,6 +1634,7 @@ mod update_tests {
             display: None,
             lifecycle: None,
             launch: None,
+            retry: None,
             logging: None,
         }
     }

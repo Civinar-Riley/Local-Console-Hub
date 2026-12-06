@@ -12,7 +12,7 @@ use url::Url;
 use super::model::{
     default_launch_wait_seconds, DisplayMode, EffectiveLogMode, EffectiveLogging, LaunchBehavior,
     LaunchConfig, LifecycleOwner, LogMode, LogSource, LoggingConfig, RawLaunchConfig,
-    RawSessionConfig, SessionConfig, SessionType,
+    RawSessionConfig, RetryConfig, SessionConfig, SessionType,
 };
 use super::paths::is_filesystem_safe_component;
 
@@ -128,6 +128,7 @@ pub fn validate_entry(
 
     let display = raw.display.unwrap_or_default();
     let lifecycle = resolve_lifecycle(index, id, display, raw.lifecycle)?;
+    let retry = validate_retry(index, id, session_type, lifecycle, raw.retry)?;
     let launch = resolve_launch(index, id, raw.launch.as_ref())?;
     let logging = resolve_logging(index, id, session_type, display, raw.logging.as_ref())?;
 
@@ -151,6 +152,7 @@ pub fn validate_entry(
             display,
             lifecycle,
             launch,
+            retry,
             logging,
         }),
         // A terminal is hosted by the Hub's own console, so it has no display
@@ -171,9 +173,56 @@ pub fn validate_entry(
             display: DisplayMode::Internal,
             lifecycle: LifecycleOwner::Managed,
             launch: None,
+            retry: None,
             logging,
         }),
     }
+}
+
+/// Validate the bounded retry policy without enabling retries by default.
+fn validate_retry(
+    index: usize,
+    id: &str,
+    session_type: SessionType,
+    lifecycle: LifecycleOwner,
+    retry: Option<RetryConfig>,
+) -> Result<Option<RetryConfig>, SessionConfigError> {
+    let Some(retry) = retry else {
+        return Ok(None);
+    };
+    if session_type != SessionType::Service {
+        return Err(SessionConfigError::field(
+            index,
+            id,
+            "retry",
+            "`retry` only applies to `type: service` sessions",
+        ));
+    }
+    if lifecycle != LifecycleOwner::Managed {
+        return Err(SessionConfigError::field(
+            index,
+            id,
+            "retry",
+            "`retry` requires `lifecycle: managed`; independent applications cannot be restarted by the Hub",
+        ));
+    }
+    if !(1..=10).contains(&retry.max_attempts) {
+        return Err(SessionConfigError::field(
+            index,
+            id,
+            "retry.max_attempts",
+            "`retry.max_attempts` must be an integer between 1 and 10",
+        ));
+    }
+    if !(1..=3600).contains(&retry.interval_seconds) {
+        return Err(SessionConfigError::field(
+            index,
+            id,
+            "retry.interval_seconds",
+            "`retry.interval_seconds` must be an integer between 1 and 3600 seconds",
+        ));
+    }
+    Ok(Some(retry))
 }
 
 /// Resolve launcher settings without probing programs or PID files: both are
@@ -314,6 +363,7 @@ fn reject_cross_type_fields(
                 ("display", raw.display.is_some()),
                 ("lifecycle", raw.lifecycle.is_some()),
                 ("launch", raw.launch.is_some()),
+                ("retry", raw.retry.is_some()),
             ],
             "service",
         ),

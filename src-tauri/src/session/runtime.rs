@@ -161,6 +161,26 @@ pub struct SessionErrorInfo {
     pub message: String,
 }
 
+/// The category assigned to a run when its termination is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunTerminationKind {
+    Requested,
+    Completed,
+    Unexpected,
+    Unconfirmed,
+    Failed,
+}
+
+/// The reason and bounded output tail for one run's termination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunTermination {
+    pub kind: RunTerminationKind,
+    pub reason: String,
+    pub recent_output: String,
+}
+
 /// The service handoff of a short-lived launcher, independent of its entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +240,8 @@ pub struct SessionRuntime {
     pub started_at: Option<Timestamp>,
     /// Known once a run has ended, including an unexpected exit.
     pub exit_code: Option<u32>,
+    /// How the current or most recent run ended. Cleared when a new run starts.
+    pub termination: Option<RunTermination>,
     /// Whether a PTY is currently attached to this session. T04 records the
     /// flag; T07 is what attaches one.
     pub pty_attached: bool,
@@ -269,6 +291,7 @@ impl SessionRuntime {
             run_id: None,
             started_at: None,
             exit_code: None,
+            termination: None,
             pty_attached: false,
             external: false,
             launch: None,
@@ -448,6 +471,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn run_termination_serializes_with_the_runtime_wire_names() {
+        let termination = RunTermination {
+            kind: RunTerminationKind::Unexpected,
+            reason: "process exited with code 7".to_owned(),
+            recent_output: "last line".to_owned(),
+        };
+        let value = serde_json::to_value(termination).expect("termination serializes");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "unexpected",
+                "reason": "process exited with code 7",
+                "recentOutput": "last line",
+            })
+        );
+    }
+
     /// Before a start there is no run to describe. The UI must not find a PID
     /// or run id here to render as if something were alive.
     #[test]
@@ -465,6 +506,10 @@ mod tests {
         assert!(
             value["lastError"].is_null(),
             "lastError should be null: {value}"
+        );
+        assert!(
+            value["termination"].is_null(),
+            "termination should be null before a run: {value}"
         );
         assert_eq!(value["sessionId"], serde_json::json!("comfyui"));
         // A session nobody has probed reports no reading — not a closed port.

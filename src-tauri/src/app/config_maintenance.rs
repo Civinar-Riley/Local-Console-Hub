@@ -1301,6 +1301,7 @@ mod tests {
                         display: None,
                         lifecycle: None,
                         launch: None,
+                        retry: None,
                         logging: None,
                     },
                 )

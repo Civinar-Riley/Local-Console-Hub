@@ -121,6 +121,86 @@ describe("the live session registry", () => {
     expect(unlisten).toHaveBeenCalledOnce();
   });
 
+  it("reports observed failure events but never treats an initial snapshot as a new failure", async () => {
+    const configured = FIXTURE_SESSIONS[0];
+    const oldFailure: SessionRuntimeDto = {
+      ...configured.runtime,
+      sessionId: configured.config.id,
+      status: "error",
+      exitCode: 23,
+      termination: {
+        kind: "unexpected",
+        reason: "退出码 23",
+        recentOutput: "old output",
+      },
+    };
+    let receive: (payload: unknown) => void = () => {};
+    const backend: SessionRegistryBackend = {
+      subscribe: vi.fn((handler) => {
+        receive = handler;
+        return Promise.resolve(() => {});
+      }),
+      listConfigs: () => Promise.resolve([configured.config]),
+      listSessions: () => Promise.resolve([oldFailure]),
+      getConfigReport: () => Promise.resolve(CONFIG_REPORT),
+    };
+    const observed: SessionRuntimeDto[] = [];
+    const watching = watchSessionRegistry(
+      backend,
+      () => {},
+      (runtime) => observed.push(runtime),
+    );
+    await flushPromises();
+    expect(observed).toEqual([]);
+
+    const newFailure = {
+      ...oldFailure,
+      runId: "new-run",
+      termination: { ...oldFailure.termination! },
+    };
+    receive({ sessionId: configured.config.id, runtime: newFailure });
+    expect(observed).toEqual([newFailure]);
+    watching.stop();
+  });
+
+  it("forwards a real unexpected event observed during initial synchronization after it settles", async () => {
+    const configured = FIXTURE_SESSIONS[0];
+    const configs = deferred<unknown>();
+    const runtimes = deferred<unknown>();
+    let receive: (payload: unknown) => void = () => {};
+    const backend: SessionRegistryBackend = {
+      subscribe: vi.fn((handler) => {
+        receive = handler;
+        return Promise.resolve(() => {});
+      }),
+      listConfigs: () => configs.promise,
+      listSessions: () => runtimes.promise,
+      getConfigReport: () => Promise.resolve(CONFIG_REPORT),
+    };
+    const observed: SessionRuntimeDto[] = [];
+    const watching = watchSessionRegistry(
+      backend,
+      () => {},
+      (runtime) => observed.push(runtime),
+    );
+    await flushPromises();
+    const crashed: SessionRuntimeDto = {
+      ...configured.runtime,
+      sessionId: configured.config.id,
+      runId: "fresh-crash",
+      status: "error",
+      exitCode: 23,
+      termination: { kind: "unexpected", reason: "退出码 23", recentOutput: "new output" },
+    };
+    receive({ sessionId: configured.config.id, runtime: crashed });
+    expect(observed).toEqual([]);
+    configs.resolve([configured.config]);
+    runtimes.resolve([configured.runtime]);
+    await flushPromises();
+    expect(observed).toEqual([crashed]);
+    watching.stop();
+  });
+
   it("applies an event when the runtime list resolves before the config list", async () => {
     const configured = FIXTURE_SESSIONS[0];
     const configs = deferred<unknown>();
