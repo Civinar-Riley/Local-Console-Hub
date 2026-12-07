@@ -307,7 +307,9 @@ impl ConfigState {
         session_id: &str,
     ) -> Result<ConfigRelocationPreview, String> {
         let _report = self.lock()?;
-        let text = self.read_text()?.ok_or("配置文件不存在，请先恢复配置文件。")?;
+        let text = self
+            .read_text()?
+            .ok_or("配置文件不存在，请先恢复配置文件。")?;
         let raw = relocation_entry(&text, index, session_id)?;
         Ok(ConfigRelocationPreview {
             original_config: text,
@@ -315,8 +317,12 @@ impl ConfigState {
             session_id: raw.id.trim().to_owned(),
             name: raw.name.trim().to_owned(),
             cwd: raw.cwd.clone().unwrap_or_default(),
-            command: if raw.r#type == "terminal" { raw.shell } else { raw.command }
-                .unwrap_or_default(),
+            command: if raw.r#type == "terminal" {
+                raw.shell
+            } else {
+                raw.command
+            }
+            .unwrap_or_default(),
             session_type: raw.r#type,
             initial_command: raw.initial_command,
         })
@@ -328,7 +334,9 @@ impl ConfigState {
         form: ConfigRelocationForm,
     ) -> Result<ConfigMaintenanceResult, String> {
         let mut report = self.lock()?;
-        let current = self.read_text()?.ok_or("配置文件不存在，请重新打开目录修复。")?;
+        let current = self
+            .read_text()?
+            .ok_or("配置文件不存在，请重新打开目录修复。")?;
         if current != form.original_config {
             return Err("配置文件已改变；请关闭修复窗口，重新预览后再保存。".to_owned());
         }
@@ -339,25 +347,20 @@ impl ConfigState {
         raw.cwd = Some(form.cwd.trim().to_owned());
         if raw.r#type == "terminal" {
             raw.shell = Some(form.command.trim().to_owned());
-            raw.initial_command = form.initial_command
+            raw.initial_command = form
+                .initial_command
                 .map(|command| command.trim().to_owned())
                 .filter(|command| !command.is_empty());
         } else {
             raw.command = Some(form.command.trim().to_owned());
         }
-        let validated = config::validate_entry(form.index, &raw)
-            .map_err(|error| error.message)?;
+        let validated = config::validate_entry(form.index, &raw).map_err(|error| error.message)?;
         let path = self.required_path()?;
         config::update_saved_session(path, &form.session_id, &raw)
             .map_err(|error| error.message(path))?;
         // Only adopt the repaired entry. Unrelated disk edits and live sessions
         // keep the same reload boundary as before the repair.
-        let changes = core.reload_configurations(
-            vec![validated],
-            &[form.session_id],
-            &[],
-            false,
-        );
+        let changes = core.reload_configurations(vec![validated], &[form.session_id], &[], false);
         let latest = self.latest_report(core);
         *report = latest.clone();
         Ok(ConfigMaintenanceResult {
@@ -428,11 +431,7 @@ impl ConfigState {
         preferences: &UiPreferencesState,
         include_ui_preferences: bool,
     ) -> Result<String, String> {
-        self.export_content_with_environment_values(
-            preferences,
-            include_ui_preferences,
-            false,
-        )
+        self.export_content_with_environment_values(preferences, include_ui_preferences, false)
     }
 
     pub fn export_content_with_environment_values(
@@ -535,7 +534,11 @@ impl ConfigState {
     }
 }
 
-fn relocation_entry(text: &str, index: usize, session_id: &str) -> Result<RawSessionConfig, String> {
+fn relocation_entry(
+    text: &str,
+    index: usize,
+    session_id: &str,
+) -> Result<RawSessionConfig, String> {
     let document = config::inspect_document(text)?;
     if index == 0 || document.ambiguous_ids.iter().any(|id| id == session_id) {
         return Err("配置条目位置或 ID 不唯一，请先修复配置文件。".to_owned());
@@ -547,9 +550,11 @@ fn relocation_entry(text: &str, index: usize, session_id: &str) -> Result<RawSes
     }) {
         return Err("此条目已不是工作目录失效的问题，请重新加载配置诊断。".to_owned());
     }
-    let root: RawConfigFile = serde_yaml::from_str(text)
-        .map_err(|error| format!("无法读取原配置：{error}"))?;
-    let value = root.sessions.as_ref()
+    let root: RawConfigFile =
+        serde_yaml::from_str(text).map_err(|error| format!("无法读取原配置：{error}"))?;
+    let value = root
+        .sessions
+        .as_ref()
         .and_then(|entries| entries.get(index - 1))
         .ok_or("配置条目已不存在，请重新加载配置诊断。")?;
     let raw: RawSessionConfig = serde_yaml::from_value(value.clone())
@@ -986,7 +991,11 @@ mod tests {
 
     fn relocation_fixture() -> (Fixture, ConfigRelocationPreview) {
         let fixture = Fixture::new(Some(&document(&[("other", "Other")])));
-        let missing = fixture.root.join("moved-away").to_string_lossy().replace('\\', "/");
+        let missing = fixture
+            .root
+            .join("moved-away")
+            .to_string_lossy()
+            .replace('\\', "/");
         let text = format!(
             "sessions:\n  - id: moved\n    name: Moved\n    type: service\n    command: node old.js\n    cwd: '{missing}'\n\n  # keep this application unchanged\n{}",
             terminal("other", "Other")
@@ -996,7 +1005,10 @@ mod tests {
         (fixture, preview)
     }
 
-    fn relocation_form(fixture: &Fixture, preview: &ConfigRelocationPreview) -> ConfigRelocationForm {
+    fn relocation_form(
+        fixture: &Fixture,
+        preview: &ConfigRelocationPreview,
+    ) -> ConfigRelocationForm {
         ConfigRelocationForm {
             original_config: preview.original_config.clone(),
             index: preview.index,
@@ -1011,15 +1023,33 @@ mod tests {
     #[test]
     fn relocation_repairs_invalid_entry_with_same_id_and_keeps_unrelated_text() {
         let (fixture, preview) = relocation_fixture();
-        let result = fixture.state.relocate(&fixture.core, relocation_form(&fixture, &preview)).unwrap();
-        let repaired = result.report.sessions.iter().find(|session| session.id == "moved").unwrap();
+        let result = fixture
+            .state
+            .relocate(&fixture.core, relocation_form(&fixture, &preview))
+            .unwrap();
+        let repaired = result
+            .report
+            .sessions
+            .iter()
+            .find(|session| session.id == "moved")
+            .unwrap();
         assert_eq!(repaired.command.as_deref(), Some("node new.js"));
-        assert_eq!(repaired.cwd.as_deref(), Some(fixture.root.to_string_lossy().as_ref()));
+        assert_eq!(
+            repaired.cwd.as_deref(),
+            Some(fixture.root.to_string_lossy().as_ref())
+        );
         assert_eq!(result.changes.len(), 1);
         assert_eq!(result.changes[0].session_id, "moved");
         assert!(result.report.errors.is_empty());
-        assert!(fixture.text().contains(&format!("  # keep this application unchanged\n{}", terminal("other", "Other"))));
-        assert!(fixture.core.entries().iter().any(|entry| entry.config_dto().id == "other"));
+        assert!(fixture.text().contains(&format!(
+            "  # keep this application unchanged\n{}",
+            terminal("other", "Other")
+        )));
+        assert!(fixture
+            .core
+            .entries()
+            .iter()
+            .any(|entry| entry.config_dto().id == "other"));
     }
 
     #[test]
@@ -1027,10 +1057,17 @@ mod tests {
         let (fixture, preview) = relocation_fixture();
         let changed = format!("{}# edited after preview\n", fixture.text());
         fs::write(&fixture.paths.config_file, &changed).unwrap();
-        let error = fixture.state.relocate(&fixture.core, relocation_form(&fixture, &preview)).unwrap_err();
+        let error = fixture
+            .state
+            .relocate(&fixture.core, relocation_form(&fixture, &preview))
+            .unwrap_err();
         assert!(error.contains("已改变"));
         assert_eq!(fixture.text(), changed);
-        assert!(!fixture.core.entries().iter().any(|entry| entry.config_dto().id == "moved"));
+        assert!(!fixture
+            .core
+            .entries()
+            .iter()
+            .any(|entry| entry.config_dto().id == "moved"));
     }
 
     #[test]
@@ -1039,10 +1076,22 @@ mod tests {
         let original = fixture.text();
         let mut form = relocation_form(&fixture, &preview);
         form.command_confirmed = false;
-        assert!(fixture.state.relocate(&fixture.core, form).unwrap_err().contains("确认"));
+        assert!(fixture
+            .state
+            .relocate(&fixture.core, form)
+            .unwrap_err()
+            .contains("确认"));
         let mut form = relocation_form(&fixture, &preview);
-        form.cwd = fixture.root.join("still-missing").to_string_lossy().into_owned();
-        assert!(fixture.state.relocate(&fixture.core, form).unwrap_err().contains("does not exist"));
+        form.cwd = fixture
+            .root
+            .join("still-missing")
+            .to_string_lossy()
+            .into_owned();
+        assert!(fixture
+            .state
+            .relocate(&fixture.core, form)
+            .unwrap_err()
+            .contains("does not exist"));
         assert_eq!(fixture.text(), original);
     }
 
@@ -1052,10 +1101,26 @@ mod tests {
         assert!(fixture.state.preview_relocation(2, "moved").is_err());
         assert!(fixture.state.preview_relocation(0, "moved").is_err());
         let original = fixture.text();
-        fs::write(&fixture.paths.config_file, original.replace("node old.js", "")).unwrap();
-        assert!(fixture.state.preview_relocation(1, "moved").unwrap_err().contains("其他配置问题"));
-        fs::write(&fixture.paths.config_file, format!("{original}{}", terminal("moved", "Duplicate"))).unwrap();
-        assert!(fixture.state.preview_relocation(1, "moved").unwrap_err().contains("不唯一"));
+        fs::write(
+            &fixture.paths.config_file,
+            original.replace("node old.js", ""),
+        )
+        .unwrap();
+        assert!(fixture
+            .state
+            .preview_relocation(1, "moved")
+            .unwrap_err()
+            .contains("其他配置问题"));
+        fs::write(
+            &fixture.paths.config_file,
+            format!("{original}{}", terminal("moved", "Duplicate")),
+        )
+        .unwrap();
+        assert!(fixture
+            .state
+            .preview_relocation(1, "moved")
+            .unwrap_err()
+            .contains("不唯一"));
     }
 
     fn terminal(id: &str, name: &str) -> String {
@@ -1354,14 +1419,20 @@ mod tests {
         for entry in yaml_value["sessions"].as_sequence().unwrap() {
             assert!(entry.get("env").is_none(), "{entry:?}");
         }
-        assert!(yaml.contains("type: unknown"), "invalid source entries remain exportable");
+        assert!(
+            yaml.contains("type: unknown"),
+            "invalid source entries remain exportable"
+        );
 
         let backup = fixture
             .state
             .export_content_with_environment_values(&fixture.preferences, true, false)
             .unwrap();
         let backup_value: serde_json::Value = serde_json::from_str(&backup).unwrap();
-        assert!(!backup_value["configYaml"].as_str().unwrap().contains("secret"));
+        assert!(!backup_value["configYaml"]
+            .as_str()
+            .unwrap()
+            .contains("secret"));
 
         let yaml_file = fixture.root.join("redacted.yaml");
         fixture
@@ -1395,7 +1466,10 @@ mod tests {
         let incoming = "sessions:\n  - id: app\n    name: App\n    type: service\n    command: run\n    env: {MODE: new}\n";
         let current_entry = document_entries(current).unwrap().remove(0);
         let incoming_entry = document_entries(incoming).unwrap().remove(0);
-        assert_eq!(changed_fields(Some(&current_entry), &incoming_entry), vec!["env"]);
+        assert_eq!(
+            changed_fields(Some(&current_entry), &incoming_entry),
+            vec!["env"]
+        );
     }
 
     #[test]
@@ -1796,7 +1870,7 @@ mod tests {
                         lifecycle: None,
                         launch: None,
                         retry: None,
-            env: None,
+                        env: None,
                         logging: None,
                     },
                 )

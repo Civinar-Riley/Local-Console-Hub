@@ -8551,7 +8551,10 @@ mod tests {
             StartSpec::Terminal(spec) => {
                 assert_eq!(spec.program, PathBuf::from("powershell"));
                 assert_eq!(spec.cwd, PathBuf::from("C:\\work"));
-                assert_eq!(spec.env.get("TERM_STYLE").map(String::as_str), Some("custom"));
+                assert_eq!(
+                    spec.env.get("TERM_STYLE").map(String::as_str),
+                    Some("custom")
+                );
                 assert_eq!(
                     (spec.cols, spec.rows),
                     (DEFAULT_COLS, DEFAULT_ROWS),
@@ -8581,7 +8584,10 @@ mod tests {
             .expect("a window service spec")
         {
             StartSpec::Standalone(spec) => {
-                assert_eq!(spec.env.get("WINDOW_VALUE").map(String::as_str), Some("set"));
+                assert_eq!(
+                    spec.env.get("WINDOW_VALUE").map(String::as_str),
+                    Some("set")
+                );
             }
             other => panic!("a window service must use the standalone process: {other:?}"),
         }
@@ -10005,7 +10011,7 @@ mod tests {
                 lifecycle: LifecycleOwner::Managed,
                 launch: None,
                 retry: None,
-            env: std::collections::BTreeMap::new(),
+                env: std::collections::BTreeMap::new(),
                 // A terminal's default policy: nothing is persisted
                 // (`docs/LOGGING.md` §1.2), while its scrollback is still kept.
                 logging: EffectiveLogging {

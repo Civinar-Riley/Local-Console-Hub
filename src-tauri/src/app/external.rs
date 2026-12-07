@@ -1329,7 +1329,7 @@ pub(crate) mod native_tests {
                 lifecycle: Some(LifecycleOwner::Managed),
                 launch: None,
                 retry: None,
-            env: None,
+                env: None,
                 logging: None,
             };
             validate_entry(0, &raw).expect("the fixture entry validates")

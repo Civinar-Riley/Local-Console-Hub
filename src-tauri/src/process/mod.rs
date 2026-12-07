@@ -201,7 +201,8 @@ fn merged_environment(
 fn same_environment_key(left: &OsStr, right: &OsStr) -> bool {
     #[cfg(windows)]
     {
-        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
@@ -250,11 +251,19 @@ mod environment_tests {
         assert!(merged.iter().any(|(key, value)| {
             key.to_string_lossy() == "NEW_VALUE" && value.to_string_lossy() == "child"
         }));
-        assert_eq!(inherited[1].1.to_string_lossy(), "old", "the source vector is never modified");
+        assert_eq!(
+            inherited[1].1.to_string_lossy(),
+            "old",
+            "the source vector is never modified"
+        );
         if cfg!(windows) {
             assert_eq!(merged.len(), 3);
         } else {
-            assert_eq!(merged.len(), 4, "non-Windows variable names are case-sensitive");
+            assert_eq!(
+                merged.len(),
+                4,
+                "non-Windows variable names are case-sensitive"
+            );
         }
     }
 }
@@ -1247,6 +1256,88 @@ mod tests {
     /// Stop/restart timeout for tests: long enough for a graceful request to land,
     /// short enough to keep the suite quick.
     const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn environment_snapshot() -> BTreeMap<String, Option<String>> {
+        ["PATH", "SystemRoot", "LCH_TEST_EMPTY", "LCH_TEST_VALUE"]
+            .into_iter()
+            .map(|key| (key.to_owned(), std::env::var(key).ok()))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "child-process fixture for per-run environment overrides"]
+    fn per_child_environment_fixture() {
+        let path =
+            std::env::var_os("LCH_TEST_ENV_OUTPUT").expect("the parent provides an output path");
+        fs::write(path, serde_json::to_vec(&environment_snapshot()).unwrap()).unwrap();
+    }
+
+    fn assert_child_environment(standalone: bool) {
+        let parent = environment_snapshot();
+        for configured in [true, false] {
+            let directory = ProcessFixtureDir::new();
+            let output = directory.path().join("environment.json");
+            let mut env = BTreeMap::from([(
+                "LCH_TEST_ENV_OUTPUT".to_owned(),
+                output.to_string_lossy().into_owned(),
+            )]);
+            let mut expected = parent.clone();
+            if configured {
+                for (key, value) in [
+                    ("pAtH", "child-only-path"),
+                    ("LCH_TEST_EMPTY", ""),
+                    ("LCH_TEST_VALUE", "  应用值  "),
+                ] {
+                    env.insert(key.to_owned(), value.to_owned());
+                    expected.insert(
+                        if key == "pAtH" { "PATH" } else { key }.to_owned(),
+                        Some(value.to_owned()),
+                    );
+                }
+            }
+            let spec = ProcessSpec::new(std::env::current_exe().unwrap(), directory.path())
+                .with_args(vec![
+                    "--ignored".to_owned(),
+                    "--exact".to_owned(),
+                    "process::tests::per_child_environment_fixture".to_owned(),
+                ])
+                .with_env(env);
+            let exit = if standalone {
+                let run = independent::IndependentProcess::spawn(spec).unwrap();
+                let exit = run.wait_for_exit(Duration::from_secs(15));
+                if exit.is_none() {
+                    let _ = run.force_stop();
+                }
+                exit
+            } else {
+                ManagedProcess::spawn(spec)
+                    .unwrap()
+                    .wait_for_exit(Duration::from_secs(15))
+            };
+            assert_eq!(exit.and_then(|status| status.code), Some(0));
+            let observed: BTreeMap<String, Option<String>> =
+                serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+            assert_eq!(
+                observed, expected,
+                "standalone={standalone}, configured={configured}"
+            );
+            assert_eq!(
+                environment_snapshot(),
+                parent,
+                "the Hub environment is unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_children_receive_environment_overrides_and_restore_inheritance() {
+        assert_child_environment(false);
+    }
+
+    #[test]
+    fn standalone_children_receive_environment_overrides_and_restore_inheritance() {
+        assert_child_environment(true);
+    }
 
     /// Start a long-running run, failing the test if it cannot start.
     fn start() -> ManagedProcess {

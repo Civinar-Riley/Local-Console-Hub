@@ -547,16 +547,13 @@ fn environment_block_with_overrides(
         entries.push((key, value));
     }
     for (key, value) in overrides {
-        entries.retain(|(existing, _)| {
-            !existing
-                .to_string_lossy()
-                .eq_ignore_ascii_case(key)
-        });
+        entries.retain(|(existing, _)| !existing.to_string_lossy().eq_ignore_ascii_case(key));
         entries.push((OsString::from(key), OsString::from(value)));
     }
-    if !entries.iter().any(|(key, _)| {
-        key.to_string_lossy().eq_ignore_ascii_case("TERM")
-    }) {
+    if !entries
+        .iter()
+        .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("TERM"))
+    {
         entries.push((OsString::from("TERM"), OsString::from("xterm-256color")));
     }
     entries.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
@@ -675,11 +672,20 @@ mod tests {
             .map(|entry| String::from_utf16(entry).expect("the block is UTF-16"))
             .collect();
         assert_eq!(
-            entries.iter().filter(|entry| entry.to_ascii_uppercase().starts_with("APP_SETTING=")).count(),
+            entries
+                .iter()
+                .filter(|entry| entry.to_ascii_uppercase().starts_with("APP_SETTING="))
+                .count(),
             1
         );
         assert!(entries.contains(&"app_setting=".to_owned()));
-        assert_eq!(entries.iter().filter(|entry| entry.to_ascii_uppercase().starts_with("TERM=")).count(), 1);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.to_ascii_uppercase().starts_with("TERM="))
+                .count(),
+            1
+        );
         assert!(entries.contains(&"TERM=configured-term".to_owned()));
         assert!(entries.contains(&r"Path=C:\\Windows".to_owned()));
     }

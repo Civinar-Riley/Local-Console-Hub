@@ -14,8 +14,8 @@ use super::model::{
     LaunchConfig, LifecycleOwner, LogMode, LogSource, LoggingConfig, RawLaunchConfig,
     RawSessionConfig, RetryConfig, SessionConfig, SessionType,
 };
-use std::collections::BTreeMap;
 use super::paths::is_filesystem_safe_component;
+use std::collections::BTreeMap;
 
 /// A single per-session configuration problem.
 ///

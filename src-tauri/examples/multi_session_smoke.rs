@@ -91,6 +91,7 @@ fn config(id: &str, name: &str, session_type: SessionType) -> SessionConfig {
             SessionType::Service => Some(SERVICE.to_owned()),
             SessionType::Terminal => None,
         },
+        env: Default::default(),
         url: None,
         port: None,
         purpose: None,

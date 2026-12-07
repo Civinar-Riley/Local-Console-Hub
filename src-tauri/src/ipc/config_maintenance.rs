@@ -4,8 +4,8 @@
 use tauri::State;
 
 use crate::app::config_maintenance::{
-    ConfigExportFile, ConfigImportFile, ConfigImportPreview, ConfigMaintenanceResult, ConfigState,
-    ConfigRelocationForm, ConfigRelocationPreview,
+    ConfigExportFile, ConfigImportFile, ConfigImportPreview, ConfigMaintenanceResult,
+    ConfigRelocationForm, ConfigRelocationPreview, ConfigState,
 };
 use crate::app::ui_preferences::UiPreferencesState;
 use crate::session::core::SessionCore;
@@ -63,12 +63,13 @@ pub async fn export_config(
         let path = file.path().to_path_buf();
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
-            app.state::<ConfigState>().export_to_with_environment_values(
-                &app.state::<UiPreferencesState>(),
-                include_ui_preferences,
-                include_environment_values,
-                Some(&path),
-            )
+            app.state::<ConfigState>()
+                .export_to_with_environment_values(
+                    &app.state::<UiPreferencesState>(),
+                    include_ui_preferences,
+                    include_environment_values,
+                    Some(&path),
+                )
         })
         .await
         .map_err(|error| error.to_string())?

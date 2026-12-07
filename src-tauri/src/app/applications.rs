@@ -586,7 +586,10 @@ mod tests {
         assert_eq!(added.config.retry.unwrap().max_attempts, 3);
         assert_eq!(added.config.retry.unwrap().interval_seconds, 12);
         assert_eq!(added.config.env.get("PORT").map(String::as_str), Some(""));
-        assert_eq!(added.config.env.get("APP_MODE").map(String::as_str), Some("preview"));
+        assert_eq!(
+            added.config.env.get("APP_MODE").map(String::as_str),
+            Some("preview")
+        );
         assert_eq!(
             added.config.logging.mode,
             crate::config::EffectiveLogMode::Off

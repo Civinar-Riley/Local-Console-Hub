@@ -579,12 +579,14 @@ impl FieldShape {
                     || value.as_u64().is_some_and(|port| port <= u16::MAX as u64)
             }
             FieldShape::OptionalMapping => matches!(value, Value::Null | Value::Mapping(_)),
-            FieldShape::OptionalEnvironment => matches!(value, Value::Null)
-                || value.as_mapping().is_some_and(|mapping| {
-                    mapping.iter().all(|(key, value)| {
-                        matches!(key, Value::String(_)) && matches!(value, Value::String(_))
+            FieldShape::OptionalEnvironment => {
+                matches!(value, Value::Null)
+                    || value.as_mapping().is_some_and(|mapping| {
+                        mapping.iter().all(|(key, value)| {
+                            matches!(key, Value::String(_)) && matches!(value, Value::String(_))
+                        })
                     })
-                }),
+            }
             FieldShape::OptionalDisplay => {
                 matches!(value, Value::Null)
                     || matches!(value.as_str(), Some("internal" | "window"))
@@ -1095,16 +1097,29 @@ mod tests {
 
     #[test]
     fn environment_values_allow_empty_strings_and_reject_invalid_or_case_duplicate_names() {
-        let service = session_yaml("service", "service", "command: run\nenv: {EMPTY: '', MODE: debug}");
+        let service = session_yaml(
+            "service",
+            "service",
+            "command: run\nenv: {EMPTY: '', MODE: debug}",
+        );
         let loaded = load_from_str(&config(&[service]));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        assert_eq!(loaded.sessions[0].env.get("EMPTY").map(String::as_str), Some(""));
-        assert_eq!(loaded.sessions[0].env.get("MODE").map(String::as_str), Some("debug"));
+        assert_eq!(
+            loaded.sessions[0].env.get("EMPTY").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            loaded.sessions[0].env.get("MODE").map(String::as_str),
+            Some("debug")
+        );
 
         let terminal = session_yaml("terminal", "terminal", "shell: pwsh\nenv: {TERM: xterm}");
         let loaded = load_from_str(&config(&[terminal]));
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
-        assert_eq!(loaded.sessions[0].env.get("TERM").map(String::as_str), Some("xterm"));
+        assert_eq!(
+            loaded.sessions[0].env.get("TERM").map(String::as_str),
+            Some("xterm")
+        );
 
         for (values, field) in [
             ("{1BAD: value}", "env.1BAD"),
@@ -1112,7 +1127,11 @@ mod tests {
             ("{Mode: first, MODE: second}", "env.Mode"),
             (r#"{TOKEN: "bad\0value"}"#, "env.TOKEN"),
         ] {
-            let entry = session_yaml("invalid-env", "service", &format!("command: run\nenv: {values}"));
+            let entry = session_yaml(
+                "invalid-env",
+                "service",
+                &format!("command: run\nenv: {values}"),
+            );
             let loaded = load_from_str(&config(&[entry]));
             assert_eq!(loaded.sessions.len(), 0, "{values}: {:?}", loaded.errors);
             assert_eq!(loaded.errors[0].field.as_deref(), Some(field), "{values}");
