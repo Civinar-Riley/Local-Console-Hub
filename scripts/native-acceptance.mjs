@@ -1367,25 +1367,40 @@ async function verifyExistingFlows() {
     "H06: real shell executes in Unicode cwd and invalid cwd creates no session",
     async () => {
       const app = await launch("directory", "sessions:\n");
+      let created;
       try {
         const cwd = join(app.root, "work space 工作目录");
+        const shellProofPath = join(app.root, "shell-directory-proof.json");
         await mkdir(cwd);
-        const created = await ipc(app.page, "create_temporary_terminal", { cwd });
+        created = await ipc(app.page, "create_temporary_terminal", { cwd });
         assert.match(created.config.shell, /pwsh\.exe|powershell\.exe/i);
         await select(app.page, created.config.name);
+        // ConPTY inserts line breaks and cursor controls into rendered paths.
+        // Read the shell's actual location/version from a file, not screen layout.
         await typeCommand(
           app.page,
-          "Write-Output ('FALLBACK69_' + 'READY'); (Get-Location).Path; $PSVersionTable.PSVersion.Major",
+          `Write-Output ('FALLBACK69_' + 'READY'); (Get-Location).Path; $PSVersionTable.PSVersion.Major; [IO.File]::WriteAllText('${shellProofPath.replaceAll("'", "''")}', (@{cwd=(Get-Location).Path; major=$PSVersionTable.PSVersion.Major} | ConvertTo-Json -Compress))`,
         );
+        const shellProof = await until(
+          async () => {
+            try {
+              return JSON.parse(await readFile(shellProofPath, "utf8"));
+            } catch (error) {
+              // WriteAllText may still be writing when the file first appears.
+              if (error.code === "ENOENT" || error instanceof SyntaxError) return null;
+              throw error;
+            }
+          },
+          (value) => value !== null,
+          "Shell did not write its working-directory evidence",
+        );
+        assert.equal(shellProof.cwd, cwd, "Shell executed in a different working directory");
+        assert.ok([5, 7].includes(shellProof.major), "Shell must be PowerShell 5 or 7");
         const text = await until(
           () => terminalText(app.page, created.config.id),
-          (value) =>
-            value.includes("FALLBACK69_READY") &&
-            value.includes(cwd) &&
-            /[\r\n][57][\r\n]/.test(value),
-          "Fallback shell did not execute in requested directory",
+          (value) => value.includes("FALLBACK69_READY"),
+          "Shell did not produce its execution marker",
         );
-        assert.match(text, /[\r\n][57][\r\n]/);
         const missing = join(app.root, "missing-directory");
         // Capture Tauri's structured rejection inside WebView2; Playwright's
         // exception wrapper otherwise reduces it to "page.evaluate: Object".
@@ -1404,12 +1419,23 @@ async function verifyExistingFlows() {
         return {
           shell: created.config.shell,
           cwd,
+          shellProofPath,
+          shellProof,
           output: text,
           missingDirectoryCreatedNoSession: true,
           invalidDirectoryResponse: refused.error,
           environmentBoundary:
             "Installed shell exercised; no-PowerShell-7 native acceptance remains not run",
         };
+      } catch (error) {
+        if (created) {
+          await writeFile(
+            join(output, "fallback-unicode-directory-failure.txt"),
+            await terminalText(app.page, created.config.id),
+          );
+        }
+        await screenshot(app.page, "fallback-unicode-directory-failure");
+        throw error;
       } finally {
         await app.stop();
       }

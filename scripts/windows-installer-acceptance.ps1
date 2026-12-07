@@ -266,6 +266,10 @@ public static class InstallerAcceptanceDesktop {
             } else {
                 $log = Join-Path $ReportDirectory 'msi-install.log'
                 Invoke-Installer (Join-Path $env:WINDIR 'System32\msiexec.exe') "/i `"$($msi[0].FullName)`" ALLUSERS=1 /qn /norestart /l*v `"$log`"" 'MSI silent machine install' @(0, 3010)
+                # WiX can reuse the directory remembered by the preceding NSIS install.
+                $entries = @(Get-HubRegistration)
+                Assert-Check ($entries.Count -eq 1 -and $entries[0].location) 'MSI registered install location' $entries
+                $directory = $entries[0].location.Trim('"').TrimEnd('\')
             }
             Test-Installed $kind $directory
             Test-HubLaunch $kind $directory

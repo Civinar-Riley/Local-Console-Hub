@@ -450,26 +450,83 @@ pub fn descendants(pid: u32) -> Vec<u32> {
         return Vec::new();
     };
 
-    // A breadth-first walk over the parent links of one snapshot. A process
-    // table is a graph a launcher can make confusing — a child of a pid that
-    // has already exited keeps a parent number that now belongs to somebody
-    // else — so the walk refuses to visit anything twice rather than trusting
-    // the table to be a tree.
+    descendants_in(&entries, pid, creation_time_of)
+}
+
+fn descendants_in(
+    entries: &[PROCESSENTRY32W],
+    pid: u32,
+    mut created_at: impl FnMut(u32) -> Option<u64>,
+) -> Vec<u32> {
+    let Some(root_created) = created_at(pid) else {
+        return Vec::new();
+    };
+    // A surviving child keeps its original parent PID after that parent exits.
+    // If Windows reuses the PID, the child predates its apparent new parent
+    // and belongs to neither that process nor its tree. Check every edge:
+    // later descendants of that old child can be newer than the new root.
     let mut found: Vec<u32> = Vec::new();
-    let mut frontier = vec![pid];
-    while let Some(current) = frontier.pop() {
-        for entry in &entries {
+    let mut frontier = vec![(pid, root_created)];
+    while let Some((current, parent_created)) = frontier.pop() {
+        for entry in entries {
             let child = entry.th32ProcessID;
             if entry.th32ParentProcessID != current || child == current || child == pid {
                 continue;
             }
-            if !found.contains(&child) {
-                found.push(child);
-                frontier.push(child);
+            if found.contains(&child) {
+                continue;
             }
+            let Some(child_created) = created_at(child) else {
+                continue;
+            };
+            if child_created < parent_created {
+                continue;
+            }
+            found.push(child);
+            frontier.push((child, child_created));
         }
     }
     found
+}
+
+#[cfg(test)]
+mod descendant_tests {
+    use super::*;
+
+    fn entry(pid: u32, parent: u32) -> PROCESSENTRY32W {
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.th32ProcessID = pid;
+        entry.th32ParentProcessID = parent;
+        entry
+    }
+
+    #[test]
+    fn a_reused_parent_pid_does_not_connect_sibling_processes() {
+        // The old parent of test runner 20 exited; Windows gave its PID to
+        // target 10. Managed sibling 30 is newer than 10, but is not its child.
+        let entries = [entry(20, 10), entry(10, 20), entry(30, 20)];
+        let created = |pid| match pid {
+            20 => Some(50),
+            10 => Some(100),
+            30 => Some(150),
+            _ => None,
+        };
+        assert!(descendants_in(&entries, 10, created).is_empty());
+        assert_eq!(descendants_in(&entries, 20, created), vec![10, 30]);
+    }
+
+    #[test]
+    fn descendants_require_creation_order_at_every_parent_link() {
+        let entries = [entry(11, 10), entry(12, 11), entry(13, 12), entry(14, 10)];
+        let created = |pid| match pid {
+            10 | 11 => Some(100),
+            12 => Some(90),
+            13 => Some(150),
+            _ => None,
+        };
+        assert_eq!(descendants_in(&entries, 10, created), vec![11]);
+        assert!(descendants_in(&entries, 14, created).is_empty());
+    }
 }
 
 /// Open the process an identity describes, refusing one that is not it (#67).
