@@ -1,0 +1,92 @@
+name: Windows validation
+
+on:
+  push:
+    branches: [feat/local-feature-plan]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-validation:
+    name: Native tests and installers
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      # Keep building the acceptance app and installers when a native test fails,
+      # so the same revision can also be checked on a Windows desktop.
+      - name: Run serial Windows backend tests
+        id: backend-tests
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1 2>&1 |
+            Tee-Object -FilePath windows-backend-tests.log
+          exit $LASTEXITCODE
+
+      - name: Upload backend test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-backend-test-log
+          path: windows-backend-tests.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Build isolated acceptance app
+        run: npm run tauri -- build --debug --no-bundle --features acceptance
+
+      - name: Upload isolated acceptance app
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-acceptance-app
+          path: src-tauri/target/debug/local-console-hub.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build Windows installers
+        run: npm run tauri -- build
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-validation-installers
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Report backend test failure
+        if: ${{ !cancelled() && steps.backend-tests.outcome != 'success' }}
+        run: |
+          Write-Error 'The Windows backend suite did not pass. See the backend test log artifact.'
+          exit 1

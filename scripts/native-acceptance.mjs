@@ -178,7 +178,7 @@ async function launch(name, config, applicationId) {
   const entry = applicationId ? join(root, "Application entry.lnk") : undefined;
   if (entry) {
     execFileSync(
-      "powershell.exe",
+      "pwsh",
       [
         "-NoProfile",
         "-File",
@@ -195,7 +195,7 @@ async function launch(name, config, applicationId) {
   }
   let spawnError;
   const child = spawn(
-    entry ? "powershell.exe" : binary,
+    entry ? "pwsh" : binary,
     entry
       ? [
           "-NoProfile",
@@ -672,7 +672,7 @@ async function verifyExistingFlows() {
         "Cold shortcut did not select its application",
       );
       const metadata = execFileSync(
-        "powershell.exe",
+        "pwsh",
         [
           "-NoProfile",
           "-Command",
@@ -686,7 +686,7 @@ async function verifyExistingFlows() {
       assert.equal(icon.toLowerCase(), `${binary},0`.toLowerCase());
       for (let index = 0; index < 2; index++) {
         const exit = execFileSync(
-          "powershell.exe",
+          "pwsh",
           [
             "-NoProfile",
             "-Command",
@@ -699,7 +699,7 @@ async function verifyExistingFlows() {
       }
       const hubs = JSON.parse(
         execFileSync(
-          "powershell.exe",
+          "pwsh",
           [
             "-NoProfile",
             "-Command",
@@ -936,7 +936,7 @@ async function verifyExistingFlows() {
           "Continuous output did not start",
         );
         const hidden = execFileSync(
-          "powershell.exe",
+          "pwsh",
           [
             "-NoProfile",
             "-Command",
@@ -957,7 +957,7 @@ async function verifyExistingFlows() {
           timeout: 20000,
         });
         const visible = execFileSync(
-          "powershell.exe",
+          "pwsh",
           [
             "-NoProfile",
             "-Command",
@@ -1210,7 +1210,7 @@ async function verifyExistingFlows() {
           childScript,
           `[IO.File]::WriteAllText('${childFile.replaceAll("'", "''")}', [string]$PID); Start-Sleep 120`,
         );
-        const sentinel = spawn("powershell.exe", ["-NoProfile", "-Command", "Start-Sleep 120"], {
+        const sentinel = spawn("pwsh", ["-NoProfile", "-Command", "Start-Sleep 120"], {
           windowsHide: true,
           stdio: "ignore",
         });
@@ -1218,10 +1218,7 @@ async function verifyExistingFlows() {
         try {
           assert.ok(sentinel.pid);
           await select(page, other.name);
-          await typeCommand(
-            page,
-            `powershell.exe -NoProfile -File '${childScript.replaceAll("'", "''")}'`,
-          );
+          await typeCommand(page, `pwsh -NoProfile -File '${childScript.replaceAll("'", "''")}'`);
           childPid = await until(
             async () => {
               try {
@@ -1649,12 +1646,15 @@ async function verifyConfigMaintenance() {
     shell: pwsh
     logging: {mode: off, source: none}
 `;
-  const app = await launch("config-maintenance", `${yaml("Kept Terminal")}
+  const app = await launch(
+    "config-maintenance",
+    `${yaml("Kept Terminal")}
   - id: removed
     name: Removed Application
     type: service
     command: pwsh -NoProfile -Command Start-Sleep 120
-`);
+`,
+  );
   try {
     const page = app.page;
     await ipc(page, "start_session", { sessionId: "kept" });
@@ -1666,8 +1666,14 @@ async function verifyConfigMaintenance() {
     assert.equal(reloaded.changes.find((row) => row.sessionId === "kept")?.action, "deferred");
     assert.equal(reloaded.changes.find((row) => row.sessionId === "removed")?.action, "removed");
     const after = await ipc(page, "get_session", { sessionId: "kept" });
-    assert.deepEqual([after.status, after.pid, after.runId], [before.status, before.pid, before.runId]);
-    assert.equal((await ipc(page, "attach_terminal", { sessionId: "kept" })).generation, attachment.generation);
+    assert.deepEqual(
+      [after.status, after.pid, after.runId],
+      [before.status, before.pid, before.runId],
+    );
+    assert.equal(
+      (await ipc(page, "attach_terminal", { sessionId: "kept" })).generation,
+      attachment.generation,
+    );
     assert.equal((await ipc(page, "list_session_configs"))[0].name, "Kept Terminal");
     await screenshot(page, "config-reload-running-preserved");
 
@@ -1711,7 +1717,10 @@ async function verifyConfigMaintenance() {
     await ipc(page, "stop_session", { sessionId: "kept" });
     const settled = await ipc(page, "reload_config");
     assert.equal(settled.changes.find((row) => row.sessionId === "kept")?.action, "updated");
-    assert.equal((await ipc(page, "list_session_configs")).find((row) => row.id === "kept").name, "Renamed Terminal");
+    assert.equal(
+      (await ipc(page, "list_session_configs")).find((row) => row.id === "kept").name,
+      "Renamed Terminal",
+    );
     await screenshot(page, "config-reload-after-stop");
     return {
       retainedPid: before.pid,
@@ -1727,7 +1736,10 @@ async function verifyConfigMaintenance() {
 
 try {
   if (process.argv[3] === "--config-maintenance-only") {
-    await check("configuration maintenance preserves live runs and imports selected entries", verifyConfigMaintenance);
+    await check(
+      "configuration maintenance preserves live runs and imports selected entries",
+      verifyConfigMaintenance,
+    );
   } else {
     if (process.argv[3] !== "--removal-only") await verifyV02Regressions();
     if (process.argv[3] !== "--v02-only") {
@@ -1737,7 +1749,10 @@ try {
       );
       if (process.argv[3] !== "--removal-only") {
         await verifyExistingFlows();
-        await check("configuration maintenance preserves live runs and imports selected entries", verifyConfigMaintenance);
+        await check(
+          "configuration maintenance preserves live runs and imports selected entries",
+          verifyConfigMaintenance,
+        );
       }
     }
   }
