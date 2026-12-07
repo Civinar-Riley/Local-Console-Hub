@@ -58,14 +58,23 @@ use serde::Serialize;
 /// handshake from stalling the watcher thread that also notices the run ending.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// How often a running service's health is re-read.
+/// How often a running service's health is re-read after startup.
 ///
-/// The number is a deliberate trade the spec asks for rather than a default:
-/// §12 wants checks low-frequency, D-009 wants them event-driven or on demand.
-/// A service that takes a minute to become ready shows as not listening for at
-/// most one interval longer than it really is, and the steady-state cost is one
-/// loopback connect every five seconds.
+/// Startup checks run more frequently so a service that begins listening just
+/// after its first probe can satisfy a short readiness wait. Steady-state
+/// checks stay low-frequency (spec §12, D-009).
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+const STARTUP_WINDOW: Duration = Duration::from_secs(5);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+pub(crate) fn poll_interval(elapsed: Duration, steady_interval: Duration) -> Duration {
+    if elapsed < STARTUP_WINDOW {
+        steady_interval.min(STARTUP_POLL_INTERVAL)
+    } else {
+        steady_interval
+    }
+}
 
 /// One reading of a running service's health.
 ///
@@ -187,6 +196,21 @@ pub(crate) fn closed_port() -> u16 {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn startup_polling_returns_to_the_steady_interval_after_five_seconds() {
+        for elapsed in [Duration::ZERO, Duration::from_millis(4_999)] {
+            assert_eq!(
+                poll_interval(elapsed, POLL_INTERVAL),
+                Duration::from_millis(500)
+            );
+        }
+        for elapsed in [Duration::from_secs(5), Duration::from_secs(60)] {
+            assert_eq!(poll_interval(elapsed, POLL_INTERVAL), POLL_INTERVAL);
+        }
+        let faster = Duration::from_millis(40);
+        assert_eq!(poll_interval(Duration::ZERO, faster), faster);
+    }
 
     /// The check that matters: a listening port reads open, and the same port
     /// reads closed once nothing is listening on it.

@@ -4457,12 +4457,10 @@ fn watch_run(
     }
 
     // Health rides this thread rather than one of its own: the watcher exists
-    // exactly as long as the run does, which is what "cancellable with session
-    // lifecycle" asks for and what keeps a stopped service from leaving a
-    // monitor behind (spec §12, §14). The first probe is due immediately — a
-    // service that is already listening should not wait an interval to be
-    // called ready — and every one after it is an interval apart.
-    let mut next_probe = polled_port.map(|_| std::time::Instant::now());
+    // exactly as long as the run does. Probe immediately, retry promptly during
+    // startup, then return to the steady-state interval.
+    let watching_since = Instant::now();
+    let mut next_probe = polled_port.map(|_| watching_since);
 
     loop {
         if run.wait_for_exit(WATCH_TICK).is_some() {
@@ -4483,7 +4481,12 @@ fn watch_run(
             let now = std::time::Instant::now();
             if now >= due {
                 core.read_health(&session_id, &handle, &run, port, generation);
-                next_probe = Some(now + core.health_interval);
+                next_probe = Some(
+                    now + health::poll_interval(
+                        now.duration_since(watching_since),
+                        core.health_interval,
+                    ),
+                );
             }
         }
     }
@@ -4574,7 +4577,8 @@ fn watch_launcher(
         }
         (health_port(&state.config, &run), state.config.is_managed())
     };
-    let mut next_probe = Instant::now();
+    let watching_since = Instant::now();
+    let mut next_probe = watching_since;
     loop {
         let status = {
             let state = lock(&handle);
@@ -4640,7 +4644,9 @@ fn watch_launcher(
         if let Some(port) = polled_port {
             if Instant::now() >= next_probe && service_state != ServiceState::Exited {
                 core.read_health(&session_id, &handle, &run, port, generation);
-                next_probe = Instant::now() + core.health_interval;
+                let now = Instant::now();
+                next_probe = now
+                    + health::poll_interval(now.duration_since(watching_since), core.health_interval);
             }
         }
         std::thread::sleep(WATCH_TICK);
@@ -7452,6 +7458,64 @@ mod tests {
 
         drop(listener);
         core.force_stop("svc").expect("cleanup");
+    }
+
+    /// A first closed-port reading must not consume a five-second readiness
+    /// wait when the service starts accepting TCP and HTTP shortly afterwards.
+    #[test]
+    fn startup_health_rechecks_a_late_listener_before_the_short_readiness_timeout() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        let port = health::closed_port();
+        let (core, sink) = core_with_port("svc", port, health::POLL_INTERVAL);
+        let _cleanup = StopSessions {
+            core: &core,
+            ids: &["svc"],
+        };
+        core.start("svc").expect("start succeeds");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        wait_for_health(
+            &core,
+            "svc",
+            |reading| reading.process_alive && !reading.port_open,
+            Duration::from_secs(2),
+        );
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("start listening");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        loop {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .expect("bounded request read");
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(100)))
+                    .expect("bounded response write");
+                let mut request = [0; 4];
+                if stream.read_exact(&mut request).is_ok() && &request == b"GET " {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .expect("answer the HTTP health check");
+                }
+            }
+            if sink.events().iter().any(|event| {
+                matches!(event, SessionEvent::StateChanged(changed)
+                    if changed.session_id == "svc"
+                        && changed.runtime.health.is_some_and(|reading|
+                            reading.process_alive && reading.port_open
+                                && reading.http.is_some_and(|http| http.ok)))
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a service that became ready after the first probe must publish TCP and HTTP readiness within five seconds"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// T08's acceptance criterion that port availability is not lifecycle
