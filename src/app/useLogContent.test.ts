@@ -355,11 +355,13 @@ describe("log content async ownership", () => {
     void logs.loadMore();
     expect(request).toHaveBeenCalledTimes(2);
 
-    newRead.resolve(page("new selection\n", {
-      sessionId: next.sessionId,
-      runId: next.runId,
-      path: `D:/logs/${next.sessionId}/${next.runId}.log`,
-    }));
+    newRead.resolve(
+      page("new selection\n", {
+        sessionId: next.sessionId,
+        runId: next.runId,
+        path: `D:/logs/${next.sessionId}/${next.runId}.log`,
+      }),
+    );
     logs = await settle();
     expect(logs.content?.text).toBe("new selection\n");
     expect(logs.busy).toBe(false);
@@ -369,91 +371,97 @@ describe("log content async ownership", () => {
   it.each([
     { changed: "session", sessionId: "session-b", runId: "run-a" },
     { changed: "run", sessionId: "session-a", runId: "run-b" },
-  ])("isolates the old $changed view immediately and keeps its cursor out of a failed first read", async (next) => {
-    const first = page("old file\n", { totalBytes: 1_000, endOfFile: false, reset: true });
-    const newRead = deferred<LogContentDto>();
-    request
-      .mockResolvedValueOnce(first)
-      .mockRejectedValueOnce(new Error("old file read failure"))
-      .mockReturnValueOnce(newRead.promise);
-    render();
-    let logs = await settle();
-    await logs.loadMore();
-    logs = await settle();
-    expect(logs.content?.text).toBe(first.text);
-    expect(logs.error).toBe("old file read failure");
-    expect(logs.resetNotice).toBe(true);
+  ])(
+    "isolates the old $changed view immediately and keeps its cursor out of a failed first read",
+    async (next) => {
+      const first = page("old file\n", { totalBytes: 1_000, endOfFile: false, reset: true });
+      const newRead = deferred<LogContentDto>();
+      request
+        .mockResolvedValueOnce(first)
+        .mockRejectedValueOnce(new Error("old file read failure"))
+        .mockReturnValueOnce(newRead.promise);
+      render();
+      let logs = await settle();
+      await logs.loadMore();
+      logs = await settle();
+      expect(logs.content?.text).toBe(first.text);
+      expect(logs.error).toBe("old file read failure");
+      expect(logs.resetNotice).toBe(true);
 
-    props.sessionId = next.sessionId;
-    props.runId = next.runId;
-    render((selected) => {
-      expect(selected.content).toBeNull();
-      expect(selected.error).toBeNull();
-      expect(selected.resetNotice).toBe(false);
-      expect(selected.busy).toBe(true);
-    });
-    expect(request).toHaveBeenNthCalledWith(3, "read_log_content", {
-      sessionId: next.sessionId,
-      runId: next.runId,
-      offset: 0,
-      maxBytes: 128 * 1024,
-    });
-    newRead.reject(new Error("new file temporarily unavailable"));
-    logs = await settle();
-    expect(logs.content).toBeNull();
-    expect(logs.resetNotice).toBe(false);
-    expect(logs.error).toBe("new file temporarily unavailable");
-    expect(logs.busy).toBe(false);
-    void logs.loadMore();
-    expect(request).toHaveBeenNthCalledWith(4, "read_log_content", {
-      sessionId: next.sessionId,
-      runId: next.runId,
-      offset: 0,
-      maxBytes: 128 * 1024,
-    });
-  });
+      props.sessionId = next.sessionId;
+      props.runId = next.runId;
+      render((selected) => {
+        expect(selected.content).toBeNull();
+        expect(selected.error).toBeNull();
+        expect(selected.resetNotice).toBe(false);
+        expect(selected.busy).toBe(true);
+      });
+      expect(request).toHaveBeenNthCalledWith(3, "read_log_content", {
+        sessionId: next.sessionId,
+        runId: next.runId,
+        offset: 0,
+        maxBytes: 128 * 1024,
+      });
+      newRead.reject(new Error("new file temporarily unavailable"));
+      logs = await settle();
+      expect(logs.content).toBeNull();
+      expect(logs.resetNotice).toBe(false);
+      expect(logs.error).toBe("new file temporarily unavailable");
+      expect(logs.busy).toBe(false);
+      void logs.loadMore();
+      expect(request).toHaveBeenNthCalledWith(4, "read_log_content", {
+        sessionId: next.sessionId,
+        runId: next.runId,
+        offset: 0,
+        maxBytes: 128 * 1024,
+      });
+    },
+  );
 
-  it.each([false, true])("starts fresh after a rapid switch back (rejected: %s)", async (rejected) => {
-    const abandoned = deferred<LogContentDto>();
-    const returned = deferred<LogContentDto>();
-    request
-      .mockResolvedValueOnce(page("previous selection\n", { reset: true }))
-      .mockReturnValueOnce(abandoned.promise)
-      .mockReturnValueOnce(returned.promise);
-    render();
-    await settle();
-    props.runId = "run-b";
-    render();
-    props.runId = "run-a";
-    render((selected) => {
-      expect(selected.content).toBeNull();
-      expect(selected.error).toBeNull();
-      expect(selected.resetNotice).toBe(false);
-      expect(selected.busy).toBe(true);
-    });
-    expect(request).toHaveBeenNthCalledWith(3, "read_log_content", {
-      sessionId: "session-a",
-      runId: "run-a",
-      offset: 0,
-      maxBytes: 128 * 1024,
-    });
+  it.each([false, true])(
+    "starts fresh after a rapid switch back (rejected: %s)",
+    async (rejected) => {
+      const abandoned = deferred<LogContentDto>();
+      const returned = deferred<LogContentDto>();
+      request
+        .mockResolvedValueOnce(page("previous selection\n", { reset: true }))
+        .mockReturnValueOnce(abandoned.promise)
+        .mockReturnValueOnce(returned.promise);
+      render();
+      await settle();
+      props.runId = "run-b";
+      render();
+      props.runId = "run-a";
+      render((selected) => {
+        expect(selected.content).toBeNull();
+        expect(selected.error).toBeNull();
+        expect(selected.resetNotice).toBe(false);
+        expect(selected.busy).toBe(true);
+      });
+      expect(request).toHaveBeenNthCalledWith(3, "read_log_content", {
+        sessionId: "session-a",
+        runId: "run-a",
+        offset: 0,
+        maxBytes: 128 * 1024,
+      });
 
-    if (rejected) abandoned.reject(new Error("abandoned selection failure"));
-    else abandoned.resolve(page("abandoned selection\n", { runId: "run-b", reset: true }));
-    let logs = await settle();
-    expect(logs.content).toBeNull();
-    expect(logs.error).toBeNull();
-    expect(logs.resetNotice).toBe(false);
-    expect(logs.busy).toBe(true);
-    void logs.loadMore();
-    expect(request).toHaveBeenCalledTimes(3);
+      if (rejected) abandoned.reject(new Error("abandoned selection failure"));
+      else abandoned.resolve(page("abandoned selection\n", { runId: "run-b", reset: true }));
+      let logs = await settle();
+      expect(logs.content).toBeNull();
+      expect(logs.error).toBeNull();
+      expect(logs.resetNotice).toBe(false);
+      expect(logs.busy).toBe(true);
+      void logs.loadMore();
+      expect(request).toHaveBeenCalledTimes(3);
 
-    returned.resolve(page("fresh selection\n"));
-    logs = await settle();
-    expect(logs.content?.text).toBe("fresh selection\n");
-    expect(logs.resetNotice).toBe(false);
-    expect(logs.busy).toBe(false);
-  });
+      returned.resolve(page("fresh selection\n"));
+      logs = await settle();
+      expect(logs.content?.text).toBe("fresh selection\n");
+      expect(logs.resetNotice).toBe(false);
+      expect(logs.busy).toBe(false);
+    },
+  );
 
   it.each([false, true])("discards replies after unmount (rejected: %s)", async (rejected) => {
     const pending = deferred<LogContentDto>();

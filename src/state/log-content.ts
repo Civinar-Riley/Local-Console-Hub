@@ -15,8 +15,11 @@ export function appendLogContent(
   previous: LogContentWindow | null,
   page: LogContentDto,
 ): LogContentWindow {
-  const continues = previous !== null && !page.reset &&
-    previous.page.path === page.path && previous.page.runId === page.runId &&
+  const continues =
+    previous !== null &&
+    !page.reset &&
+    previous.page.path === page.path &&
+    previous.page.runId === page.runId &&
     previous.page.nextOffset === page.startOffset;
   let text = continues ? previous.text + page.text : page.text;
   let omitted = continues ? previous.omitted : page.startOffset > 0;
@@ -29,7 +32,10 @@ export function appendLogContent(
   }
   let cursor = text.length;
   for (let count = 0; count < LOG_VIEW_LINES; count += 1) {
-    if (cursor <= 0) { cursor = -1; break; }
+    if (cursor <= 0) {
+      cursor = -1;
+      break;
+    }
     cursor = text.lastIndexOf("\n", cursor - 1);
     if (cursor < 0) break;
   }
@@ -42,18 +48,23 @@ export function appendLogContent(
 
 /** Escape sequences affect the terminal, not the file reader's text or disk log. */
 export function logDisplayText(text: string): string {
-  return text
-    // eslint-disable-next-line no-control-regex
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    // eslint-disable-next-line no-control-regex
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => line.slice(line.lastIndexOf("\r") + 1))
-    .join("\n");
+  return (
+    text
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => line.slice(line.lastIndexOf("\r") + 1))
+      .join("\n")
+  );
 }
 
-export interface TextMatch { start: number; end: number }
+export interface TextMatch {
+  start: number;
+  end: number;
+}
 
 export function findTextMatches(text: string, query: string, matchCase = false): TextMatch[] {
   if (!query) return [];

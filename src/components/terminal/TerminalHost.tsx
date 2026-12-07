@@ -339,7 +339,8 @@ export default function TerminalHost({
           {live && ruleMarks.enabled && (
             <div className="terminal-host__rule-navigation" role="group" aria-label="终端文字标记">
               <span className="terminal-host__rule-count" role="status" aria-live="polite">
-                文字标记 {ruleMarks.active < 0
+                文字标记{" "}
+                {ruleMarks.active < 0
                   ? `${ruleMarks.total}${ruleMarks.limited ? "+" : ""}`
                   : `${ruleMarks.active + 1} / ${ruleMarks.total}${ruleMarks.limited ? "+" : ""}`}
               </span>
@@ -441,16 +442,22 @@ export default function TerminalHost({
                 <X size={14} aria-hidden="true" />
               </button>
             </div>
-            <p className="terminal-host__search-scope">仅当前保留缓冲 · 不区分大小写 · 高亮当前匹配</p>
+            <p className="terminal-host__search-scope">
+              仅当前保留缓冲 · 不区分大小写 · 高亮当前匹配
+            </p>
             {search.limited && (
-              <p className="terminal-host__search-scope">仅显示前 {search.total} 处，请缩小关键词</p>
+              <p className="terminal-host__search-scope">
+                仅显示前 {search.total} 处，请缩小关键词
+              </p>
             )}
           </div>
         )}
       </div>
 
       {live && ruleMarks.notice && (
-        <p className="terminal-host__rule-notice" role="status">{ruleMarks.notice}</p>
+        <p className="terminal-host__rule-notice" role="status">
+          {ruleMarks.notice}
+        </p>
       )}
 
       {live ? (

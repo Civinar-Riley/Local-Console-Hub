@@ -1,11 +1,31 @@
 import { describe, expect, it } from "vitest";
 import { isLogContentDto, type LogContentDto } from "../types/log-content";
-import { appendLogContent, findTextMatches, logDisplayText, LOG_VIEW_CHARACTERS, LOG_VIEW_LINES } from "./log-content";
+import {
+  appendLogContent,
+  findTextMatches,
+  logDisplayText,
+  LOG_VIEW_CHARACTERS,
+  LOG_VIEW_LINES,
+} from "./log-content";
 
-function page(text: string, startOffset = 0, overrides: Partial<LogContentDto> = {}): LogContentDto {
+function page(
+  text: string,
+  startOffset = 0,
+  overrides: Partial<LogContentDto> = {},
+): LogContentDto {
   const nextOffset = startOffset + new TextEncoder().encode(text).length;
-  return { sessionId: "service", runId: "run-1", path: "output.log", text,
-    startOffset, nextOffset, totalBytes: nextOffset, endOfFile: true, reset: false, ...overrides };
+  return {
+    sessionId: "service",
+    runId: "run-1",
+    path: "output.log",
+    text,
+    startOffset,
+    nextOffset,
+    totalBytes: nextOffset,
+    endOfFile: true,
+    reset: false,
+    ...overrides,
+  };
 }
 
 describe("log content windows", () => {
@@ -19,7 +39,12 @@ describe("log content windows", () => {
 
   it("never splices different files, runs or noncontiguous ranges", () => {
     const old = appendLogContent(null, page("old"));
-    for (const next of [page("new", 3, { runId: "run-2" }), page("new", 3, { path: "other.log" }), page("new", 6), page("new", 0, { reset: true })]) {
+    for (const next of [
+      page("new", 3, { runId: "run-2" }),
+      page("new", 3, { path: "other.log" }),
+      page("new", 6),
+      page("new", 0, { reset: true }),
+    ]) {
       expect(appendLogContent(old, next).text).toBe("new");
     }
   });
@@ -49,7 +74,10 @@ describe("log content windows", () => {
 
 describe("log text search", () => {
   it("treats punctuation literally and preserves unicode offsets", () => {
-    expect(findTextMatches("İ ERROR [x] error", "error")).toEqual([{ start: 2, end: 7 }, { start: 12, end: 17 }]);
+    expect(findTextMatches("İ ERROR [x] error", "error")).toEqual([
+      { start: 2, end: 7 },
+      { start: 12, end: 17 },
+    ]);
     expect(findTextMatches("[x] x", "[x]")).toEqual([{ start: 0, end: 3 }]);
     expect(findTextMatches("ERROR error", "error", true)).toEqual([{ start: 6, end: 11 }]);
     expect(findTextMatches("anything", "")).toEqual([]);

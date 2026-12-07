@@ -238,7 +238,9 @@ export class TerminalBufferSearch {
     this.clearHighlight();
     this.state.query = query;
     this.read();
-    const visible = this.matches.findIndex((match) => match.row >= this.terminal.buffer.active.viewportY);
+    const visible = this.matches.findIndex(
+      (match) => match.row >= this.terminal.buffer.active.viewportY,
+    );
     this.state.active = this.matches.length ? Math.max(visible, 0) : -1;
     this.highlight(true);
     this.publish();
@@ -324,7 +326,10 @@ export class TerminalBufferSearch {
     this.ownsSelection = true;
     this.selecting = false;
     const buffer = this.terminal.buffer.active;
-    if (scroll && (match.row < buffer.viewportY || match.row >= buffer.viewportY + this.terminal.rows)) {
+    if (
+      scroll &&
+      (match.row < buffer.viewportY || match.row >= buffer.viewportY + this.terminal.rows)
+    ) {
       this.terminal.scrollToLine(Math.max(0, match.row - Math.floor(this.terminal.rows / 2)));
     }
   }

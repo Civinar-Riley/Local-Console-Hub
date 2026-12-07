@@ -21,7 +21,10 @@ export interface HighlightRulesDialogProps {
   loading: boolean;
   readError: string | null;
   onReload: () => void;
-  onSave: (target: HighlightRulesTarget, draft: HighlightSessionOverrides) => Promise<HighlightRulesSaveOutcome>;
+  onSave: (
+    target: HighlightRulesTarget,
+    draft: HighlightSessionOverrides,
+  ) => Promise<HighlightRulesSaveOutcome>;
   onClose: () => void;
 }
 
@@ -47,9 +50,17 @@ export default function HighlightRulesDialog(props: HighlightRulesDialogProps) {
           <h2 className="dialog__title" id="highlight-rules-title">
             {target.scope === "global" ? "全局高亮规则" : `此应用高亮规则 · ${target.name}`}
           </h2>
-          <button type="button" className="dialog__close" aria-label="关闭高亮规则" disabled={submitting} onClick={() => {
-            if (!saving.current) props.onClose();
-          }}><X size={14} /></button>
+          <button
+            type="button"
+            className="dialog__close"
+            aria-label="关闭高亮规则"
+            disabled={submitting}
+            onClick={() => {
+              if (!saving.current) props.onClose();
+            }}
+          >
+            <X size={14} />
+          </button>
         </header>
         <p className="dialog__lead" id="highlight-rules-description">
           关键词只改变终端和日志的显示，不代表应用故障，也不会向进程发送内容。
@@ -59,27 +70,41 @@ export default function HighlightRulesDialog(props: HighlightRulesDialogProps) {
               ? "临时终端的规则仅本次有效，不写入偏好文件。"
               : `规则按应用标识 ${target.sessionId} 保存，重启后仍可用。`}
         </p>
-        {props.loading && <p className="highlight-rules__feedback" role="status">正在读取高亮偏好…</p>}
+        {props.loading && (
+          <p className="highlight-rules__feedback" role="status">
+            正在读取高亮偏好…
+          </p>
+        )}
         {props.readError && (
           <div className="highlight-rules__read-error">
             <p className="dialog__error" role="alert">
               读取失败：{props.readError} 当前显示的规则尚未确认为磁盘中的最新内容。
             </p>
-            <button type="button" className="btn btn--secondary btn--sm" disabled={props.loading} onClick={props.onReload}>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              disabled={props.loading}
+              onClick={props.onReload}
+            >
               重试读取
             </button>
           </div>
         )}
         {props.initial === null ? (
           <footer className="dialog__foot">
-            <button type="button" className="btn btn--secondary btn--sm" onClick={props.onClose}>关闭</button>
+            <button type="button" className="btn btn--secondary btn--sm" onClick={props.onClose}>
+              关闭
+            </button>
           </footer>
         ) : (
           <HighlightRulesEditor
             {...props}
             target={target}
             initial={props.initial}
-            onSavingChange={(value) => { saving.current = value; setSubmitting(value); }}
+            onSavingChange={(value) => {
+              saving.current = value;
+              setSubmitting(value);
+            }}
           />
         )}
       </div>
@@ -93,7 +118,14 @@ interface EditorProps extends Omit<HighlightRulesDialogProps, "initial"> {
 }
 
 export function HighlightRulesEditor({
-  target: openedTarget, initial, globalRules, loading, readError, onSave, onClose, onSavingChange,
+  target: openedTarget,
+  initial,
+  globalRules,
+  loading,
+  readError,
+  onSave,
+  onClose,
+  onSavingChange,
 }: EditorProps) {
   const [target] = useState(() => ({ ...openedTarget }));
   const [draft, setDraft] = useState(() => copyOverrides(initial));
@@ -104,9 +136,10 @@ export function HighlightRulesEditor({
   const temporary = target.scope === "session" && target.temporary;
   const blocked = !temporary && (loading || readError !== null);
   const disabledGlobals = new Set(draft.disabledGlobalRuleIds);
-  const previewRules = target.scope === "global"
-    ? draft.rules
-    : [...globalRules.filter((rule) => !disabledGlobals.has(rule.id)), ...draft.rules];
+  const previewRules =
+    target.scope === "global"
+      ? draft.rules
+      : [...globalRules.filter((rule) => !disabledGlobals.has(rule.id)), ...draft.rules];
   const result = findRuleMatches(sample, previewRules);
   const ranges = ruleHighlightRanges(sample, result.matches);
   const preview = [];
@@ -121,7 +154,7 @@ export function HighlightRulesEditor({
   const changeRule = (id: string, change: Partial<HighlightRule>) => {
     setDraft((previous) => ({
       ...previous,
-      rules: previous.rules.map((rule) => rule.id === id ? { ...rule, ...change } : rule),
+      rules: previous.rules.map((rule) => (rule.id === id ? { ...rule, ...change } : rule)),
     }));
     setError(null);
   };
@@ -129,7 +162,10 @@ export function HighlightRulesEditor({
     event.preventDefault();
     if (pending.current || blocked) return;
     const validation = validateRulesDraft(draft);
-    if (validation !== null) { setError(validation); return; }
+    if (validation !== null) {
+      setError(validation);
+      return;
+    }
     pending.current = true;
     setSubmitting(true);
     onSavingChange(true);
@@ -162,27 +198,41 @@ export function HighlightRulesEditor({
                     type="checkbox"
                     disabled={!rule.enabled}
                     checked={rule.enabled && !disabledGlobals.has(rule.id)}
-                    onChange={(event) => setDraft((previous) => ({
-                      ...previous,
-                      disabledGlobalRuleIds: event.target.checked
-                        ? previous.disabledGlobalRuleIds.filter((id) => id !== rule.id)
-                        : [...previous.disabledGlobalRuleIds.filter((id) => id !== rule.id), rule.id],
-                    }))}
+                    onChange={(event) =>
+                      setDraft((previous) => ({
+                        ...previous,
+                        disabledGlobalRuleIds: event.target.checked
+                          ? previous.disabledGlobalRuleIds.filter((id) => id !== rule.id)
+                          : [
+                              ...previous.disabledGlobalRuleIds.filter((id) => id !== rule.id),
+                              rule.id,
+                            ],
+                      }))
+                    }
                   />
-                  <span>{rule.text}</span>{!rule.enabled && <small>全局已停用</small>}
+                  <span>{rule.text}</span>
+                  {!rule.enabled && <small>全局已停用</small>}
                 </label>
               ))}
             </div>
           </fieldset>
         )}
         <fieldset className="highlight-rules__group" disabled={submitting}>
-          <legend>{target.scope === "global" ? "全局关键词" : "此应用追加的关键词"} · {draft.rules.length}/64</legend>
+          <legend>
+            {target.scope === "global" ? "全局关键词" : "此应用追加的关键词"} · {draft.rules.length}
+            /64
+          </legend>
           <div className="highlight-rules__list">
-            {draft.rules.length === 0 && <p className="dialog__hint">暂无规则，可添加需要关注的关键词。</p>}
+            {draft.rules.length === 0 && (
+              <p className="dialog__hint">暂无规则，可添加需要关注的关键词。</p>
+            )}
             {draft.rules.map((rule, index) => (
               <div className="highlight-rules__rule" key={rule.id}>
                 <label className="dialog__field highlight-rules__text">
-                  <span className="dialog__label">关键词 {index + 1}<small>{Array.from(rule.text).length}/256</small></span>
+                  <span className="dialog__label">
+                    关键词 {index + 1}
+                    <small>{Array.from(rule.text).length}/256</small>
+                  </span>
                   <textarea
                     className="dialog__input dialog__input--mono"
                     rows={1}
@@ -193,23 +243,50 @@ export function HighlightRulesEditor({
                 </label>
                 <div className="highlight-rules__options">
                   <label className="highlight-rules__check">
-                    <input type="checkbox" checked={rule.enabled} onChange={(event) => changeRule(rule.id, { enabled: event.target.checked })} />启用
+                    <input
+                      type="checkbox"
+                      checked={rule.enabled}
+                      onChange={(event) => changeRule(rule.id, { enabled: event.target.checked })}
+                    />
+                    启用
                   </label>
                   <label className="highlight-rules__check">
-                    <input type="checkbox" checked={rule.caseSensitive} onChange={(event) => changeRule(rule.id, { caseSensitive: event.target.checked })} />区分大小写
+                    <input
+                      type="checkbox"
+                      checked={rule.caseSensitive}
+                      onChange={(event) =>
+                        changeRule(rule.id, { caseSensitive: event.target.checked })
+                      }
+                    />
+                    区分大小写
                   </label>
                   <select
                     className="dialog__input"
                     aria-label={`关键词 ${index + 1} 高亮范围`}
                     value={rule.emphasis}
-                    onChange={(event) => changeRule(rule.id, { emphasis: event.target.value === "line" ? "line" : "match" })}
+                    onChange={(event) =>
+                      changeRule(rule.id, {
+                        emphasis: event.target.value === "line" ? "line" : "match",
+                      })
+                    }
                   >
-                    <option value="match">仅关键词</option><option value="line">整行</option>
+                    <option value="match">仅关键词</option>
+                    <option value="line">整行</option>
                   </select>
-                  <button type="button" className="btn btn--ghost btn--sm" aria-label={`删除关键词 ${index + 1}`} onClick={() => {
-                    setDraft((previous) => ({ ...previous, rules: previous.rules.filter((item) => item.id !== rule.id) }));
-                    setError(null);
-                  }}><Trash2 size={13} /></button>
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--sm"
+                    aria-label={`删除关键词 ${index + 1}`}
+                    onClick={() => {
+                      setDraft((previous) => ({
+                        ...previous,
+                        rules: previous.rules.filter((item) => item.id !== rule.id),
+                      }));
+                      setError(null);
+                    }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
                 </div>
               </div>
             ))}
@@ -219,25 +296,70 @@ export function HighlightRulesEditor({
             className="btn btn--secondary btn--sm"
             aria-label="添加关键词"
             disabled={draft.rules.length >= MAX_HIGHLIGHT_RULES}
-            onClick={() => setDraft((previous) => previous.rules.length >= MAX_HIGHLIGHT_RULES ? previous : ({
-              ...previous,
-              rules: [...previous.rules, { id: `rule-${crypto.randomUUID()}`, text: "", enabled: true, caseSensitive: false, emphasis: "match" }],
-            }))}
-          ><Plus size={13} />添加关键词</button>
+            onClick={() =>
+              setDraft((previous) =>
+                previous.rules.length >= MAX_HIGHLIGHT_RULES
+                  ? previous
+                  : {
+                      ...previous,
+                      rules: [
+                        ...previous.rules,
+                        {
+                          id: `rule-${crypto.randomUUID()}`,
+                          text: "",
+                          enabled: true,
+                          caseSensitive: false,
+                          emphasis: "match",
+                        },
+                      ],
+                    },
+              )
+            }
+          >
+            <Plus size={13} />
+            添加关键词
+          </button>
         </fieldset>
         <section className="highlight-rules__trial" aria-label="实时文本试用">
           <label className="dialog__field">
-            <span className="dialog__label">实时文本试用 <small>仅在此处预览草稿</small></span>
-            <textarea className="dialog__input dialog__input--mono" rows={3} value={sample} onChange={(event) => setSample(event.target.value)} aria-label="试用文本" placeholder="粘贴一段文本，不会发送给进程" />
+            <span className="dialog__label">
+              实时文本试用 <small>仅在此处预览草稿</small>
+            </span>
+            <textarea
+              className="dialog__input dialog__input--mono"
+              rows={3}
+              value={sample}
+              onChange={(event) => setSample(event.target.value)}
+              aria-label="试用文本"
+              placeholder="粘贴一段文本，不会发送给进程"
+            />
           </label>
-          <p className="dialog__hint" role="status">{result.matches.length} 处关键词匹配{result.limited ? "（已达预览上限）" : ""} · 关键词显示不代表故障</p>
-          <pre className="highlight-rules__preview" aria-label="高亮预览">{sample ? preview : "输入文本查看高亮效果"}</pre>
+          <p className="dialog__hint" role="status">
+            {result.matches.length} 处关键词匹配{result.limited ? "（已达预览上限）" : ""} ·
+            关键词显示不代表故障
+          </p>
+          <pre className="highlight-rules__preview" aria-label="高亮预览">
+            {sample ? preview : "输入文本查看高亮效果"}
+          </pre>
         </section>
-        {error && <p className="dialog__error" role="alert">{error}</p>}
+        {error && (
+          <p className="dialog__error" role="alert">
+            {error}
+          </p>
+        )}
       </div>
       <footer className="dialog__foot">
-        <span className="highlight-rules__persistence">{temporary ? "仅本次 · 不写入磁盘" : "保存后应用到终端和日志"}</span>
-        <button type="button" className="btn btn--secondary btn--sm" disabled={submitting} onClick={onClose}>取消</button>
+        <span className="highlight-rules__persistence">
+          {temporary ? "仅本次 · 不写入磁盘" : "保存后应用到终端和日志"}
+        </span>
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          disabled={submitting}
+          onClick={onClose}
+        >
+          取消
+        </button>
         <button type="submit" className="btn btn--primary btn--sm" disabled={submitting || blocked}>
           {submitting ? "正在应用…" : temporary ? "应用到本次会话" : "保存规则"}
         </button>

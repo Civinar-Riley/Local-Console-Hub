@@ -15,7 +15,11 @@ let Xterm: typeof Terminal;
 const terminals: Terminal[] = [];
 const controllers: TerminalRuleMarks[] = [];
 const rule = (text: string, emphasis: HighlightRule["emphasis"] = "match"): HighlightRule => ({
-  id: text, text, enabled: true, caseSensitive: true, emphasis,
+  id: text,
+  text,
+  enabled: true,
+  caseSensitive: true,
+  emphasis,
 });
 
 beforeAll(async () => {
@@ -46,16 +50,25 @@ function controller(term: Terminal, rules = [rule("ERROR")]) {
     if (decoration) allocated.push({ options, decoration });
     return decoration;
   });
-  const marks = new TerminalRuleMarks(term, rules, (value) => { state = value; });
+  const marks = new TerminalRuleMarks(term, rules, (value) => {
+    state = value;
+  });
   controllers.push(marks);
   return {
     marks,
-    get state() { return state; },
+    get state() {
+      return state;
+    },
     allocated,
     get spans() {
-      return allocated.filter(({ decoration }) => !decoration.isDisposed).map(({ options }) => ({
-        row: options.marker.line, column: options.x, width: options.width,
-      })).sort((a, b) => a.row - b.row || (a.column ?? 0) - (b.column ?? 0));
+      return allocated
+        .filter(({ decoration }) => !decoration.isDisposed)
+        .map(({ options }) => ({
+          row: options.marker.line,
+          column: options.x,
+          width: options.width,
+        }))
+        .sort((a, b) => a.row - b.row || (a.column ?? 0) - (b.column ?? 0));
     },
   };
 }
@@ -64,7 +77,15 @@ describe("literal rule coordinates in installed xterm cells", () => {
   it("maps UTF-16, wide glyphs, surrogate pairs, combining cells and ANSI/chunk boundaries", async () => {
     const term = terminal();
     const bytes = new TextEncoder().encode("中𠮷e\u0301错误");
-    await write(term, "\x1b[3", "1m", bytes.slice(0, 2), bytes.slice(2, 5), bytes.slice(5), "\x1b[0m");
+    await write(
+      term,
+      "\x1b[3",
+      "1m",
+      bytes.slice(0, 2),
+      bytes.slice(2, 5),
+      bytes.slice(5),
+      "\x1b[0m",
+    );
     const before = term.buffer.active.getLine(0)!.translateToString(true);
     const rows = readTerminalRuleLines(term.buffer.active, term.cols).lines;
     const line = rows.find((value) => value.text === before)!;
@@ -73,7 +94,9 @@ describe("literal rule coordinates in installed xterm cells", () => {
     expect(terminalRuleCells(term.buffer.active, line, matched.start, matched.end)).toEqual([
       { row: 0, column: 2, width: 5 },
     ]);
-    expect(terminalRuleCells(term.buffer.active, line, 4, 5)).toEqual([{ row: 0, column: 4, width: 1 }]);
+    expect(terminalRuleCells(term.buffer.active, line, 4, 5)).toEqual([
+      { row: 0, column: 4, width: 1 },
+    ]);
     const view = controller(term, [rule("𠮷e\u0301错")]);
     view.marks.refresh();
     expect(view.spans).toEqual([{ row: 0, column: 2, width: 5 }]);
@@ -103,7 +126,10 @@ describe("literal rule coordinates in installed xterm cells", () => {
     const view = controller(term, [rule("ERROR", "line"), rule("RR")]);
     view.marks.refresh();
     expect(view.state.total).toBe(2);
-    expect(view.spans).toEqual([{ row: 0, column: 0, width: 8 }, { row: 1, column: 0, width: 1 }]);
+    expect(view.spans).toEqual([
+      { row: 0, column: 0, width: 8 },
+      { row: 1, column: 0, width: 1 },
+    ]);
     view.marks.move(1);
     expect(view.state.active).toBe(0);
     view.marks.move(1);
@@ -155,12 +181,18 @@ describe("incremental matching and decoration lifecycle", () => {
     const view = controller(term);
     view.marks.refresh();
     const old = view.allocated.slice();
-    expect(view.spans).toEqual([{ row: 0, column: 6, width: 2 }, { row: 1, column: 0, width: 3 }]);
+    expect(view.spans).toEqual([
+      { row: 0, column: 6, width: 2 },
+      { row: 1, column: 0, width: 3 },
+    ]);
     matching.mockClear();
     term.resize(5, 4);
     expect(old.every(({ decoration }) => decoration.isDisposed)).toBe(true);
     view.marks.refresh();
-    expect(view.spans).toEqual([{ row: 1, column: 1, width: 4 }, { row: 2, column: 0, width: 1 }]);
+    expect(view.spans).toEqual([
+      { row: 1, column: 1, width: 4 },
+      { row: 2, column: 0, width: 1 },
+    ]);
     expect(matching).not.toHaveBeenCalled();
   });
 
@@ -234,8 +266,12 @@ describe("incremental matching and decoration lifecycle", () => {
     view.marks.refresh();
     const position = { start: { x: 2, y: 1 }, end: { x: 6, y: 1 } };
     // Headless xterm has no DOM selection service; reject any selection calls.
-    const select = vi.spyOn(term, "select").mockImplementation(() => { throw new Error("selection changed"); });
-    const clear = vi.spyOn(term, "clearSelection").mockImplementation(() => { throw new Error("selection cleared"); });
+    const select = vi.spyOn(term, "select").mockImplementation(() => {
+      throw new Error("selection changed");
+    });
+    const clear = vi.spyOn(term, "clearSelection").mockImplementation(() => {
+      throw new Error("selection cleared");
+    });
     const selection = vi.spyOn(term, "getSelectionPosition").mockReturnValue(position);
     const scroll = vi.spyOn(term, "scrollToLine");
     view.marks.move(-1);
@@ -312,7 +348,9 @@ describe("bounded retained work", () => {
     view.marks.refresh();
     expect(view.state.total).toBe(1);
     expect(view.spans).toHaveLength(TERMINAL_RULE_LIMITS.decorations);
-    expect(term.markers.length).toBeLessThanOrEqual(TERMINAL_RULE_LIMITS.lines + TERMINAL_RULE_LIMITS.decorations + 2);
+    expect(term.markers.length).toBeLessThanOrEqual(
+      TERMINAL_RULE_LIMITS.lines + TERMINAL_RULE_LIMITS.decorations + 2,
+    );
     expect(view.state.limited).toBe(true);
     view.marks.dispose();
     expect(view.allocated.every(({ decoration }) => decoration.isDisposed)).toBe(true);

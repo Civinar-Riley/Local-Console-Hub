@@ -2,7 +2,10 @@ import { createElement, isValidElement, type ReactElement, type ReactNode } from
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createDefaultUiPreferences } from "../../state/highlight-rules";
-import HighlightRulesDialog, { HighlightRulesEditor, type HighlightRulesDialogProps } from "./HighlightRulesDialog";
+import HighlightRulesDialog, {
+  HighlightRulesEditor,
+  type HighlightRulesDialogProps,
+} from "./HighlightRulesDialog";
 import type { HighlightRulesSaveOutcome } from "./preferences";
 
 const hooks = vi.hoisted(() => ({
@@ -19,14 +22,18 @@ vi.mock("react", async (importOriginal) => {
     useState: (initial: unknown) => {
       if (!hooks.enabled) return actual.useState(initial);
       const index = hooks.stateIndex++;
-      if (index >= hooks.states.length) hooks.states[index] = typeof initial === "function" ? initial() : initial;
-      return [hooks.states[index], (next: unknown) => {
-        hooks.states[index] = typeof next === "function" ? next(hooks.states[index]) : next;
-      }];
+      if (index >= hooks.states.length)
+        hooks.states[index] = typeof initial === "function" ? initial() : initial;
+      return [
+        hooks.states[index],
+        (next: unknown) => {
+          hooks.states[index] = typeof next === "function" ? next(hooks.states[index]) : next;
+        },
+      ];
     },
     useRef: (initial: unknown) => {
       if (!hooks.enabled) return actual.useRef(initial);
-      return hooks.refs[hooks.refIndex++] ??= { current: initial };
+      return (hooks.refs[hooks.refIndex++] ??= { current: initial });
     },
   };
 });
@@ -69,7 +76,9 @@ function hasText(text: string) {
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
   return { promise, resolve };
 }
 
@@ -79,7 +88,12 @@ beforeEach(() => {
   hooks.refs = [];
   props = {
     target: { scope: "session", sessionId: "a", name: "应用 A", temporary: false },
-    initial: { disabledGlobalRuleIds: [], rules: [{ id: "local", text: "ready", enabled: true, caseSensitive: false, emphasis: "match" }] },
+    initial: {
+      disabledGlobalRuleIds: [],
+      rules: [
+        { id: "local", text: "ready", enabled: true, caseSensitive: false, emphasis: "match" },
+      ],
+    },
     globalRules: createDefaultUiPreferences().rules,
     loading: false,
     readError: null,
@@ -92,7 +106,12 @@ beforeEach(() => {
 
 describe("highlight rules dialog", () => {
   it("exposes read failure and retry without rendering a default global form as saved data", () => {
-    const outer: HighlightRulesDialogProps = { ...props, target: { scope: "global" }, initial: null, readError: "无法读取文件" };
+    const outer: HighlightRulesDialogProps = {
+      ...props,
+      target: { scope: "global" },
+      initial: null,
+      readError: "无法读取文件",
+    };
     const markup = renderToStaticMarkup(createElement(HighlightRulesDialog, outer));
     expect(markup).toContain("读取失败：无法读取文件");
     expect(markup).toContain("重试读取");
@@ -102,9 +121,12 @@ describe("highlight rules dialog", () => {
   });
 
   it("labels temporary application rules as memory only", () => {
-    const markup = renderToStaticMarkup(createElement(HighlightRulesDialog, {
-      ...props, target: { scope: "session", sessionId: "temp", name: "终端", temporary: true },
-    }));
+    const markup = renderToStaticMarkup(
+      createElement(HighlightRulesDialog, {
+        ...props,
+        target: { scope: "session", sessionId: "temp", name: "终端", temporary: true },
+      }),
+    );
     expect(markup).toContain("仅本次");
     expect(markup).toContain("不写入磁盘");
     expect(markup).toContain("应用到本次会话");
@@ -114,33 +136,61 @@ describe("highlight rules dialog", () => {
     render();
     change("关键词 1", "WAIT");
     change("试用文本", "wait ready WAIT");
-    expect(nodes().filter((node) => node.type === "mark").map((node) => node.props.children)).toEqual(["wait", "WAIT"]);
+    expect(
+      nodes()
+        .filter((node) => node.type === "mark")
+        .map((node) => node.props.children),
+    ).toEqual(["wait", "WAIT"]);
     expect(props.initial.rules[0].text).toBe("ready");
     expect(props.onSave).not.toHaveBeenCalled();
     expect(props.onClose).not.toHaveBeenCalled();
-    const caseOption = nodes().find((node) => node.type === "label" && Array.isArray(node.props.children) && node.props.children.includes("区分大小写"))!;
+    const caseOption = nodes().find(
+      (node) =>
+        node.type === "label" &&
+        Array.isArray(node.props.children) &&
+        node.props.children.includes("区分大小写"),
+    )!;
     const checkbox = nodes(caseOption).find((node) => node.type === "input")!;
     checkbox.props.onChange!({ target: { checked: true, value: "" } });
     render();
-    expect(nodes().filter((node) => node.type === "mark").map((node) => node.props.children)).toEqual(["WAIT"]);
+    expect(
+      nodes()
+        .filter((node) => node.type === "mark")
+        .map((node) => node.props.children),
+    ).toEqual(["WAIT"]);
   });
 
   it("previews whole lines and keeps application-wide global exclusions in the submitted draft", async () => {
     render();
     change("关键词 1 高亮范围", "line");
     change("试用文本", "before ready after\nERROR");
-    const inherited = nodes().find((node) => node.type === "label" && nodes(node).some((child) => child.type === "span" && child.props.children === "ERROR"))!;
-    nodes(inherited).find((node) => node.type === "input")!.props.onChange!({ target: { checked: false, value: "" } });
+    const inherited = nodes().find(
+      (node) =>
+        node.type === "label" &&
+        nodes(node).some((child) => child.type === "span" && child.props.children === "ERROR"),
+    )!;
+    nodes(inherited).find((node) => node.type === "input")!.props.onChange!({
+      target: { checked: false, value: "" },
+    });
     render();
-    expect(nodes().filter((node) => node.type === "mark").map((node) => node.props.children)).toEqual(["before ready after"]);
+    expect(
+      nodes()
+        .filter((node) => node.type === "mark")
+        .map((node) => node.props.children),
+    ).toEqual(["before ready after"]);
     await submit();
     expect(props.onSave).toHaveBeenCalledWith(props.target, {
-      ...props.initial, disabledGlobalRuleIds: ["builtin-error"], rules: [{ ...props.initial.rules[0], emphasis: "line" }],
+      ...props.initial,
+      disabledGlobalRuleIds: ["builtin-error"],
+      rules: [{ ...props.initial.rules[0], emphasis: "line" }],
     });
   });
 
   it("keeps edited fields and the dialog open after a save refusal, then retries the same draft", async () => {
-    props.onSave = vi.fn().mockResolvedValueOnce({ ok: false, message: "磁盘不可写" }).mockResolvedValueOnce({ ok: true, persistence: "disk" });
+    props.onSave = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, message: "磁盘不可写" })
+      .mockResolvedValueOnce({ ok: true, persistence: "disk" });
     render();
     change("关键词 1", "keep me");
     await submit();
@@ -149,13 +199,19 @@ describe("highlight rules dialog", () => {
     expect(props.onClose).not.toHaveBeenCalled();
     await submit();
     expect(props.onClose).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(props.onSave).mock.calls[0][1]).toEqual(vi.mocked(props.onSave).mock.calls[1][1]);
+    expect(vi.mocked(props.onSave).mock.calls[0][1]).toEqual(
+      vi.mocked(props.onSave).mock.calls[1][1],
+    );
   });
 
   it("pins scope and session ID even when parent selection props change", async () => {
     render();
     change("关键词 1", "belongs to A");
-    props = { ...props, target: { scope: "session", sessionId: "b", name: "应用 B", temporary: true }, initial: { rules: [], disabledGlobalRuleIds: [] } };
+    props = {
+      ...props,
+      target: { scope: "session", sessionId: "b", name: "应用 B", temporary: true },
+      initial: { rules: [], disabledGlobalRuleIds: [] },
+    };
     render();
     await submit();
     expect(props.onSave).toHaveBeenCalledWith(
@@ -208,7 +264,10 @@ describe("highlight rules dialog", () => {
   });
 
   it("adds and deletes rules in the draft only and prevents a 65th rule", () => {
-    props.initial = { disabledGlobalRuleIds: [], rules: Array.from({ length: 64 }, (_, i) => ({ ...props.initial.rules[0], id: String(i) })) };
+    props.initial = {
+      disabledGlobalRuleIds: [],
+      rules: Array.from({ length: 64 }, (_, i) => ({ ...props.initial.rules[0], id: String(i) })),
+    };
     render();
     expect(labelled("添加关键词").props.disabled).toBe(true);
     labelled("删除关键词 1").props.onClick!();
