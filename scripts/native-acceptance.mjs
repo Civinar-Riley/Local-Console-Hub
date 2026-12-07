@@ -883,7 +883,11 @@ async function verifyExistingFlows() {
         after.map((row) => [row.sessionId, row.status, row.pid]),
         before.map((row) => [row.sessionId, row.status, row.pid]),
       );
-      assert.match(await page.locator(".status-bar__left").innerText(), /4\/4 运行/);
+      await until(
+        () => page.locator(".status-bar__left").innerText(),
+        (value) => /4\/4 运行/.test(value),
+        "Reloaded frontend did not show the preserved running sessions",
+      );
     });
   } finally {
     if (app) await app.stop();
