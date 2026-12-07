@@ -316,6 +316,12 @@ async function launch(name, config, applicationId) {
     );
     isolated = true;
     acceptanceVerified = true;
+    // The config control appears only after the UI connects. Before that,
+    // the missing sync indicator can mean an unmounted UI or preview rows.
+    await page
+      .locator(".title-bar")
+      .getByRole("button", { name: "配置", exact: true })
+      .waitFor({ state: "visible" });
     await until(
       () => page.locator('[aria-label="会话同步状态"]').count(),
       (count) => count === 0,
