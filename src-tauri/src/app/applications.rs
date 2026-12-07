@@ -30,7 +30,7 @@
 //! default — the same rule the optional fields already follow, so an entry
 //! nobody customised stays as short as the one a user would type.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -74,6 +74,8 @@ pub struct NewApplication {
     pub launch: Option<LaunchConfigDto>,
     /// Optional retry policy for unexpected service exits.
     pub retry: Option<RetryConfigDto>,
+    /// Optional environment overrides for this application. An empty value is still a value.
+    pub env: Option<BTreeMap<String, String>>,
     /// The `logging:` block verbatim, so the form cannot invent a policy the
     /// config layer would not accept.
     pub logging: Option<LoggingConfig>,
@@ -316,6 +318,7 @@ fn raw_config(
         launch: form.launch.as_ref().map(RawLaunchConfig::from),
         retry: form.retry.as_ref().map(RetryConfig::from),
         logging: form.logging.clone(),
+        env: form.env.clone(),
     }
 }
 
@@ -434,6 +437,7 @@ mod tests {
             lifecycle: None,
             launch: None,
             retry: None,
+            env: None,
             logging: None,
         }
     }
@@ -571,7 +575,8 @@ mod tests {
                 "waitSeconds": 45
             },
             "logging": {"source": "command", "command": "python console_tail.py", "cwd": cwd},
-            "retry": {"maxAttempts": 3, "intervalSeconds": 12}
+            "retry": {"maxAttempts": 3, "intervalSeconds": 12},
+            "env": {"PORT": "", "APP_MODE": "preview"}
         })).unwrap();
         let added = add_application(&core, Some(config.path()), application.clone()).unwrap();
         let loaded = load_from_file(config.path()).unwrap();
@@ -580,6 +585,8 @@ mod tests {
         assert_eq!(added.config.launch.as_ref().unwrap().wait_seconds, 45);
         assert_eq!(added.config.retry.unwrap().max_attempts, 3);
         assert_eq!(added.config.retry.unwrap().interval_seconds, 12);
+        assert_eq!(added.config.env.get("PORT").map(String::as_str), Some(""));
+        assert_eq!(added.config.env.get("APP_MODE").map(String::as_str), Some("preview"));
         assert_eq!(
             added.config.logging.mode,
             crate::config::EffectiveLogMode::Off
@@ -591,6 +598,7 @@ mod tests {
         assert!(!saved.contains("maxAttempts"));
         assert!(!saved.contains("intervalSeconds"));
         assert!(saved.contains("pid_file: run/app.pid"));
+        assert!(saved.contains("APP_MODE: preview"));
         assert!(!saved.contains("waitSeconds"));
         assert!(!saved.contains("pidFile"));
 
@@ -627,10 +635,12 @@ mod tests {
             None
         );
         assert_eq!(edited.config.logging.cwd, None);
+        assert_eq!(edited.config.env, added.config.env);
 
         application.launch = None;
         application.logging = None;
         application.retry = None;
+        application.env = None;
         let cleared =
             update_application(&core, Some(config.path()), &added.config.id, application).unwrap();
         let loaded = load_from_file(config.path()).unwrap();
@@ -639,6 +649,7 @@ mod tests {
         assert!(cleared.config.launch.is_none());
         assert!(cleared.config.retry.is_none());
         assert!(cleared.config.logging.command.is_none());
+        assert!(cleared.config.env.is_empty());
         assert!(!config.read().contains("launch:"));
         assert!(!config.read().contains("retry:"));
         assert!(!config.read().contains("logging:"));

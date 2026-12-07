@@ -94,6 +94,8 @@ export interface SessionConfigDto {
   /** Terminal sessions only. */
   shell?: string;
   initialCommand?: string;
+  /** Literal overrides applied only to this application's child processes. */
+  env?: Record<string, string>;
   /**
    * Where this entry is displayed (#66). Always present: "internal" is a fact
    * about the entry, not an absence, so a UI never has to infer it.
@@ -162,6 +164,7 @@ export interface NewApplicationFormDto {
   lifecycle?: LifecycleOwnerValue;
   launch?: LaunchConfigDto;
   retry?: RetryConfigDto;
+  env?: Record<string, string>;
   logging?: {
     /** `auto` is accepted and resolved by the config layer. */
     mode?: "off" | "always" | "on_error" | "manual" | "auto";
@@ -325,6 +328,13 @@ export function isSessionConfigDto(value: unknown): value is SessionConfigDto {
       return false;
     }
   }
+  if (
+    candidate.env !== undefined &&
+    (!isObject(candidate.env) ||
+      Array.isArray(candidate.env) ||
+      !Object.values(candidate.env).every((item) => typeof item === "string"))
+  )
+    return false;
   if (candidate.port !== undefined && typeof candidate.port !== "number") {
     return false;
   }

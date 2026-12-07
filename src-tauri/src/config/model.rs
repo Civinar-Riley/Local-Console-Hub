@@ -6,6 +6,7 @@
 //! [`super::validate`]. Nothing in this module launches a process (T01
 //! out-of-scope).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -351,6 +352,8 @@ pub struct RawSessionConfig {
     pub retry: Option<RetryConfig>,
     /// Logging policy; defaults are derived per session type.
     pub logging: Option<LoggingConfig>,
+    /// Per-session environment overrides; values are literal strings.
+    pub env: Option<BTreeMap<String, String>>,
 }
 
 /// Top-level document shape: `{ sessions: [ ... ] }`.
@@ -417,6 +420,8 @@ pub struct SessionConfig {
     /// Service only; absent means automatic retry is disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryConfig>,
+    /// Per-session environment overrides, applied only to this run and its children.
+    pub env: BTreeMap<String, String>,
     pub logging: EffectiveLogging,
 }
 

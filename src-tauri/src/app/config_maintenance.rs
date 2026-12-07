@@ -70,6 +70,31 @@ pub struct ConfigMaintenanceResult {
     pub preferences_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigRelocationPreview {
+    pub original_config: String,
+    pub index: usize,
+    pub session_id: String,
+    pub name: String,
+    pub cwd: String,
+    pub command: String,
+    pub session_type: String,
+    pub initial_command: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigRelocationForm {
+    pub original_config: String,
+    pub index: usize,
+    pub session_id: String,
+    pub cwd: String,
+    pub command: String,
+    pub initial_command: Option<String>,
+    pub command_confirmed: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigImportFile {
@@ -276,6 +301,73 @@ impl ConfigState {
         Ok(result)
     }
 
+    pub fn preview_relocation(
+        &self,
+        index: usize,
+        session_id: &str,
+    ) -> Result<ConfigRelocationPreview, String> {
+        let _report = self.lock()?;
+        let text = self.read_text()?.ok_or("配置文件不存在，请先恢复配置文件。")?;
+        let raw = relocation_entry(&text, index, session_id)?;
+        Ok(ConfigRelocationPreview {
+            original_config: text,
+            index,
+            session_id: raw.id.trim().to_owned(),
+            name: raw.name.trim().to_owned(),
+            cwd: raw.cwd.clone().unwrap_or_default(),
+            command: if raw.r#type == "terminal" { raw.shell } else { raw.command }
+                .unwrap_or_default(),
+            session_type: raw.r#type,
+            initial_command: raw.initial_command,
+        })
+    }
+
+    pub fn relocate(
+        &self,
+        core: &SessionCore,
+        form: ConfigRelocationForm,
+    ) -> Result<ConfigMaintenanceResult, String> {
+        let mut report = self.lock()?;
+        let current = self.read_text()?.ok_or("配置文件不存在，请重新打开目录修复。")?;
+        if current != form.original_config {
+            return Err("配置文件已改变；请关闭修复窗口，重新预览后再保存。".to_owned());
+        }
+        if !form.command_confirmed {
+            return Err("请先检查并确认启动命令中的路径。".to_owned());
+        }
+        let mut raw = relocation_entry(&current, form.index, &form.session_id)?;
+        raw.cwd = Some(form.cwd.trim().to_owned());
+        if raw.r#type == "terminal" {
+            raw.shell = Some(form.command.trim().to_owned());
+            raw.initial_command = form.initial_command
+                .map(|command| command.trim().to_owned())
+                .filter(|command| !command.is_empty());
+        } else {
+            raw.command = Some(form.command.trim().to_owned());
+        }
+        let validated = config::validate_entry(form.index, &raw)
+            .map_err(|error| error.message)?;
+        let path = self.required_path()?;
+        config::update_saved_session(path, &form.session_id, &raw)
+            .map_err(|error| error.message(path))?;
+        // Only adopt the repaired entry. Unrelated disk edits and live sessions
+        // keep the same reload boundary as before the repair.
+        let changes = core.reload_configurations(
+            vec![validated],
+            &[form.session_id],
+            &[],
+            false,
+        );
+        let latest = self.latest_report(core);
+        *report = latest.clone();
+        Ok(ConfigMaintenanceResult {
+            report: latest,
+            changes,
+            preferences: None,
+            preferences_error: None,
+        })
+    }
+
     pub fn reload(&self, core: &SessionCore) -> Result<ConfigMaintenanceResult, String> {
         let mut report = self.lock()?;
         Ok(self.reload_locked(core, &mut report, true))
@@ -336,16 +428,35 @@ impl ConfigState {
         preferences: &UiPreferencesState,
         include_ui_preferences: bool,
     ) -> Result<String, String> {
+        self.export_content_with_environment_values(
+            preferences,
+            include_ui_preferences,
+            false,
+        )
+    }
+
+    pub fn export_content_with_environment_values(
+        &self,
+        preferences: &UiPreferencesState,
+        include_ui_preferences: bool,
+        include_environment_values: bool,
+    ) -> Result<String, String> {
         let _report = self.lock()?;
-        self.export_content_locked(preferences, include_ui_preferences)
+        self.export_content_locked(
+            preferences,
+            include_ui_preferences,
+            include_environment_values,
+        )
     }
 
     fn export_content_locked(
         &self,
         preferences: &UiPreferencesState,
         include_ui_preferences: bool,
+        include_environment_values: bool,
     ) -> Result<String, String> {
-        let config_yaml = self.read_text()?.unwrap_or_else(|| EMPTY_CONFIG.to_owned());
+        let original = self.read_text()?.unwrap_or_else(|| EMPTY_CONFIG.to_owned());
+        let config_yaml = export_config_yaml(&original, include_environment_values)?;
         if !include_ui_preferences {
             return Ok(config_yaml);
         }
@@ -358,11 +469,27 @@ impl ConfigState {
         .map_err(|error| format!("无法编码配置备份：{error}"))
     }
 
-    /// None is a cancelled save dialog, and does not read or write any file.
+    /// Export the configuration, optionally retaining literal environment
+    /// values. The old method remains the compatibility path and omits them.
     pub fn export_to(
         &self,
         preferences: &UiPreferencesState,
         include_ui_preferences: bool,
+        destination: Option<&Path>,
+    ) -> Result<Option<ConfigExportFile>, String> {
+        self.export_to_with_environment_values(
+            preferences,
+            include_ui_preferences,
+            false,
+            destination,
+        )
+    }
+
+    pub fn export_to_with_environment_values(
+        &self,
+        preferences: &UiPreferencesState,
+        include_ui_preferences: bool,
+        include_environment_values: bool,
         destination: Option<&Path>,
     ) -> Result<Option<ConfigExportFile>, String> {
         let Some(destination) = destination else {
@@ -376,7 +503,11 @@ impl ConfigState {
                 );
             }
         }
-        let contents = self.export_content_locked(preferences, include_ui_preferences)?;
+        let contents = self.export_content_locked(
+            preferences,
+            include_ui_preferences,
+            include_environment_values,
+        )?;
         let original = read_optional(destination)?;
         config::replace_config_text(destination, original, &contents)
             .map_err(|error| error.message(destination))?;
@@ -402,6 +533,63 @@ impl ConfigState {
             .map(SessionEntry::config_dto)
             .collect();
     }
+}
+
+fn relocation_entry(text: &str, index: usize, session_id: &str) -> Result<RawSessionConfig, String> {
+    let document = config::inspect_document(text)?;
+    if index == 0 || document.ambiguous_ids.iter().any(|id| id == session_id) {
+        return Err("配置条目位置或 ID 不唯一，请先修复配置文件。".to_owned());
+    }
+    if !document.loaded.errors.iter().any(|error| {
+        error.index == index
+            && error.session_id.as_deref() == Some(session_id)
+            && error.field.as_deref() == Some("cwd")
+    }) {
+        return Err("此条目已不是工作目录失效的问题，请重新加载配置诊断。".to_owned());
+    }
+    let root: RawConfigFile = serde_yaml::from_str(text)
+        .map_err(|error| format!("无法读取原配置：{error}"))?;
+    let value = root.sessions.as_ref()
+        .and_then(|entries| entries.get(index - 1))
+        .ok_or("配置条目已不存在，请重新加载配置诊断。")?;
+    let raw: RawSessionConfig = serde_yaml::from_value(value.clone())
+        .map_err(|error| format!("此条目无法解析，请先修复配置：{error}"))?;
+    if raw.id.trim() != session_id {
+        return Err("配置条目已改变，请重新加载配置诊断。".to_owned());
+    }
+    let mut without_cwd = raw.clone();
+    without_cwd.cwd = None;
+    config::validate_entry(index, &without_cwd)
+        .map_err(|error| format!("此条目还有其他配置问题，请先修复：{}", error.message))?;
+    Ok(raw)
+}
+
+fn export_config_yaml(text: &str, include_environment_values: bool) -> Result<String, String> {
+    if include_environment_values || text.trim().is_empty() {
+        return Ok(text.to_owned());
+    }
+
+    // Work on the YAML value tree rather than validated session models: an
+    // entry with another invalid field still must not leak its env values.
+    let mut document: Value = serde_yaml::from_str(text)
+        .map_err(|error| format!("无法安全移除导出中的环境变量：{error}"))?;
+    let Some(sessions) = document
+        .get_mut("sessions")
+        .and_then(Value::as_sequence_mut)
+    else {
+        return Ok(text.to_owned());
+    };
+    let mut changed = false;
+    for entry in sessions {
+        if let Some(mapping) = entry.as_mapping_mut() {
+            let env_key = Value::String("env".to_owned());
+            changed |= mapping.remove(&env_key).is_some();
+        }
+    }
+    if !changed {
+        return Ok(text.to_owned());
+    }
+    serde_yaml::to_string(&document).map_err(|error| format!("无法移除导出中的环境变量：{error}"))
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, String> {
@@ -796,6 +984,80 @@ mod tests {
         }
     }
 
+    fn relocation_fixture() -> (Fixture, ConfigRelocationPreview) {
+        let fixture = Fixture::new(Some(&document(&[("other", "Other")])));
+        let missing = fixture.root.join("moved-away").to_string_lossy().replace('\\', "/");
+        let text = format!(
+            "sessions:\n  - id: moved\n    name: Moved\n    type: service\n    command: node old.js\n    cwd: '{missing}'\n\n  # keep this application unchanged\n{}",
+            terminal("other", "Other")
+        );
+        fs::write(&fixture.paths.config_file, text).unwrap();
+        let preview = fixture.state.preview_relocation(1, "moved").unwrap();
+        (fixture, preview)
+    }
+
+    fn relocation_form(fixture: &Fixture, preview: &ConfigRelocationPreview) -> ConfigRelocationForm {
+        ConfigRelocationForm {
+            original_config: preview.original_config.clone(),
+            index: preview.index,
+            session_id: preview.session_id.clone(),
+            cwd: fixture.root.to_string_lossy().into_owned(),
+            command: "node new.js".to_owned(),
+            initial_command: None,
+            command_confirmed: true,
+        }
+    }
+
+    #[test]
+    fn relocation_repairs_invalid_entry_with_same_id_and_keeps_unrelated_text() {
+        let (fixture, preview) = relocation_fixture();
+        let result = fixture.state.relocate(&fixture.core, relocation_form(&fixture, &preview)).unwrap();
+        let repaired = result.report.sessions.iter().find(|session| session.id == "moved").unwrap();
+        assert_eq!(repaired.command.as_deref(), Some("node new.js"));
+        assert_eq!(repaired.cwd.as_deref(), Some(fixture.root.to_string_lossy().as_ref()));
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].session_id, "moved");
+        assert!(result.report.errors.is_empty());
+        assert!(fixture.text().contains(&format!("  # keep this application unchanged\n{}", terminal("other", "Other"))));
+        assert!(fixture.core.entries().iter().any(|entry| entry.config_dto().id == "other"));
+    }
+
+    #[test]
+    fn relocation_rejects_stale_preview_without_reverting_external_edit() {
+        let (fixture, preview) = relocation_fixture();
+        let changed = format!("{}# edited after preview\n", fixture.text());
+        fs::write(&fixture.paths.config_file, &changed).unwrap();
+        let error = fixture.state.relocate(&fixture.core, relocation_form(&fixture, &preview)).unwrap_err();
+        assert!(error.contains("已改变"));
+        assert_eq!(fixture.text(), changed);
+        assert!(!fixture.core.entries().iter().any(|entry| entry.config_dto().id == "moved"));
+    }
+
+    #[test]
+    fn relocation_requires_command_confirmation_and_existing_destination() {
+        let (fixture, preview) = relocation_fixture();
+        let original = fixture.text();
+        let mut form = relocation_form(&fixture, &preview);
+        form.command_confirmed = false;
+        assert!(fixture.state.relocate(&fixture.core, form).unwrap_err().contains("确认"));
+        let mut form = relocation_form(&fixture, &preview);
+        form.cwd = fixture.root.join("still-missing").to_string_lossy().into_owned();
+        assert!(fixture.state.relocate(&fixture.core, form).unwrap_err().contains("does not exist"));
+        assert_eq!(fixture.text(), original);
+    }
+
+    #[test]
+    fn relocation_rejects_duplicate_ids_wrong_position_and_other_invalid_fields() {
+        let (fixture, _) = relocation_fixture();
+        assert!(fixture.state.preview_relocation(2, "moved").is_err());
+        assert!(fixture.state.preview_relocation(0, "moved").is_err());
+        let original = fixture.text();
+        fs::write(&fixture.paths.config_file, original.replace("node old.js", "")).unwrap();
+        assert!(fixture.state.preview_relocation(1, "moved").unwrap_err().contains("其他配置问题"));
+        fs::write(&fixture.paths.config_file, format!("{original}{}", terminal("moved", "Duplicate"))).unwrap();
+        assert!(fixture.state.preview_relocation(1, "moved").unwrap_err().contains("不唯一"));
+    }
+
     fn terminal(id: &str, name: &str) -> String {
         format!("  - id: {id}\n    name: {name}\n    type: terminal\n    shell: powershell\n")
     }
@@ -1077,6 +1339,66 @@ mod tests {
     }
 
     #[test]
+    fn environment_values_are_removed_from_yaml_and_backup_but_can_be_included_explicitly() {
+        let original = "sessions:\n  - id: app\n    name: App\n    type: service\n    command: run\n    env:\n      TOKEN: valid-secret\n  - id: invalid\n    name: Broken\n    type: unknown\n    env: {TOKEN: invalid-secret, BAD_VALUE: 42}\n  - id: bad-env\n    name: Bad env shape\n    type: service\n    command: run\n    env: invalid-secret-value\n";
+        let fixture = Fixture::new(Some(original));
+
+        let yaml = fixture
+            .state
+            .export_content_with_environment_values(&fixture.preferences, false, false)
+            .unwrap();
+        assert!(!yaml.contains("valid-secret"));
+        assert!(!yaml.contains("invalid-secret"));
+        assert!(!yaml.contains("invalid-secret-value"));
+        let yaml_value: Value = serde_yaml::from_str(&yaml).unwrap();
+        for entry in yaml_value["sessions"].as_sequence().unwrap() {
+            assert!(entry.get("env").is_none(), "{entry:?}");
+        }
+        assert!(yaml.contains("type: unknown"), "invalid source entries remain exportable");
+
+        let backup = fixture
+            .state
+            .export_content_with_environment_values(&fixture.preferences, true, false)
+            .unwrap();
+        let backup_value: serde_json::Value = serde_json::from_str(&backup).unwrap();
+        assert!(!backup_value["configYaml"].as_str().unwrap().contains("secret"));
+
+        let yaml_file = fixture.root.join("redacted.yaml");
+        fixture
+            .state
+            .export_to(&fixture.preferences, false, Some(&yaml_file))
+            .unwrap();
+        assert!(!fs::read_to_string(&yaml_file).unwrap().contains("secret"));
+
+        let explicit = fixture
+            .state
+            .export_content_with_environment_values(&fixture.preferences, true, true)
+            .unwrap();
+        let explicit_value: serde_json::Value = serde_json::from_str(&explicit).unwrap();
+        assert_eq!(explicit_value["configYaml"], original);
+        let explicit_file = fixture.root.join("include-env.yaml");
+        fixture
+            .state
+            .export_to_with_environment_values(
+                &fixture.preferences,
+                false,
+                true,
+                Some(&explicit_file),
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(explicit_file).unwrap(), original);
+    }
+
+    #[test]
+    fn import_preview_reports_env_as_a_changed_field() {
+        let current = "sessions:\n  - id: app\n    name: App\n    type: service\n    command: run\n    env: {MODE: old}\n";
+        let incoming = "sessions:\n  - id: app\n    name: App\n    type: service\n    command: run\n    env: {MODE: new}\n";
+        let current_entry = document_entries(current).unwrap().remove(0);
+        let incoming_entry = document_entries(incoming).unwrap().remove(0);
+        assert_eq!(changed_fields(Some(&current_entry), &incoming_entry), vec!["env"]);
+    }
+
+    #[test]
     fn raw_export_and_import_round_trip_comments_auto_and_invalid_entries() {
         let original = format!("# custom format\n{}    logging:\n      mode: auto # keep policy\n  - id: broken\n    type: mystery\n", document(&[("kept", "Keep")]));
         let fixture = Fixture::new(Some(&original));
@@ -1333,6 +1655,7 @@ mod tests {
             schema_version: 1,
             rules: Vec::new(),
             groups: None,
+            scene_run_readiness: None,
             layout: None,
             sessions: BTreeMap::from([
                 ("new".to_owned(), overrides("incoming")),
@@ -1473,6 +1796,7 @@ mod tests {
                         lifecycle: None,
                         launch: None,
                         retry: None,
+            env: None,
                         logging: None,
                     },
                 )

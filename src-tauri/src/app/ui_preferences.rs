@@ -81,6 +81,22 @@ where
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SceneRunReadinessPreference {
+    pub enabled: bool,
+    pub timeout_seconds: u32,
+}
+
+impl Default for SceneRunReadinessPreference {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_seconds: 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UiPreferences {
     pub schema_version: u32,
     pub rules: Vec<HighlightRule>,
@@ -89,6 +105,9 @@ pub struct UiPreferences {
     /// explicitly removes the selected sessions from their local groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<Vec<SceneGroup>>,
+    /// Older preference files and backups omit readiness and keep waiting opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_run_readiness: Option<SceneRunReadinessPreference>,
     /// Older preference files and backups omit layout and keep local layout on import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<WorkspaceLayout>,
@@ -118,6 +137,7 @@ impl Default for UiPreferences {
             rules,
             sessions: BTreeMap::new(),
             groups: None,
+            scene_run_readiness: Some(SceneRunReadinessPreference::default()),
             layout: None,
         }
     }
@@ -332,6 +352,11 @@ pub(crate) fn validate(preferences: &UiPreferences) -> Result<(), String> {
     if let Some(groups) = &preferences.groups {
         validate_groups(groups)?;
     }
+    if let Some(readiness) = &preferences.scene_run_readiness {
+        if !(5..=300).contains(&readiness.timeout_seconds) {
+            return Err("场景启动就绪等待时间必须为 5–300 秒。".to_owned());
+        }
+    }
     if let Some(layout) = &preferences.layout {
         validate_layout(layout)?;
     }
@@ -541,6 +566,7 @@ mod tests {
             rules,
             sessions: BTreeMap::new(),
             groups: None,
+            scene_run_readiness: None,
             layout: None,
         }
     }
@@ -729,6 +755,51 @@ mod tests {
                 .selected_session_id,
             None
         );
+    }
+
+    #[test]
+    fn readiness_uses_camel_case_defaults_and_accepts_timeout_bounds() {
+        let default = UiPreferences::default();
+        assert_eq!(
+            default.scene_run_readiness,
+            Some(SceneRunReadinessPreference::default())
+        );
+        let preferences = UiPreferences {
+            scene_run_readiness: Some(SceneRunReadinessPreference {
+                enabled: true,
+                timeout_seconds: 300,
+            }),
+            ..default
+        };
+        let value = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(
+            value["sceneRunReadiness"],
+            serde_json::json!({ "enabled": true, "timeoutSeconds": 300 })
+        );
+        assert_eq!(
+            serde_json::from_value::<UiPreferences>(value).unwrap(),
+            preferences
+        );
+        for timeout_seconds in [5, 300] {
+            let valid = UiPreferences {
+                scene_run_readiness: Some(SceneRunReadinessPreference {
+                    enabled: false,
+                    timeout_seconds,
+                }),
+                ..UiPreferences::default()
+            };
+            validate(&valid).unwrap();
+        }
+        for timeout_seconds in [4, 301] {
+            let invalid = UiPreferences {
+                scene_run_readiness: Some(SceneRunReadinessPreference {
+                    enabled: true,
+                    timeout_seconds,
+                }),
+                ..UiPreferences::default()
+            };
+            assert!(validate(&invalid).is_err());
+        }
     }
 
     #[test]

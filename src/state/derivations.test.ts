@@ -27,6 +27,7 @@ import {
   logModeToken,
   logSourceLabel,
   loggingHeadline,
+  matchesSidebarStatusFilter,
   metadataPairs,
   acceptsTerminalInput,
   ptyChromeLabel,
@@ -479,6 +480,44 @@ describe("healthReading", () => {
     expect(healthReading(runtime({ health: null }))).toBeUndefined();
     expect(healthReading(runtime(WIRE_STOPPED))).toBeUndefined();
     expect(healthReading(runtime({ health: undefined }))).toBeUndefined();
+  });
+});
+
+describe("sidebar status filters", () => {
+  it("keeps lifecycle and health filters intersectable", () => {
+    const failed = fixture({
+      runtime: runtime({
+        health: { processAlive: true, portOpen: false, http: { ok: false, status: 503 } },
+      }),
+    });
+
+    expect(matchesSidebarStatusFilter(failed, "running")).toBe(true);
+    expect(matchesSidebarStatusFilter(failed, "check-failed")).toBe(true);
+    expect(matchesSidebarStatusFilter(failed, "waiting-check")).toBe(false);
+  });
+
+  it("distinguishes an unchecked service from a failed health reading", () => {
+    const waiting = fixture({ runtime: runtime({ health: null }) });
+    const failed = fixture({
+      runtime: runtime({ health: { processAlive: true, portOpen: false } }),
+    });
+
+    expect(matchesSidebarStatusFilter(waiting, "waiting-check")).toBe(true);
+    expect(matchesSidebarStatusFilter(waiting, "check-failed")).toBe(false);
+    expect(matchesSidebarStatusFilter(failed, "waiting-check")).toBe(false);
+    expect(matchesSidebarStatusFilter(failed, "check-failed")).toBe(true);
+  });
+
+  it("keeps unconfirmed service discovery separate from health failure", () => {
+    const unconfirmed = fixture({
+      runtime: runtime({
+        launch: launchRuntime({ serviceState: "unconfirmed" }),
+        health: { processAlive: true, portOpen: true },
+      }),
+    });
+
+    expect(matchesSidebarStatusFilter(unconfirmed, "unconfirmed")).toBe(true);
+    expect(matchesSidebarStatusFilter(unconfirmed, "check-failed")).toBe(false);
   });
 });
 

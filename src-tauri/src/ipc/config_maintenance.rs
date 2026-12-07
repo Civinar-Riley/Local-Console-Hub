@@ -5,6 +5,7 @@ use tauri::State;
 
 use crate::app::config_maintenance::{
     ConfigExportFile, ConfigImportFile, ConfigImportPreview, ConfigMaintenanceResult, ConfigState,
+    ConfigRelocationForm, ConfigRelocationPreview,
 };
 use crate::app::ui_preferences::UiPreferencesState;
 use crate::session::core::SessionCore;
@@ -39,7 +40,9 @@ pub async fn read_config_import(
 pub async fn export_config(
     window: tauri::WebviewWindow,
     include_ui_preferences: bool,
+    include_environment_values: Option<bool>,
 ) -> Result<Option<ConfigExportFile>, String> {
+    let include_environment_values = include_environment_values.unwrap_or(false);
     #[cfg(windows)]
     {
         use tauri::Manager;
@@ -60,9 +63,10 @@ pub async fn export_config(
         let path = file.path().to_path_buf();
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
-            app.state::<ConfigState>().export_to(
+            app.state::<ConfigState>().export_to_with_environment_values(
                 &app.state::<UiPreferencesState>(),
                 include_ui_preferences,
+                include_environment_values,
                 Some(&path),
             )
         })
@@ -71,7 +75,7 @@ pub async fn export_config(
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, include_ui_preferences);
+        let _ = (window, include_ui_preferences, include_environment_values);
         Err("当前平台不支持原生文件选择。".to_owned())
     }
 }
@@ -118,6 +122,24 @@ pub fn apply_config_import(
         &selected_indices,
         include_ui_preferences,
     )
+}
+
+#[tauri::command(async)]
+pub fn preview_config_relocation(
+    config: State<'_, ConfigState>,
+    index: usize,
+    session_id: String,
+) -> Result<ConfigRelocationPreview, String> {
+    config.preview_relocation(index, &session_id)
+}
+
+#[tauri::command(async)]
+pub fn relocate_config_entry(
+    config: State<'_, ConfigState>,
+    core: State<'_, SessionCore>,
+    form: ConfigRelocationForm,
+) -> Result<ConfigMaintenanceResult, String> {
+    config.relocate(&core, form)
 }
 
 #[tauri::command(async)]

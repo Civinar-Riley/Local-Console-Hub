@@ -463,7 +463,7 @@ fn interior_comments(block: &str, significant_end: usize) -> Vec<String> {
 /// A key outside this list is either hand-written documentation or a field a
 /// newer build understands; neither is something this build may delete, so
 /// [`merge_known_fields`] leaves it alone.
-const ENTRY_FIELDS: [&str; 16] = [
+const ENTRY_FIELDS: [&str; 17] = [
     "id",
     "name",
     "type",
@@ -480,6 +480,7 @@ const ENTRY_FIELDS: [&str; 16] = [
     "launch",
     "retry",
     "logging",
+    "env",
 ];
 
 /// `old` with every field this build owns replaced by `entry`'s value.
@@ -680,6 +681,15 @@ fn entry_mapping(entry: &RawSessionConfig) -> Value {
         }
         if !block.is_empty() {
             put("logging", Value::Mapping(block));
+        }
+    }
+    if let Some(env) = &entry.env {
+        if !env.is_empty() {
+            let values = env
+                .iter()
+                .map(|(key, value)| (Value::String(key.clone()), Value::String(value.clone())))
+                .collect();
+            put("env", Value::Mapping(values));
         }
     }
     Value::Mapping(map)
@@ -970,6 +980,7 @@ mod tests {
             lifecycle: None,
             launch: None,
             retry: None,
+            env: None,
             logging: Some(LoggingConfig {
                 mode: Some(LogMode::OnError),
                 source: Some(LogSource::Captured),
@@ -1635,6 +1646,7 @@ mod update_tests {
             lifecycle: None,
             launch: None,
             retry: None,
+            env: None,
             logging: None,
         }
     }

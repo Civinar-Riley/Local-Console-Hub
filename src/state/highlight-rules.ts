@@ -18,9 +18,14 @@ export function createDefaultUiPreferences(): UiPreferences {
   return {
     schemaVersion: 1,
     rules: defaults.map(([id, text]) => ({
-      id, text, enabled: true, caseSensitive: false, emphasis: "match",
+      id,
+      text,
+      enabled: true,
+      caseSensitive: false,
+      emphasis: "match",
     })),
     sessions: {},
+    sceneRunReadiness: { enabled: false, timeoutSeconds: 120 },
   };
 }
 
@@ -56,11 +61,13 @@ export function findRuleMatches(
   maxMatches = RULE_MATCH_LIMIT,
 ): RuleMatchResult {
   if (!text || maxMatches < 1) return { matches: [], limited: false };
-  const cursors = rules.filter((rule) => rule.enabled && rule.text.length > 0).map((rule) => {
-    const escaped = rule.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pattern = new RegExp(escaped, rule.caseSensitive ? "gu" : "giu");
-    return { rule, pattern, next: pattern.exec(text) };
-  });
+  const cursors = rules
+    .filter((rule) => rule.enabled && rule.text.length > 0)
+    .map((rule) => {
+      const escaped = rule.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const pattern = new RegExp(escaped, rule.caseSensitive ? "gu" : "giu");
+      return { rule, pattern, next: pattern.exec(text) };
+    });
   const matches: RuleMatch[] = [];
   while (matches.length <= maxMatches) {
     let earliest: (typeof cursors)[number] | undefined;
@@ -87,13 +94,18 @@ export interface RuleHighlightRange {
 }
 
 /** A line rule changes only its display range; its navigation hit stays literal. */
-export function ruleHighlightRanges(text: string, matches: readonly RuleMatch[]): RuleHighlightRange[] {
-  const ranges = matches.map((match) => {
-    if (match.emphasis === "match") return { start: match.start, end: match.end };
-    const start = match.start === 0 ? 0 : text.lastIndexOf("\n", match.start - 1) + 1;
-    const nextLine = text.indexOf("\n", Math.max(match.start, match.end - 1));
-    return { start, end: nextLine < 0 ? text.length : Math.max(nextLine, match.end) };
-  }).sort((left, right) => left.start - right.start || left.end - right.end);
+export function ruleHighlightRanges(
+  text: string,
+  matches: readonly RuleMatch[],
+): RuleHighlightRange[] {
+  const ranges = matches
+    .map((match) => {
+      if (match.emphasis === "match") return { start: match.start, end: match.end };
+      const start = match.start === 0 ? 0 : text.lastIndexOf("\n", match.start - 1) + 1;
+      const nextLine = text.indexOf("\n", Math.max(match.start, match.end - 1));
+      return { start, end: nextLine < 0 ? text.length : Math.max(nextLine, match.end) };
+    })
+    .sort((left, right) => left.start - right.start || left.end - right.end);
   const merged: RuleHighlightRange[] = [];
   for (const range of ranges) {
     const previous = merged[merged.length - 1];

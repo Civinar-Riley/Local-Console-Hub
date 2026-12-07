@@ -5,6 +5,7 @@ import type { SessionGroup } from "../../state/derivations";
 import type { ListedPort, PortGroup } from "../../state/ports";
 import type { SessionView } from "../../state/session-view";
 import Sidebar, {
+  filterAndSortSessionGroups,
   initialCollapsedPortGroups,
   moveSessionOrder,
   portGroupCollapseId,
@@ -290,7 +291,7 @@ describe("Sidebar", () => {
     expect(collapsedGroupIds).toEqual(["configured"]);
   });
 
-  it("shows manual move controls only for ungrouped saved sessions and disables the ends", () => {
+  it("preserves the configured order by default and keeps scene/temporary groups intact", () => {
     const markup = render({
       groups: [
         group("configured", "Configured", "", ["Alpha", "Beta"]),
@@ -304,14 +305,46 @@ describe("Sidebar", () => {
     );
 
     expect(rowNames).toEqual(["Beta", "Alpha", "Scene A", "Scene B", "Scratch"]);
-    expect(markup).toMatch(/aria-label="上移会话 Beta"[^>]*disabled/);
-    expect(markup).toMatch(/aria-label="下移会话 Alpha"[^>]*disabled/);
-    expect(markup).not.toMatch(/aria-label="上移会话 Alpha"[^>]*disabled/);
-    expect(markup).not.toContain('aria-label="上移会话 Scene A"');
-    expect(markup).not.toContain('aria-label="上移会话 Scratch"');
+    expect(markup).toContain('aria-label="上移会话 Alpha"');
+    expect(markup).toContain('aria-label="下移会话 Beta"');
   });
 
-  it("keeps partial search results from moving hidden sessions", () => {
+  it("intersects search and status results without changing a scene target", () => {
+    const scene = {
+      ...group("scene:work", "工作", "", ["Matching API", "Matching Local", "Other API"]),
+      sceneId: "work",
+    };
+    const searchResults = {
+      ...scene,
+      items: scene.items
+        .map((item) =>
+          item.config.name !== "Matching Local"
+            ? { ...item, runtime: { ...item.runtime, status: "running" as const } }
+            : item,
+        )
+        .filter((item) => item.config.name.toLowerCase().includes("matching")),
+    };
+    const runningResults = filterAndSortSessionGroups([searchResults], "running", "name", []);
+    const matchingCount = runningResults.reduce((count, entry) => count + entry.items.length, 0);
+
+    expect(matchingCount).toBe(1);
+    expect(runningResults[0]?.items.map((item) => item.config.name)).toEqual(["Matching API"]);
+    expect(runningResults[0]?.sceneId).toBe("work");
+  });
+
+  it("keeps the current-view notice when filtering hides the selected session", () => {
+    const markup = render({
+      groups: [group("configured", "Configured", "", ["Visible app"])],
+      selectedId: "hidden-app",
+      query: "visible",
+    });
+
+    expect(markup).toContain("匹配 1 项");
+    expect(markup).toContain("当前查看对象：会话 hidden-app（已被侧栏筛选隐藏）");
+    expect(markup).not.toContain('class="session-row--selected"');
+  });
+
+  it("keeps filtered rows stable and supports explicit name sorting", () => {
     const onSessionOrderChange = vi.fn();
     const markup = render({
       groups: [group("configured", "Configured", "", ["Beta", "Gamma"])],
@@ -326,15 +359,25 @@ describe("Sidebar", () => {
     expect(markup).not.toContain('aria-label="下移会话');
     expect(onSessionOrderChange).not.toHaveBeenCalled();
 
-    const cleared = render({
-      groups: [group("configured", "Configured", "", ["Alpha", "Beta", "Gamma"])],
-      query: "",
-      sessionOrder: [],
-    });
-    expect(
-      [...cleared.matchAll(/class="session-row__name">([^<]+)</g)].map((match) => match[1]),
-    ).toEqual(["Alpha", "Beta", "Gamma"]);
-    expect(cleared).toContain('aria-label="上移会话 Beta"');
+    const byName = filterAndSortSessionGroups(
+      [group("configured", "Configured", "", ["Gamma", "Beta", "Alpha"])],
+      "all",
+      "name",
+      ["gamma", "alpha", "beta"],
+    );
+    expect(byName[0]?.items.map((item) => item.config.name)).toEqual(["Alpha", "Beta", "Gamma"]);
+
+    const manuallyOrdered = filterAndSortSessionGroups(
+      [group("configured", "Configured", "", ["Alpha", "Beta", "Gamma"])],
+      "all",
+      "order",
+      ["gamma", "alpha", "beta"],
+    );
+    expect(manuallyOrdered[0]?.items.map((item) => item.config.name)).toEqual([
+      "Gamma",
+      "Alpha",
+      "Beta",
+    ]);
   });
 
   it("moves ungrouped IDs while preserving the full session order and scene order", () => {

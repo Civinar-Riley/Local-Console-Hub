@@ -228,6 +228,7 @@ impl LogViewerState {
             ManagedProcess::spawn(
                 ProcessSpec::new(program, cwd)
                     .with_args(args)
+                    .with_env(config.env.clone())
                     .with_output(OutputMode::Capture),
             )
             .map_err(|error| format!("日志查看器启动失败：{error}"))
@@ -579,6 +580,7 @@ mod tests {
             lifecycle: LifecycleOwner::Managed,
             launch: None,
             retry: None,
+            env: std::collections::BTreeMap::new(),
             logging: logging(),
         }
     }

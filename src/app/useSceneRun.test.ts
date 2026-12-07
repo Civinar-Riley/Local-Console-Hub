@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FIXTURE_SESSIONS } from "../state/fixtures";
 import type { SessionView } from "../state/session-view";
 import type { SceneAction, SceneItemOutcome } from "../types/scene-run";
@@ -31,8 +31,183 @@ function host() {
 async function flush() {
   for (let i = 0; i < 8; i++) await Promise.resolve();
 }
+afterEach(() => vi.useRealTimers());
 
 describe("scene command sequence", () => {
+  it("checks an already-running dependency before starting later members", async () => {
+    vi.useFakeTimers();
+    const ipc = host();
+    ipc.execute.mockResolvedValueOnce({
+      status: "skipped",
+      alreadyRunning: true,
+      message: "already active",
+    });
+    const checkReadiness = vi
+      .fn()
+      .mockReturnValueOnce({ status: "waiting" })
+      .mockReturnValue({ status: "ready" });
+    const controller = createSceneRunController({ ...ipc, checkReadiness });
+    const running = controller.start(target, "start", { waitForReady: true, timeoutSeconds: 5 });
+    await flush();
+    expect(ipc.execute).toHaveBeenCalledExactlyOnceWith("a", "start");
+    expect(controller.getSnapshot()?.items[0].status).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(500);
+    expect((await running)?.items.map((item) => item.status)).toEqual([
+      "success",
+      "success",
+      "success",
+    ]);
+  });
+
+  it("does not wait on a skipped busy member or infer readiness eligibility from its message", async () => {
+    const ipc = host();
+    ipc.execute.mockResolvedValueOnce({ status: "skipped", message: "已运行或正在启动" });
+    const checkReadiness = vi.fn(() => ({ status: "ready" as const }));
+    const result = await createSceneRunController({ ...ipc, checkReadiness }).start(
+      target,
+      "start",
+      { waitForReady: true },
+    );
+    expect(result?.items.map((item) => item.status)).toEqual(["skipped", "success", "success"]);
+    expect(checkReadiness.mock.calls).toEqual([
+      ["b", undefined],
+      ["c", undefined],
+    ]);
+  });
+
+  it("passes the submitted run identity to the cached readiness check", async () => {
+    const ipc = host();
+    ipc.execute.mockResolvedValueOnce({ status: "success", runId: "new-run" });
+    const checkReadiness = vi.fn(() => ({ status: "ready" as const }));
+    await createSceneRunController({ ...ipc, checkReadiness }).start(target, "start", {
+      waitForReady: true,
+    });
+    expect(checkReadiness).toHaveBeenNthCalledWith(1, "a", "new-run");
+  });
+  it("waits for readiness before starting the next member", async () => {
+    vi.useFakeTimers();
+    const ipc = host();
+    const checkReadiness = vi
+      .fn()
+      .mockReturnValueOnce({ status: "waiting", message: "等待 HTTP 检查" })
+      .mockReturnValue({ status: "ready" });
+    const controller = createSceneRunController({ ...ipc, checkReadiness });
+    const running = controller.start(target, "start", { waitForReady: true, timeoutSeconds: 5 });
+    await flush();
+
+    expect(ipc.execute).toHaveBeenCalledExactlyOnceWith("a", "start");
+    expect(controller.getSnapshot()?.items.map((item) => item.status)).toEqual([
+      "waiting",
+      "pending",
+      "pending",
+    ]);
+    expect(controller.getSnapshot()?.items[0]?.message).toContain("等待 HTTP 检查");
+
+    await vi.advanceTimersByTimeAsync(500);
+    const result = await running;
+    expect(result?.items.map((item) => item.status)).toEqual(["success", "success", "success"]);
+    expect(ipc.execute.mock.calls).toEqual([
+      ["a", "start"],
+      ["b", "start"],
+      ["c", "start"],
+    ]);
+  });
+
+  it("cancels the active readiness timer and later starts without cancelling the submitted command", async () => {
+    vi.useFakeTimers();
+    const ipc = host();
+    const checkReadiness = vi.fn(() => ({ status: "waiting" as const, message: "未就绪" }));
+    const controller = createSceneRunController({ ...ipc, checkReadiness });
+    const running = controller.start(target, "start", { waitForReady: true, timeoutSeconds: 5 });
+    await flush();
+    expect(controller.getSnapshot()?.items[0]?.status).toBe("waiting");
+
+    controller.cancel();
+    const result = await running;
+    expect(result?.items.map((item) => item.status)).toEqual([
+      "cancelled",
+      "cancelled",
+      "cancelled",
+    ]);
+    expect(ipc.execute).toHaveBeenCalledExactlyOnceWith("a", "start");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("blocks later starts on missing health checks, failed readiness, and timeout", async () => {
+    vi.useFakeTimers();
+    const ipc = host();
+    const noCheck = await createSceneRunController(ipc).start(target, "start", {
+      waitForReady: true,
+      timeoutSeconds: 5,
+    });
+    expect(noCheck?.items.map((item) => item.status)).toEqual(["failed", "cancelled", "cancelled"]);
+    expect(ipc.execute).toHaveBeenCalledExactlyOnceWith("a", "start");
+
+    const checkReadiness = vi.fn(() => ({ status: "failed" as const, message: "进程已退出" }));
+    const failedController = createSceneRunController({ ...host(), checkReadiness });
+    const failed = await failedController.start(target, "start", {
+      waitForReady: true,
+      timeoutSeconds: 5,
+    });
+    expect(failed?.items.map((item) => item.status)).toEqual(["failed", "cancelled", "cancelled"]);
+
+    const timeoutHost = host();
+    const waitingController = createSceneRunController({
+      ...timeoutHost,
+      checkReadiness: () => ({ status: "waiting", message: "等待健康检查" }),
+    });
+    const waiting = waitingController.start(target, "start", {
+      waitForReady: true,
+      timeoutSeconds: 5,
+    });
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const timedOut = await waiting;
+    expect(timedOut?.items.map((item) => item.status)).toEqual([
+      "failed",
+      "cancelled",
+      "cancelled",
+    ]);
+    expect(timedOut?.items[0]?.message).toContain("等待就绪超时（5 秒）");
+    expect(timeoutHost.execute).toHaveBeenCalledExactlyOnceWith("a", "start");
+  });
+
+  it("cancels later starts after a failed submitted start when readiness waiting is enabled", async () => {
+    const ipc = host();
+    ipc.execute.mockResolvedValueOnce({ status: "failed", message: "启动命令失败" });
+    const checkReadiness = vi.fn(() => ({ status: "ready" as const }));
+    const result = await createSceneRunController({ ...ipc, checkReadiness }).start(
+      target,
+      "start",
+      { waitForReady: true, timeoutSeconds: 5 },
+    );
+
+    expect(result?.items.map((item) => [item.status, item.message])).toEqual([
+      ["failed", "启动命令失败"],
+      ["cancelled", "因「应用 a」启动失败，已取消后续启动"],
+      ["cancelled", "因「应用 a」启动失败，已取消后续启动"],
+    ]);
+    expect(ipc.execute).toHaveBeenCalledExactlyOnceWith("a", "start");
+    expect(checkReadiness).not.toHaveBeenCalled();
+  });
+
+  it("does not gate ordinary failures when readiness waiting is disabled", async () => {
+    const ipc = host();
+    ipc.execute.mockResolvedValueOnce({ status: "failed", message: "启动被拒绝" });
+    const checkReadiness = vi.fn(() => ({ status: "unavailable" as const, message: "无检查" }));
+    const result = await createSceneRunController({ ...ipc, checkReadiness }).start(
+      target,
+      "start",
+    );
+    expect(result?.items.map((item) => [item.status, item.message])).toEqual([
+      ["failed", "启动被拒绝"],
+      ["success", undefined],
+      ["success", undefined],
+    ]);
+    expect(checkReadiness).not.toHaveBeenCalled();
+    expect(ipc.execute).toHaveBeenCalledTimes(3);
+  });
+
   it("awaits the current confirmation and command before opening the next item", async () => {
     const ipc = host();
     const confirmation = deferred<SceneItemOutcome>();

@@ -16,6 +16,7 @@ export interface TitleBarProps {
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onOpenUpdates: () => void;
+  onOpenCommandPalette?: () => void;
   onOpenHighlightRules?: () => void;
   onOpenConfig?: () => void;
   onOpenRestoreLaunch?: () => void;
@@ -48,6 +49,7 @@ export default function TitleBar({
   drawerOpen,
   onToggleDrawer,
   onOpenUpdates,
+  onOpenCommandPalette,
   onOpenHighlightRules,
   onOpenConfig,
   onOpenRestoreLaunch,
@@ -81,17 +83,24 @@ export default function TitleBar({
       >
         <RefreshCw size={15} />
       </button>
+      <button
+        type="button"
+        className="title-bar__menu title-bar__palette"
+        aria-label="命令面板"
+        title="命令面板（Ctrl+K；终端输入时使用 Ctrl+Shift+K）"
+        onClick={onOpenCommandPalette}
+      >
+        <span aria-hidden="true">⌘K</span>
+      </button>
       {onOpenHighlightRules && (
-        <button
-          type="button"
-          className="btn btn--ghost btn--sm"
-          onClick={onOpenHighlightRules}
-        >
+        <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenHighlightRules}>
           高亮规则
         </button>
       )}
       {onOpenConfig && (
-        <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenConfig}>配置</button>
+        <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenConfig}>
+          配置
+        </button>
       )}
       {onOpenRestoreLaunch && (
         <button type="button" className="btn btn--ghost btn--sm" onClick={onOpenRestoreLaunch}>

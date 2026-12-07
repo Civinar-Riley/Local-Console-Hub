@@ -12,6 +12,7 @@ import {
 } from "../../state/derivations";
 import type { SessionView } from "../../state/session-view";
 import { isPresent } from "../../types/runtime";
+import DiagnosticSummary from "../diagnostic-summary/DiagnosticSummary";
 import "./DetailsPanel.css";
 
 export interface DetailsPanelProps {
@@ -22,6 +23,8 @@ export interface DetailsPanelProps {
   sessions: readonly SessionView[];
   onSaveTerminal: () => void;
   closing: boolean;
+  onNotice?: (message: string) => void;
+  appVersion?: string | null;
 }
 
 /**
@@ -41,6 +44,8 @@ export default function DetailsPanel({
   sessions,
   onSaveTerminal,
   closing,
+  onNotice,
+  appVersion,
 }: DetailsPanelProps) {
   const { config, runtime } = session;
   const deps = dependenciesOf(session, sessions);
@@ -123,6 +128,7 @@ export default function DetailsPanel({
           </div>
         ))}
       </dl>
+      <DiagnosticSummary session={session} appVersion={appVersion} onNotice={onNotice} />
       {config.temporary && (
         <button
           type="button"

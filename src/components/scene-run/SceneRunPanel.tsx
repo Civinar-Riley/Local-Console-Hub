@@ -10,6 +10,7 @@ export interface SceneRunPanelProps {
 const LABELS: Record<SceneItemStatus, string> = {
   pending: "等待中",
   running: "处理中",
+  waiting: "等待就绪",
   success: "成功",
   skipped: "已跳过",
   failed: "失败",
@@ -19,7 +20,7 @@ const LABELS: Record<SceneItemStatus, string> = {
 /** Command results live below the workspace; confirmations keep their own focus. */
 export default function SceneRunPanel({ run, onCancel, onClose }: SceneRunPanelProps) {
   const completed = run.items.filter(
-    (item) => item.status !== "pending" && item.status !== "running",
+    (item) => item.status !== "pending" && item.status !== "running" && item.status !== "waiting",
   ).length;
   const failed = run.items.filter((item) => item.status === "failed").length;
   const summary = run.running
@@ -58,7 +59,9 @@ export default function SceneRunPanel({ run, onCancel, onClose }: SceneRunPanelP
       </p>
       {run.running && (
         <p className="scene-run__hint">
-          普通失败会继续下一项；取消确认会结束后续。已提交的命令会等待实际结果。
+          {run.waitForReady
+            ? "启动成功后正在等待就绪；未检查、检查失败或超时会取消后续启动。"
+            : "普通失败会继续下一项；取消确认会结束后续。已提交的命令会等待实际结果。"}
         </p>
       )}
       {run.items.length === 0 ? (

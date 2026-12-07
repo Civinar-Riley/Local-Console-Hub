@@ -14,6 +14,7 @@ use super::model::{
     LaunchConfig, LifecycleOwner, LogMode, LogSource, LoggingConfig, RawLaunchConfig,
     RawSessionConfig, RetryConfig, SessionConfig, SessionType,
 };
+use std::collections::BTreeMap;
 use super::paths::is_filesystem_safe_component;
 
 /// A single per-session configuration problem.
@@ -131,6 +132,7 @@ pub fn validate_entry(
     let retry = validate_retry(index, id, session_type, lifecycle, raw.retry)?;
     let launch = resolve_launch(index, id, raw.launch.as_ref())?;
     let logging = resolve_logging(index, id, session_type, display, raw.logging.as_ref())?;
+    let env = validate_environment(index, id, raw.env.as_ref())?;
 
     match session_type {
         SessionType::Service => Ok(SessionConfig {
@@ -153,6 +155,7 @@ pub fn validate_entry(
             lifecycle,
             launch,
             retry,
+            env: env.clone(),
             logging,
         }),
         // A terminal is hosted by the Hub's own console, so it has no display
@@ -174,9 +177,50 @@ pub fn validate_entry(
             lifecycle: LifecycleOwner::Managed,
             launch: None,
             retry: None,
+            env,
             logging,
         }),
     }
+}
+
+/// Validate literal environment overrides shared by services and terminals.
+fn validate_environment(
+    index: usize,
+    id: &str,
+    values: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, SessionConfigError> {
+    let mut folded_keys = std::collections::BTreeSet::new();
+    for (key, value) in values.into_iter().flatten() {
+        let mut characters = key.bytes();
+        let valid_start = characters
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_');
+        if !valid_start || !characters.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+            return Err(SessionConfigError::field(
+                index,
+                id,
+                &format!("env.{key}"),
+                "environment variable names must use ASCII letters, digits or underscores and cannot start with a digit",
+            ));
+        }
+        if !folded_keys.insert(key.to_ascii_uppercase()) {
+            return Err(SessionConfigError::field(
+                index,
+                id,
+                &format!("env.{key}"),
+                "environment variable names cannot differ only by letter case",
+            ));
+        }
+        if value.contains('\0') {
+            return Err(SessionConfigError::field(
+                index,
+                id,
+                &format!("env.{key}"),
+                "environment variable values cannot contain NUL",
+            ));
+        }
+    }
+    Ok(values.cloned().unwrap_or_default())
 }
 
 /// Validate the bounded retry policy without enabling retries by default.

@@ -7,6 +7,7 @@
 //! backend and UI share one set of words.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use super::model::{
     default_launch_wait_seconds, EffectiveLogging, LaunchBehavior, LaunchConfig, RawLaunchConfig,
@@ -192,6 +193,8 @@ pub struct SessionConfigDto {
     pub launch: Option<LaunchConfigDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryConfigDto>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     pub logging: EffectiveLoggingDto,
     /// Whether this session lives only in memory (#62): created from the
     /// window rather than loaded from the config file, removable once it has
@@ -278,6 +281,7 @@ impl From<&SessionConfig> for SessionConfigDto {
             lifecycle: config.lifecycle.as_str().to_owned(),
             launch: config.launch.as_ref().map(LaunchConfigDto::from),
             retry: config.retry.as_ref().map(RetryConfigDto::from),
+            env: config.env.clone(),
             logging: EffectiveLoggingDto::from(&config.logging),
             // Provenance is the registry's to state, not the configuration's:
             // a config loaded from the file is never a temporary session, and
@@ -322,6 +326,7 @@ mod tests {
             lifecycle: LifecycleOwner::Managed,
             launch: None,
             retry: None,
+            env: BTreeMap::new(),
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::OnError,
                 source: LogSource::Captured,

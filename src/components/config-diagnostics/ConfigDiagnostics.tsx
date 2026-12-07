@@ -10,6 +10,8 @@ export interface ConfigDiagnosticsProps {
   empty?: boolean;
   onReload?: () => void;
   reloading?: boolean;
+  onRelocate?: (error: SessionConfigErrorDto) => void;
+  relocating?: boolean;
 }
 
 function errorLocation(error: SessionConfigErrorDto): string {
@@ -28,6 +30,8 @@ export default function ConfigDiagnostics({
   empty = false,
   onReload,
   reloading = false,
+  onRelocate,
+  relocating = false,
 }: ConfigDiagnosticsProps) {
   const errors = report?.errors ?? [];
   const hasProblems = errors.length > 0 || error !== null;
@@ -77,13 +81,32 @@ export default function ConfigDiagnostics({
         )}
       </div>
       <p className="config-diagnostics__description">{description}</p>
-      {onReload && <button type="button" className="btn btn--secondary btn--sm" disabled={reloading} onClick={onReload}>{reloading ? "正在重新加载…" : "重新加载"}</button>}
+      {onReload && (
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          disabled={reloading}
+          onClick={onReload}
+        >
+          {reloading ? "正在重新加载…" : "重新加载"}
+        </button>
+      )}
       {errors.length > 0 && (
         <ul className="config-diagnostics__errors">
           {errors.map((item, index) => (
             <li key={`${item.index}-${item.sessionId ?? "file"}-${item.field ?? index}`}>
               <span className="config-diagnostics__location">{errorLocation(item)}</span>
               <span>{item.message}</span>
+              {onRelocate && item.index > 0 && item.sessionId && item.field === "cwd" && (
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  disabled={relocating || reloading}
+                  onClick={() => onRelocate(item)}
+                >
+                  重新定位目录
+                </button>
+              )}
             </li>
           ))}
         </ul>

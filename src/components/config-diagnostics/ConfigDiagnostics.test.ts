@@ -54,6 +54,40 @@ describe("ConfigDiagnostics", () => {
     expect(emptyMarkup).not.toContain("首次运行");
   });
 
+  it("offers relocation only on an identified entry with a working-directory error", () => {
+    const markup = renderToStaticMarkup(
+      createElement(ConfigDiagnostics, {
+        report: {
+          ...mixedReport,
+          errors: [
+            { index: 1, sessionId: "moved", field: "cwd", message: "missing directory" },
+            ...mixedReport.errors,
+            { index: 0, field: "cwd", message: "file error" },
+          ],
+        },
+        error: null,
+        sessionCount: 1,
+        onRelocate: () => undefined,
+      }),
+    );
+    expect(markup.match(/重新定位目录/g)).toHaveLength(1);
+    expect(markup).toContain("missing directory");
+  });
+
+  it("does not offer relocation in a read-only preview", () => {
+    const markup = renderToStaticMarkup(
+      createElement(ConfigDiagnostics, {
+        report: {
+          ...mixedReport,
+          errors: [{ index: 1, sessionId: "moved", field: "cwd", message: "missing" }],
+        },
+        error: null,
+        sessionCount: 0,
+      }),
+    );
+    expect(markup).not.toContain("重新定位目录");
+  });
+
   it("shows report transport failures as errors", () => {
     const markup = renderToStaticMarkup(
       createElement(ConfigDiagnostics, {

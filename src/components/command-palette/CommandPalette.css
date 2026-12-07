@@ -1,0 +1,217 @@
+.command-palette__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 72px 16px 24px;
+  background: rgba(5, 6, 8, 0.62);
+}
+
+.command-palette {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  max-height: min(640px, calc(100vh - 96px));
+  overflow: hidden;
+  color: var(--fg);
+  background: var(--popover);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.58);
+}
+
+.command-palette__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px 12px;
+}
+
+.command-palette__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.command-palette__hint {
+  margin: 3px 0 0;
+  color: var(--muted-fg);
+  font-size: 12px;
+}
+
+.command-palette__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  color: var(--muted-fg);
+  background: transparent;
+  cursor: pointer;
+}
+
+.command-palette__close:hover {
+  color: var(--fg);
+  background: var(--secondary);
+}
+
+.command-palette__search-wrap {
+  position: relative;
+  padding: 0 18px;
+}
+
+.command-palette__search-icon {
+  position: absolute;
+  top: 50%;
+  left: 29px;
+  color: var(--muted-fg);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.command-palette__input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 38px;
+  padding: 0 12px 0 36px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  background: rgba(11, 12, 15, 0.62);
+  border: 1px solid var(--input-bg);
+  border-radius: 8px;
+}
+
+.command-palette__input::placeholder {
+  color: var(--muted-fg);
+}
+
+.command-palette__meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 18px 7px;
+  color: var(--muted-fg);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.command-palette__results {
+  min-height: 96px;
+  padding: 0 8px 10px;
+  overflow-y: auto;
+}
+
+.command-palette__empty {
+  margin: 28px 10px;
+  color: var(--muted-fg);
+  font-size: 12px;
+  text-align: center;
+}
+
+.command-palette__item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 52px;
+  gap: 10px;
+  padding: 8px 10px;
+  color: var(--fg);
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.command-palette__item:hover:not(:disabled),
+.command-palette__item--active:not(:disabled) {
+  background: var(--secondary);
+  border-color: var(--border-soft);
+}
+
+.command-palette__item--disabled {
+  color: var(--muted-fg);
+  cursor: not-allowed;
+}
+
+.command-palette__item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  color: var(--muted-fg);
+  background: rgba(236, 236, 232, 0.06);
+  border-radius: 6px;
+}
+
+.command-palette__item--active:not(:disabled) .command-palette__item-icon {
+  color: var(--fg);
+}
+
+.command-palette__item-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.command-palette__item-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.command-palette__item-label,
+.command-palette__item-session {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-palette__item-label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.command-palette__item-session {
+  flex: none;
+  max-width: 46%;
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+.command-palette__item-description {
+  overflow: hidden;
+  color: var(--muted-fg);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .command-palette__backdrop {
+    padding: 48px 8px 12px;
+  }
+
+  .command-palette__meta {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 2px;
+  }
+}

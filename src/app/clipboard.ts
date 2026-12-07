@@ -17,6 +17,27 @@
  * a copy that worked.
  */
 
+/** Copy non-path text while reporting clipboard availability to the caller. */
+export function copyTextToClipboard(
+  text: string,
+  label: string,
+  onNotice: (message: string) => void,
+): void {
+  const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+  if (clipboard === undefined) {
+    onNotice(`剪贴板不可用，请从预览手动复制${label}`);
+    return;
+  }
+  try {
+    void clipboard
+      .writeText(text)
+      .then(() => onNotice(`已复制${label}`))
+      .catch(() => onNotice(`复制失败，请从预览手动复制${label}`));
+  } catch {
+    onNotice(`复制失败，请从预览手动复制${label}`);
+  }
+}
+
 /**
  * Put `path` on the clipboard, reporting the outcome through `onNotice`.
  *

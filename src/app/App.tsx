@@ -23,6 +23,13 @@ import SessionResources from "../components/resources/SessionResources";
 import { usePortList } from "../components/ports/usePortList";
 import { openableSessionId, type SidebarView } from "../state/ports";
 import ConfigDiagnostics from "../components/config-diagnostics/ConfigDiagnostics";
+import RelocateApplicationDialog from "../components/config-diagnostics/RelocateApplicationDialog";
+import {
+  isConfigRelocationPreview,
+  type ConfigRelocationPreview,
+} from "../types/config-relocation";
+import { isConfigMaintenanceResult } from "../types/config-maintenance";
+import { sessionErrorMessage } from "../types/runtime";
 import AddApplicationDialog from "../components/add-application/AddApplicationDialog";
 import RemoveApplicationDialog from "../components/remove-application/RemoveApplicationDialog";
 import SaveTerminalDialog from "../components/save-terminal/SaveTerminalDialog";
@@ -30,11 +37,19 @@ import OpenChoiceDialog from "../components/open-choice/OpenChoiceDialog";
 import PortOccupancyDialog from "../components/port-occupancy/PortOccupancyDialog";
 import SceneGroupsDialog from "../components/scene-groups/SceneGroupsDialog";
 import SceneRunPanel from "../components/scene-run/SceneRunPanel";
+import CommandPalette from "../components/command-palette/CommandPalette";
+import { paletteCommands } from "../state/command-palette";
+import { opensCommandPalette } from "./command-palette-shortcut";
 import RestoreLaunchDialog from "../components/restore-launch/RestoreLaunchDialog";
 import { useSceneRun } from "./useSceneRun";
 import { sceneSessionGroups } from "../state/scene-groups";
+import { sceneReadiness } from "../state/scene-readiness";
 import type { SceneAction, SceneItemOutcome } from "../types/scene-run";
-import type { SceneGroup, WorkspaceLayout } from "../types/ui-preferences";
+import type {
+  SceneGroup,
+  SceneRunReadinessPreference,
+  WorkspaceLayout,
+} from "../types/ui-preferences";
 import {
   createDefaultWorkspaceLayout,
   requestedSessionId,
@@ -110,6 +125,7 @@ export default function App() {
     null,
   );
   const [updatesOpen, setUpdatesOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const registry = useSessionRegistry(connection);
   const [configMaintenanceOpen, setConfigMaintenanceOpen] = useState(false);
   const configMaintenance = useConfigMaintenance(
@@ -145,6 +161,25 @@ export default function App() {
     setNoticeText(message);
     setNoticeAt(Date.now());
   }, []);
+  const [relocationPreview, setRelocationPreview] = useState<ConfigRelocationPreview | null>(null);
+  const [relocationBusy, setRelocationBusy] = useState(false);
+  const beginRelocation = async (item: { index: number; sessionId?: string }) => {
+    if (!registry.live || relocationBusy || configMaintenance.busy || !item.sessionId) return;
+    setRelocationBusy(true);
+    try {
+      const raw = await invoke<unknown>("preview_config_relocation", {
+        index: item.index,
+        sessionId: item.sessionId,
+      });
+      if (!isConfigRelocationPreview(raw))
+        throw new Error("目录修复预览格式无效，请重新加载配置诊断。");
+      setRelocationPreview(raw);
+    } catch (reason) {
+      setNotice(sessionErrorMessage(reason));
+    } finally {
+      setRelocationBusy(false);
+    }
+  };
   const persistedLayout = uiPreferences.preferences.layout ?? createDefaultWorkspaceLayout();
   const [layoutDraft, setLayoutDraft] = useState<WorkspaceLayout>(persistedLayout);
   const layoutDraftRef = useRef(layoutDraft);
@@ -871,7 +906,7 @@ export default function App() {
     const allowed = availableActions(config, runtime);
     if (action === "start") {
       if (runtime.status === "running" || runtime.status === "starting") {
-        return { status: "skipped", message: "已运行或正在启动" };
+        return { status: "skipped", message: "已运行或正在启动", alreadyRunning: true };
       }
       if (!allowed.start)
         return { status: "skipped", message: "当前状态不能启动，请先处理正在停止或尚未结束的运行" };
@@ -978,6 +1013,7 @@ export default function App() {
     recordSuccessfulLaunch(sessionId);
     return {
       status: "success",
+      runId: result.outcome.runtime.runId ?? undefined,
       message:
         result.outcome.window?.notice ??
         (result.outcome.started ? "已启动" : "已启动或关联已有实例"),
@@ -987,6 +1023,11 @@ export default function App() {
   const sceneRun = useSceneRun({
     getSession: (id) => registryRef.current.sessions.find((session) => session.config.id === id),
     execute: executeSceneItem,
+    checkReadiness: (id, runId) =>
+      sceneReadiness(
+        registryRef.current.sessions.find((session) => session.config.id === id),
+        runId,
+      ),
   });
 
   const cancelScene = () => {
@@ -1087,17 +1128,21 @@ export default function App() {
       .start(
         { groupId: group.id, groupName: group.name, sessionIds: [...group.sessionIds] },
         action,
+        {
+          waitForReady: uiPreferences.preferences.sceneRunReadiness?.enabled ?? false,
+          timeoutSeconds: uiPreferences.preferences.sceneRunReadiness?.timeoutSeconds ?? 120,
+        },
       )
       .finally(() => {
         sceneActive.current = false;
       });
   };
 
-  const saveSceneGroups = async (next: SceneGroup[]) => {
+  const saveSceneGroups = async (next: SceneGroup[], readiness?: SceneRunReadinessPreference) => {
     setSceneGroupsSaving(true);
     setSceneGroupsError(null);
     try {
-      const result = await uiPreferences.saveGroups(next);
+      const result = await uiPreferences.saveGroups(next, readiness);
       if (result.ok) setNotice("场景分组已保存");
       else setSceneGroupsError(result.message ?? "无法保存场景分组");
       return result;
@@ -1258,7 +1303,9 @@ export default function App() {
     });
   };
 
-  const onSessionAction = (action: SessionAction) => {
+  const onSessionAction = (action: SessionAction, target: SessionView | undefined = selected) => {
+    if (target === undefined) return;
+    const selected = target;
     const label = SESSION_ACTION_LABELS[action];
     if (action === "copy-path") {
       if (selected.config.cwd === undefined) {
@@ -1318,6 +1365,43 @@ export default function App() {
         setNotice(`「${label}」尚未接入`);
     }
   };
+
+  const runPaletteAction = (sessionId: string, action: SessionAction) => {
+    const current = registryRef.current;
+    const target = current.sessions.find((session) => session.config.id === sessionId);
+    if (target === undefined) {
+      setNotice("此应用已不存在，请重新选择");
+      return;
+    }
+    const command = paletteCommands([target], {
+      selectedSessionId: selectedId,
+      live: current.live,
+      pendingSessionIds: new Set(current.pendingLifecycleActions.keys()),
+      closingSessionIds: current.closingSessionIds,
+    }).find((item) => item.action === action);
+    if (command === undefined || command.disabledReason !== null) {
+      setNotice(command?.disabledReason ?? "此操作当前不可用");
+      return;
+    }
+    onSessionAction(action, target);
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const openPalette = (event: KeyboardEvent) => {
+      const terminalFocused = Boolean(
+        (event.target as Element | null)?.closest?.(".xterm") ||
+        document.activeElement?.closest(".xterm"),
+      );
+      const modalOpen = Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+      if (!opensCommandPalette(event, terminalFocused, modalOpen)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setCommandPaletteOpen(true);
+    };
+    window.addEventListener("keydown", openPalette, true);
+    return () => window.removeEventListener("keydown", openPalette, true);
+  }, []);
 
   /** The form, in whichever branch of the shell is on screen. */
   const addApplicationDialog = addApplicationOpen ? (
@@ -1448,6 +1532,7 @@ export default function App() {
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((open) => !open)}
         onOpenUpdates={() => setUpdatesOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onOpenHighlightRules={() => setHighlightRulesTarget({ scope: "global" })}
         onOpenConfig={registry.live ? () => setConfigMaintenanceOpen(true) : undefined}
         onOpenRestoreLaunch={registry.live ? openRestoreLaunch : undefined}
@@ -1551,6 +1636,8 @@ export default function App() {
                   error={registry.configReportError}
                   sessionCount={diagnosticSessionCount}
                   reloading={configMaintenance.busy}
+                  relocating={relocationBusy}
+                  onRelocate={registry.live ? (item) => void beginRelocation(item) : undefined}
                   onReload={
                     registry.live
                       ? () => {
@@ -1622,6 +1709,8 @@ export default function App() {
                   error={registry.configReportError}
                   sessionCount={diagnosticSessionCount}
                   reloading={configMaintenance.busy}
+                  relocating={relocationBusy}
+                  onRelocate={registry.live ? (item) => void beginRelocation(item) : undefined}
                   onReload={
                     registry.live
                       ? () => {
@@ -1674,6 +1763,8 @@ export default function App() {
                       session={selected}
                       sessions={sessions}
                       onSaveTerminal={onOpenSaveTerminal}
+                      onNotice={setNotice}
+                      appVersion={connection.state === "connected" ? connection.version : null}
                       closing={registry.closingSessionIds.has(selected.config.id)}
                     />
                   )}
@@ -1706,6 +1797,23 @@ export default function App() {
         </section>
       </div>
       <StatusBar counts={counts} connection={connection} notice={statusNotice} />
+      <CommandPalette
+        open={commandPaletteOpen}
+        sessions={sessions}
+        selectedSessionId={selected?.config.id ?? ""}
+        live={registry.live}
+        pendingSessionIds={new Set(registry.pendingLifecycleActions.keys())}
+        closingSessionIds={registry.closingSessionIds}
+        actions={{
+          start: (id) => runPaletteAction(id, "start"),
+          stop: (id) => runPaletteAction(id, "stop"),
+          restart: (id) => runPaletteAction(id, "restart"),
+          openUrl: (id) => runPaletteAction(id, "open-url"),
+          openDirectory: (id) => runPaletteAction(id, "open-directory"),
+        }}
+        onSelectSession={selectSession}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
       {addApplicationDialog}
       {editApplicationDialog}
       {saveTerminalDialog}
@@ -1723,11 +1831,38 @@ export default function App() {
       {sceneGroupsOpen && (
         <SceneGroupsDialog
           groups={uiPreferences.preferences.groups ?? []}
+          readiness={
+            uiPreferences.preferences.sceneRunReadiness ?? { enabled: false, timeoutSeconds: 120 }
+          }
           sessions={sessions.filter((session) => !session.config.temporary)}
           saving={sceneGroupsSaving || uiPreferences.saving > 0}
           error={sceneGroupsError}
           onSave={saveSceneGroups}
           onClose={() => setSceneGroupsOpen(false)}
+        />
+      )}
+      {relocationPreview !== null && (
+        <RelocateApplicationDialog
+          key={`${relocationPreview.index}-${relocationPreview.sessionId}`}
+          preview={relocationPreview}
+          onPickDirectory={(cwd) => discovery.pick("directory", cwd)}
+          onSubmit={async (form) => {
+            setRelocationBusy(true);
+            try {
+              const result = await invoke<unknown>("relocate_config_entry", { form });
+              if (!isConfigMaintenanceResult(result))
+                throw new Error("修复回复格式无效，请重新加载确认保存结果。");
+              registry.adoptConfigReport(result.report);
+              setRelocationPreview(null);
+              setNotice(
+                result.changes.map((change) => change.message).join("；") ||
+                  "目录配置已保存并重新加载",
+              );
+            } finally {
+              setRelocationBusy(false);
+            }
+          }}
+          onClose={() => setRelocationPreview(null)}
         />
       )}
       {configMaintenanceOpen && (

@@ -982,6 +982,7 @@ fn an_added_application_joins_a_real_config_and_opens_once() {
             lifecycle: None,
             launch: None,
             retry: None,
+            env: None,
             logging: None,
         },
     )

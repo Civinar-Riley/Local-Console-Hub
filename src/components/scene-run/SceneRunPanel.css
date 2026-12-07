@@ -94,6 +94,10 @@
   color: var(--status-busy);
 }
 
+.scene-run__status--waiting {
+  color: var(--status-busy);
+}
+
 .scene-run__status--success {
   color: var(--status-run);
 }

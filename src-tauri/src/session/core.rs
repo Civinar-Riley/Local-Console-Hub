@@ -642,6 +642,7 @@ fn terminal_spec(
     let (cols, rows) = terminal_size.unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
     Ok(PtySpec::new(program, cwd)
         .with_args(args)
+        .with_env(config.env.clone())
         .with_size(cols, rows))
 }
 
@@ -2689,6 +2690,7 @@ impl SessionCore {
             lifecycle: LifecycleOwner::Managed,
             launch: None,
             retry: None,
+            env: std::collections::BTreeMap::new(),
             // `off`/`none` rather than `auto`: `auto` exists to *choose* a
             // policy, and for a temporary shell every choice it could make
             // would be a file the user did not ask for (decision 16).
@@ -4808,6 +4810,7 @@ fn process_spec(
         program,
         args,
         cwd,
+        env: config.env.clone(),
         output,
     })
 }
@@ -4970,6 +4973,7 @@ mod tests {
             lifecycle: LifecycleOwner::Managed,
             launch: None,
             retry: None,
+            env: std::collections::BTreeMap::new(),
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Always,
                 source: LogSource::Captured,
@@ -8507,12 +8511,14 @@ mod tests {
     fn a_service_session_maps_to_a_supervised_process() {
         let mut config = service("svc");
         config.cwd = Some(PathBuf::from("C:\\work"));
+        config.env = BTreeMap::from([("LCH_APP_VALUE".to_owned(), String::new())]);
 
         let spec =
             process_spec(&config, "svc", &planned_for(&config)).expect("a service has a spec");
         assert_eq!(spec.program, PathBuf::from("cmd.exe"));
         assert_eq!(spec.args, vec!["/c", "exit", "0"]);
         assert_eq!(spec.cwd, PathBuf::from("C:\\work"));
+        assert_eq!(spec.env.get("LCH_APP_VALUE").map(String::as_str), Some(""));
     }
 
     /// `cwd` is optional in the schema but cannot be defaulted predictably, so
@@ -8538,12 +8544,14 @@ mod tests {
         terminal.command = None;
         terminal.shell = Some("powershell".to_owned());
         terminal.cwd = Some(PathBuf::from("C:\\work"));
+        terminal.env = BTreeMap::from([("TERM_STYLE".to_owned(), "custom".to_owned())]);
 
         match start_spec(&terminal, None, "term", &planned_for(&terminal)).expect("a terminal spec")
         {
             StartSpec::Terminal(spec) => {
                 assert_eq!(spec.program, PathBuf::from("powershell"));
                 assert_eq!(spec.cwd, PathBuf::from("C:\\work"));
+                assert_eq!(spec.env.get("TERM_STYLE").map(String::as_str), Some("custom"));
                 assert_eq!(
                     (spec.cols, spec.rows),
                     (DEFAULT_COLS, DEFAULT_ROWS),
@@ -8553,10 +8561,29 @@ mod tests {
             other => panic!("a terminal must not be hosted by another layer: {other:?}"),
         }
 
-        let service = service("svc");
-        match start_spec(&service, None, "svc", &planned_for(&service)).expect("a service spec") {
+        let configured_service = service("svc");
+        match start_spec(
+            &configured_service,
+            None,
+            "svc",
+            &planned_for(&configured_service),
+        )
+        .expect("a service spec")
+        {
             StartSpec::Process(spec) => assert_eq!(spec.program, PathBuf::from("cmd.exe")),
             other => panic!("a Hub-internal service must not be hosted elsewhere: {other:?}"),
+        }
+
+        let mut window = service("window");
+        window.display = DisplayMode::Window;
+        window.env = BTreeMap::from([("WINDOW_VALUE".to_owned(), "set".to_owned())]);
+        match start_spec(&window, None, "window", &planned_for(&window))
+            .expect("a window service spec")
+        {
+            StartSpec::Standalone(spec) => {
+                assert_eq!(spec.env.get("WINDOW_VALUE").map(String::as_str), Some("set"));
+            }
+            other => panic!("a window service must use the standalone process: {other:?}"),
         }
     }
 
@@ -9978,6 +10005,7 @@ mod tests {
                 lifecycle: LifecycleOwner::Managed,
                 launch: None,
                 retry: None,
+            env: std::collections::BTreeMap::new(),
                 // A terminal's default policy: nothing is persisted
                 // (`docs/LOGGING.md` §1.2), while its scrollback is still kept.
                 logging: EffectiveLogging {

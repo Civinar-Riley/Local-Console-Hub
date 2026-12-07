@@ -14,6 +14,7 @@ export default tseslint.config(
       "src-tauri/gen/",
       ".claude/worktrees/",
       ".scratch/",
+      ".zcode/tmp/",
       "releases/",
       // `design/` holds archived prototypes, not project sources. They are kept
       // as-is for their history, so linting them would mean editing the very
@@ -50,6 +51,9 @@ export default tseslint.config(
         AbortSignal: "readonly",
         URL: "readonly",
         setTimeout: "readonly",
+        clearTimeout: "readonly",
+        setInterval: "readonly",
+        clearInterval: "readonly",
         document: "readonly",
       },
     },

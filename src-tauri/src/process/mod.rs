@@ -66,6 +66,8 @@
 //! logging layer's business (T05), and interactive terminals are hosted by the
 //! PTY layer (T02). This layer owns lifecycle only.
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -124,6 +126,8 @@ pub struct ProcessSpec {
     pub args: Vec<String>,
     /// Working directory for the run.
     pub cwd: PathBuf,
+    /// Per-run environment overrides. The Hub process environment is never mutated.
+    pub env: BTreeMap<String, String>,
     /// What to do with the run's stdout and stderr.
     pub output: OutputMode,
 }
@@ -135,6 +139,7 @@ impl ProcessSpec {
             program: program.into(),
             args: Vec::new(),
             cwd: cwd.into(),
+            env: BTreeMap::new(),
             output: OutputMode::default(),
         }
     }
@@ -145,10 +150,112 @@ impl ProcessSpec {
         self
     }
 
+    /// Builder-style: set per-run environment overrides.
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
     /// Builder-style: choose what happens to the run's output.
     pub fn with_output(mut self, output: OutputMode) -> Self {
         self.output = output;
         self
+    }
+}
+
+/// Apply per-run overrides to a child command without mutating the Hub process.
+///
+/// The inherited environment is copied first, then each configured key replaces
+/// the inherited key. Windows names are case-insensitive, so replacement also
+/// removes differently-cased inherited names and prevents duplicate entries.
+pub(crate) fn apply_environment(command: &mut Command, overrides: &BTreeMap<String, String>) {
+    if overrides.is_empty() {
+        return;
+    }
+
+    command.env_clear();
+    command.envs(merged_environment(std::env::vars_os(), overrides));
+}
+
+fn merged_environment(
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    overrides: &BTreeMap<String, String>,
+) -> Vec<(OsString, OsString)> {
+    let mut entries: Vec<(OsString, OsString)> = Vec::new();
+    for (key, value) in inherited {
+        if entries
+            .iter()
+            .any(|(existing, _)| same_environment_key(existing, &key))
+        {
+            continue;
+        }
+        entries.push((key, value));
+    }
+    for (key, value) in overrides {
+        entries.retain(|(existing, _)| !same_environment_key(existing, OsStr::new(key)));
+        entries.push((OsString::from(key), OsString::from(value)));
+    }
+    entries
+}
+
+fn same_environment_key(left: &OsStr, right: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::merged_environment;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+
+    #[test]
+    fn overrides_are_per_child_preserve_empty_values_and_merge_case_correctly() {
+        let inherited = vec![
+            (OsString::from("KEEP"), OsString::from("inherited")),
+            (OsString::from("APP_SETTING"), OsString::from("old")),
+            (OsString::from("app_setting"), OsString::from("duplicate")),
+        ];
+        let overrides = BTreeMap::from([
+            ("APP_SETTING".to_owned(), String::new()),
+            ("NEW_VALUE".to_owned(), "child".to_owned()),
+        ]);
+        let merged = merged_environment(inherited.clone(), &overrides);
+
+        assert_eq!(
+            merged
+                .iter()
+                .find(|(key, _)| key.to_string_lossy() == "APP_SETTING")
+                .map(|(_, value)| value.to_string_lossy().into_owned()),
+            Some(String::new()),
+            "an explicitly empty value replaces the inherited value"
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("APP_SETTING"))
+                .count(),
+            if cfg!(windows) { 1 } else { 2 },
+            "Windows must not receive case-duplicate names"
+        );
+        assert!(merged.iter().any(|(key, value)| {
+            key.to_string_lossy() == "KEEP" && value.to_string_lossy() == "inherited"
+        }));
+        assert!(merged.iter().any(|(key, value)| {
+            key.to_string_lossy() == "NEW_VALUE" && value.to_string_lossy() == "child"
+        }));
+        assert_eq!(inherited[1].1.to_string_lossy(), "old", "the source vector is never modified");
+        if cfg!(windows) {
+            assert_eq!(merged.len(), 3);
+        } else {
+            assert_eq!(merged.len(), 4, "non-Windows variable names are case-sensitive");
+        }
     }
 }
 
@@ -757,6 +864,7 @@ impl ManagedProcess {
 
         let mut command = Command::new(&spec.program);
         command.args(&spec.args).current_dir(&spec.cwd);
+        apply_environment(&mut command, &spec.env);
         if spec.output == OutputMode::Capture {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
         }

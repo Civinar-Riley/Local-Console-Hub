@@ -447,6 +447,7 @@ mod tests {
             lifecycle: LifecycleOwner::Managed,
             launch: None,
             retry: None,
+            env: std::collections::BTreeMap::new(),
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::None,

@@ -176,6 +176,8 @@ pub fn run() {
             ipc::config_maintenance::preview_config_import,
             ipc::config_maintenance::apply_config_import,
             ipc::config_maintenance::reload_config,
+            ipc::config_maintenance::preview_config_relocation,
+            ipc::config_maintenance::relocate_config_entry,
             ipc::ui_preferences::get_ui_preferences,
             ipc::ui_preferences::save_ui_preferences,
             ipc::session::list_sessions,

@@ -946,6 +946,103 @@ export function filterSessions(sessions: SessionView[], rawQuery: string): Sessi
   });
 }
 
+export type SidebarStatusFilter =
+  | "all"
+  | "running"
+  | "starting"
+  | "stopping"
+  | "stopped"
+  | "exited"
+  | "error"
+  | "waiting-check"
+  | "check-failed"
+  | "unconfirmed";
+
+export const SIDEBAR_STATUS_FILTER_OPTIONS: readonly {
+  value: SidebarStatusFilter;
+  label: string;
+}[] = [
+  { value: "all", label: "全部状态" },
+  { value: "running", label: "运行中" },
+  { value: "starting", label: "启动中" },
+  { value: "stopping", label: "停止中" },
+  { value: "stopped", label: "已停止" },
+  { value: "exited", label: "已退出" },
+  { value: "error", label: "运行失败" },
+  { value: "waiting-check", label: "等待检查" },
+  { value: "check-failed", label: "检查失败" },
+  { value: "unconfirmed", label: "服务未确认" },
+];
+
+/** Display label for one local sidebar status filter. */
+export function sidebarStatusFilterLabel(filter: SidebarStatusFilter): string {
+  return (
+    SIDEBAR_STATUS_FILTER_OPTIONS.find((option) => option.value === filter)?.label ?? "全部状态"
+  );
+}
+
+/** Whether a session has the lifecycle or service-check fact named by a filter. */
+export function matchesSidebarStatusFilter(
+  session: SessionView,
+  filter: SidebarStatusFilter,
+): boolean {
+  const { config, runtime } = session;
+  if (filter === "all") return true;
+  if (
+    filter === "running" ||
+    filter === "starting" ||
+    filter === "stopping" ||
+    filter === "stopped" ||
+    filter === "exited" ||
+    filter === "error"
+  ) {
+    return runtime.status === filter;
+  }
+
+  const active = runtime.status === "starting" || runtime.status === "running";
+  const health = runtime.health;
+  const checked = isPresent(health);
+  const checksSupported =
+    config.sessionType === "service" &&
+    config.display === "internal" &&
+    !runtime.external &&
+    config.port !== undefined;
+
+  if (filter === "waiting-check") {
+    if (!active || config.sessionType !== "service") return false;
+    if (runtime.launch?.serviceState === "waiting") return true;
+    return (
+      checksSupported &&
+      (!checked ||
+        (health.processAlive &&
+          health.portOpen &&
+          config.url !== undefined &&
+          !isPresent(health.http)))
+    );
+  }
+
+  if (filter === "check-failed") {
+    if (!checksSupported || !checked) return false;
+    return (
+      !health.processAlive ||
+      !health.portOpen ||
+      (config.url !== undefined && isPresent(health.http) && !health.http.ok)
+    );
+  }
+
+  if (filter === "unconfirmed") {
+    const launch = runtime.launch;
+    return (
+      active &&
+      config.sessionType === "service" &&
+      isPresent(launch) &&
+      (launch.serviceState === "unconfirmed" ||
+        (launch.serviceState === "confirmed" && launch.members.length === 0))
+    );
+  }
+  return false;
+}
+
 /**
  * Resolve the initially selected session from a `#session=<id>` deep link,
  * falling back to the first known session. Unknown ids fall back rather than

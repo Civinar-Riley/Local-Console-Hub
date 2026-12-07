@@ -30,6 +30,7 @@
 
 #[cfg(test)]
 use crate::process::tree::{fail_start_step, StartFailurePointForTest};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -150,7 +151,7 @@ impl PtyBackend {
         startup.lpAttributeList = attributes.as_mut_ptr();
 
         let mut command = wide_command_line(&spec.program, &spec.args);
-        let environment = environment_block();
+        let environment = environment_block_with_overrides(std::env::vars_os(), &spec.env);
         let cwd: Vec<u16> = spec
             .cwd
             .as_os_str()
@@ -517,28 +518,47 @@ impl Drop for AttributeList {
     }
 }
 
-/// The child's environment: the Hub's own environment with the terminal
-/// identity set, so console applications can query what kind of terminal they
-/// are talking to (`TERM` is a property of the terminal host, not a policy of
-/// whoever started the session).
-fn environment_block() -> Vec<u16> {
-    environment_block_from(std::env::vars_os())
+#[cfg(test)]
+fn environment_block_from(variables: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<u16> {
+    environment_block_with_overrides(variables, &BTreeMap::new())
 }
 
-/// The block for `variables`, with this layer's own terminal identity in it.
-///
-/// `CreateProcessW` documents the block as sorted by variable name,
-/// case-insensitively, and a program that merges or displays its environment
-/// in arrival order notices when it is not. The injection replaces any
-/// inherited `TERM` rather than sitting beside it: Windows variable names are
-/// case-insensitive, so a `term` or `Term` from whoever launched the Hub would
-/// otherwise be a second variable the console host could pick over this one.
-fn environment_block_from(variables: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<u16> {
-    let mut entries: Vec<(OsString, OsString)> = variables
-        .into_iter()
-        .filter(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case("TERM"))
-        .collect();
-    entries.push((OsString::from("TERM"), OsString::from("xterm-256color")));
+/// Build a CreateProcessW environment block from inherited values and the
+/// session's literal overrides. Windows names are case-insensitive: inherited
+/// duplicates are collapsed, and each configured key replaces every spelling
+/// of the inherited key. An explicit session `TERM` remains explicit; when it
+/// is absent, the PTY supplies its terminal identity value.
+fn environment_block_with_overrides(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+    overrides: &BTreeMap<String, String>,
+) -> Vec<u16> {
+    let mut entries: Vec<(OsString, OsString)> = Vec::new();
+    for (key, value) in variables {
+        if key.to_string_lossy().eq_ignore_ascii_case("TERM") {
+            continue;
+        }
+        if entries.iter().any(|(existing, _)| {
+            existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&key.to_string_lossy())
+        }) {
+            continue;
+        }
+        entries.push((key, value));
+    }
+    for (key, value) in overrides {
+        entries.retain(|(existing, _)| {
+            !existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(key)
+        });
+        entries.push((OsString::from(key), OsString::from(value)));
+    }
+    if !entries.iter().any(|(key, _)| {
+        key.to_string_lossy().eq_ignore_ascii_case("TERM")
+    }) {
+        entries.push((OsString::from("TERM"), OsString::from("xterm-256color")));
+    }
     entries.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
 
     let mut block = Vec::new();
@@ -615,7 +635,8 @@ fn last_error(call: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{environment_block_from, quote_argument};
+    use super::{environment_block_from, environment_block_with_overrides, quote_argument};
+    use std::collections::BTreeMap;
     use std::ffi::OsString;
 
     /// The cases that make the backslash rules observable: a path with a
@@ -631,6 +652,36 @@ mod tests {
         assert_eq!(quote_argument(""), r#""""#);
         assert_eq!(quote_argument(r"C:\"), r"C:\");
         assert_eq!(quote_argument("a b\\\\"), r#""a b\\\\""#);
+    }
+
+    #[test]
+    fn configured_values_override_windows_names_and_empty_values_survive() {
+        let overrides = BTreeMap::from([
+            ("app_setting".to_owned(), String::new()),
+            ("TERM".to_owned(), "configured-term".to_owned()),
+        ]);
+        let block = environment_block_with_overrides(
+            vec![
+                (OsString::from("APP_SETTING"), OsString::from("old")),
+                (OsString::from("App_Setting"), OsString::from("duplicate")),
+                (OsString::from("term"), OsString::from("dumb")),
+                (OsString::from("Path"), OsString::from(r"C:\\Windows")),
+            ],
+            &overrides,
+        );
+        let entries: Vec<String> = block
+            .split(|unit| *unit == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf16(entry).expect("the block is UTF-16"))
+            .collect();
+        assert_eq!(
+            entries.iter().filter(|entry| entry.to_ascii_uppercase().starts_with("APP_SETTING=")).count(),
+            1
+        );
+        assert!(entries.contains(&"app_setting=".to_owned()));
+        assert_eq!(entries.iter().filter(|entry| entry.to_ascii_uppercase().starts_with("TERM=")).count(), 1);
+        assert!(entries.contains(&"TERM=configured-term".to_owned()));
+        assert!(entries.contains(&r"Path=C:\\Windows".to_owned()));
     }
 
     #[test]

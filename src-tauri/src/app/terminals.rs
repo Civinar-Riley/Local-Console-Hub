@@ -210,6 +210,8 @@ fn saved_entry(config: &SessionConfig, form: &SaveTerminal) -> Result<RawSession
         // Never: the terminal default is what a saved terminal should keep, and
         // writing `logging: {}` would freeze a policy nobody chose.
         logging: None,
+        // Preserve the terminal's per-session overrides when it becomes a saved entry.
+        env: (!config.env.is_empty()).then(|| config.env.clone()),
     })
 }
 

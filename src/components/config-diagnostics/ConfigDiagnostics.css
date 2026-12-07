@@ -1,6 +1,6 @@
 .config-diagnostics {
   flex: none;
-  max-height: 148px;
+  max-height: 220px;
   overflow: hidden;
   margin: 8px 8px 0;
   padding: 8px 10px;
@@ -67,6 +67,10 @@
   padding-left: 1px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.config-diagnostics__errors .btn {
+  margin-left: 8px;
 }
 
 .config-diagnostics__location {

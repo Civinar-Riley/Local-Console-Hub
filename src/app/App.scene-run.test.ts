@@ -16,6 +16,9 @@ import SceneRunPanel from "../components/scene-run/SceneRunPanel";
 import RestoreLaunchDialog from "../components/restore-launch/RestoreLaunchDialog";
 import SaveTerminalDialog from "../components/save-terminal/SaveTerminalDialog";
 import TitleBar from "../components/title-bar/TitleBar";
+import CommandPalette from "../components/command-palette/CommandPalette";
+import DetailsPanel from "../components/details/DetailsPanel";
+import WorkspaceTabs from "../components/workspace/WorkspaceTabs";
 import { useSessionRegistry } from "./useSessionRegistry";
 import { useUiPreferences } from "./useUiPreferences";
 import App from "./App";
@@ -495,13 +498,71 @@ describe("App scene group editing", () => {
     render();
     expect(props(SceneGroupsDialog).sessions.map((item) => item.config.id)).toEqual(["one", "two"]);
     const groups = [{ id: "empty", name: "空组", sessionIds: [] }];
-    expect(await props(SceneGroupsDialog).onSave(groups)).toEqual({
+    const readiness = { enabled: true, timeoutSeconds: 35 };
+    expect(props(SceneGroupsDialog).readiness).toEqual({ enabled: false, timeoutSeconds: 120 });
+    expect(await props(SceneGroupsDialog).onSave(groups, readiness)).toEqual({
       ok: false,
       message: "文件只读",
     });
     render();
-    expect(preferences.saveGroups).toHaveBeenCalledWith(groups);
+    expect(preferences.saveGroups).toHaveBeenCalledWith(groups, readiness);
     expect(props(SceneGroupsDialog).error).toBe("文件只读");
+  });
+});
+
+describe("App command palette", () => {
+  it("opens from the title bar and operates the requested application independently of selection", () => {
+    registry.sessions[1].runtime.status = "running";
+    registry.stop = vi.fn();
+    registry.openDirectory = vi.fn();
+    render();
+    expect(props(CommandPalette).open).toBe(false);
+    props(TitleBar).onOpenCommandPalette!();
+    render();
+    expect(props(CommandPalette).open).toBe(true);
+    expect(props(Sidebar).selectedId).toBe("one");
+    props(CommandPalette).actions.stop("two");
+    props(CommandPalette).actions.openDirectory("two");
+    expect(registry.stop).toHaveBeenCalledExactlyOnceWith("two");
+    expect(registry.openDirectory).toHaveBeenCalledExactlyOnceWith("two");
+    expect(props(Sidebar).selectedId).toBe("one");
+    props(CommandPalette).onSelectSession("two");
+    render();
+    expect(props(Sidebar).selectedId).toBe("two");
+  });
+
+  it("rechecks pending and removed targets before dispatching stale menu actions", () => {
+    registry.sessions[1].runtime.status = "running";
+    registry.stop = vi.fn();
+    registry.restart = vi.fn();
+    render();
+    const actions = props(CommandPalette).actions;
+    registry.pendingLifecycleActions = new Map([["two", "restart"]]);
+    actions.stop("two");
+    actions.restart("two");
+    expect(registry.stop).not.toHaveBeenCalled();
+    expect(registry.restart).not.toHaveBeenCalled();
+    registry.pendingLifecycleActions = new Map();
+    registry.sessions = [registry.sessions[0]];
+    actions.stop("two");
+    expect(registry.stop).not.toHaveBeenCalled();
+  });
+
+  it("uses the existing occupancy confirmation when starting a different target", async () => {
+    props(CommandPalette).actions.start("two");
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("port_occupancy", { sessionId: "two" });
+    expect(registry.activate).toHaveBeenCalledWith("two");
+    expect(registry.activateWithResult).not.toHaveBeenCalled();
+  });
+
+  it("supplies the backend version and notice handler to the diagnostic summary", () => {
+    props(WorkspaceTabs).onChange("details");
+    render();
+    expect(props(DetailsPanel).appVersion).toBe("0.4.1");
+    props(DetailsPanel).onNotice!("摘要已复制");
+    render();
+    expect(props(StatusBar).notice).toBe("摘要已复制");
   });
 });
 

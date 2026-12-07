@@ -48,7 +48,9 @@ async function flush() {
 describe("UI preferences reply validation", () => {
   it("validates both levels, version, duplicate IDs, booleans and emphasis", () => {
     const defaults = createDefaultUiPreferences();
+    expect(defaults.sceneRunReadiness).toEqual({ enabled: false, timeoutSeconds: 120 });
     expect(isUiPreferences(defaults)).toBe(true);
+    expect(isUiPreferences({ ...defaults, sceneRunReadiness: undefined })).toBe(true);
     for (const bad of [
       null,
       [],
@@ -65,6 +67,9 @@ describe("UI preferences reply validation", () => {
       { ...defaults, sessions: { app: { rules: [], disabledGlobalRuleIds: [1] } } },
       { ...defaults, sessions: { app: { rules: [], disabledGlobalRuleIds: ["a", "a"] } } },
       { ...defaults, sessions: { app: { ...draft(), rules: [rule(), rule()] } } },
+      { ...defaults, sceneRunReadiness: { enabled: true, timeoutSeconds: 4 } },
+      { ...defaults, sceneRunReadiness: { enabled: false, timeoutSeconds: 301 } },
+      { ...defaults, sceneRunReadiness: { enabled: "yes", timeoutSeconds: 120 } },
     ])
       expect(isUiPreferences(bad)).toBe(false);
   });
@@ -131,6 +136,27 @@ describe("app-level UI preferences", () => {
     expect(await store.saveGroups([])).toEqual({ ok: true });
     expect(store.getSnapshot().preferences.groups).toEqual([]);
     expect(store.getSnapshot().saving).toBe(0);
+  });
+
+  it("persists readiness settings with the group document and rejects invalid timeouts", async () => {
+    const ipc = host();
+    const store = createUiPreferencesStore(ipc);
+    await store.reload();
+    const groups = [{ id: "work", name: "工作", sessionIds: ["app"] }];
+    const readiness = { enabled: true, timeoutSeconds: 45 };
+
+    expect(await store.saveGroups(groups, readiness)).toEqual({ ok: true });
+    expect(ipc.save).toHaveBeenCalledExactlyOnceWith({
+      ...createDefaultUiPreferences(),
+      groups,
+      sceneRunReadiness: readiness,
+    });
+    expect(store.getSnapshot().preferences.sceneRunReadiness).toEqual(readiness);
+
+    expect(await store.saveGroups(groups, { enabled: true, timeoutSeconds: 301 })).toMatchObject({
+      ok: false,
+    });
+    expect(ipc.save).toHaveBeenCalledOnce();
   });
 
   it("refuses group writes before saved preferences have been read", async () => {
@@ -392,6 +418,7 @@ describe("app-level UI preferences", () => {
       schemaVersion: 1,
       rules: [rule("global", "FIRST")],
       sessions: { "app-a": draft("app-rule", "SECOND") },
+      sceneRunReadiness: { enabled: false, timeoutSeconds: 120 },
     });
     expect(store.getSnapshot().preferences.sessions["app-b"]).toBeUndefined();
     expect(store.getSnapshot().saving).toBe(0);

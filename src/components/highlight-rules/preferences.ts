@@ -1,4 +1,5 @@
 import { isSceneGroups } from "../../state/scene-groups";
+import { isSceneRunReadinessPreference } from "../../state/scene-readiness";
 import { isWorkspaceLayout } from "../../state/workspace-layout";
 import type {
   HighlightRule,
@@ -65,6 +66,8 @@ export function isUiPreferences(value: unknown): value is UiPreferences {
     record(value.sessions) &&
     Object.values(value.sessions).every(isHighlightSessionOverrides) &&
     (value.groups === undefined || isSceneGroups(value.groups)) &&
+    (value.sceneRunReadiness === undefined ||
+      isSceneRunReadinessPreference(value.sceneRunReadiness)) &&
     (value.layout === undefined || isWorkspaceLayout(value.layout))
   );
 }

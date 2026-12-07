@@ -32,6 +32,7 @@ export default function ConfigMaintenanceDialog({
 }) {
   const { controller, busy, preview, result } = maintenance;
   const [exportPreferences, setExportPreferences] = useState(false);
+  const [exportEnvironment, setExportEnvironment] = useState(false);
   const dialog = useDialogFocus<HTMLDivElement>("button, textarea, input", () => {
     if (!controller.getSnapshot().busy) onClose();
   });
@@ -70,7 +71,7 @@ export default function ConfigMaintenanceDialog({
                 className="btn btn--secondary btn--sm"
                 disabled={busy}
                 onClick={() => {
-                  void controller.export(exportPreferences);
+                  void controller.export(exportPreferences, exportEnvironment);
                 }}
               >
                 导出配置
@@ -84,6 +85,15 @@ export default function ConfigMaintenanceDialog({
                 />
                 附带高亮规则与场景分组
               </label>
+              <label className="config-maintenance__check">
+                <input
+                  type="checkbox"
+                  checked={exportEnvironment}
+                  disabled={busy}
+                  onChange={(event) => setExportEnvironment(event.target.checked)}
+                />
+                包含环境变量值
+              </label>
               <button
                 type="button"
                 className="btn btn--secondary btn--sm"
@@ -96,7 +106,7 @@ export default function ConfigMaintenanceDialog({
               </button>
             </div>
             <p className="dialog__hint">
-              导出保留配置原文；附带规则与分组时保存为
+              默认导出去掉环境变量；勾选后会包含填写的值，请确认保存位置。 附带规则与分组时保存为
               JSON。运行中的修改或删除需停止后再次重新加载。
             </p>
           </section>
@@ -335,6 +345,8 @@ const fieldLabels: Record<string, string> = {
   lifecycle: "生命周期",
   launch: "启动行为与实际服务",
   logging: "日志策略",
+  env: "环境变量",
+  retry: "自动重试",
 };
 function fieldValue(config: ConfigImportEntry["current"], field: string): string {
   if (!config || !(field in config)) return "未配置";

@@ -1,11 +1,23 @@
 export type SceneAction = "start" | "stop";
 export type SceneItemStatus =
-  "pending" | "running" | "success" | "skipped" | "failed" | "cancelled";
+  "pending" | "running" | "waiting" | "success" | "skipped" | "failed" | "cancelled";
+
+export type SceneReadiness =
+  | { status: "ready" }
+  | { status: "waiting"; message?: string }
+  | { status: "failed" | "unavailable"; message: string };
+
+export interface SceneRunStartOptions {
+  waitForReady?: boolean;
+  timeoutSeconds?: number;
+}
 
 /** The executor answers only after the command and any user confirmation settle. */
 export interface SceneItemOutcome {
-  status: Exclude<SceneItemStatus, "pending" | "running">;
+  status: Exclude<SceneItemStatus, "pending" | "running" | "waiting">;
   message?: string;
+  alreadyRunning?: boolean;
+  runId?: string;
 }
 
 export interface SceneRunTarget {
@@ -29,4 +41,7 @@ export interface SceneRun {
   items: readonly SceneRunItem[];
   running: boolean;
   cancelRequested: boolean;
+  waitForReady: boolean;
+  timeoutSeconds?: number;
+  sequenceStopReason?: string;
 }

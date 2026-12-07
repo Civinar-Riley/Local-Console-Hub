@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -13,9 +13,13 @@ import {
 } from "lucide-react";
 import {
   formatDuration,
+  matchesSidebarStatusFilter,
   sessionStatusBadge,
   sidebarRowMeta,
+  SIDEBAR_STATUS_FILTER_OPTIONS,
+  sidebarStatusFilterLabel,
   type SessionGroup,
+  type SidebarStatusFilter,
 } from "../../state/derivations";
 import {
   ownerLabel,
@@ -143,6 +147,52 @@ export function orderedConfiguredSessions(
   return ordered;
 }
 
+export type SidebarSessionSort = "order" | "name";
+
+/** Applies local status and name filters while preserving the incoming group order. */
+export function filterAndSortSessionGroups(
+  groups: readonly SessionGroup[],
+  statusFilter: SidebarStatusFilter,
+  sort: SidebarSessionSort,
+  sessionOrder: readonly string[],
+): SessionGroup[] {
+  return groups
+    .map((entry) => {
+      const ordered =
+        entry.group.id === "configured"
+          ? orderedConfiguredSessions(entry.items, sessionOrder)
+          : entry.items;
+      const filtered = ordered.filter((item) => matchesSidebarStatusFilter(item, statusFilter));
+      const items =
+        sort === "name"
+          ? [...filtered].sort((left, right) =>
+              left.config.name.localeCompare(right.config.name, "zh-CN", {
+                numeric: true,
+                sensitivity: "base",
+              }),
+            )
+          : filtered;
+      return { ...entry, items };
+    })
+    .filter((entry) => entry.items.length > 0);
+}
+
+/** Whether the current selection remains in the groups after filtering. */
+export function selectedSessionIsHidden(
+  selectedId: string,
+  groups: readonly SessionGroup[],
+): boolean {
+  return (
+    selectedId !== "" &&
+    !groups.some((entry) => entry.items.some((item) => item.config.id === selectedId))
+  );
+}
+
+/** Explicitly names the still-open workspace when its row is filtered out. */
+export function selectedSessionHiddenNote(selectedId: string): string {
+  return `当前查看对象：会话 ${selectedId}（已被侧栏筛选隐藏）`;
+}
+
 export interface SidebarProps {
   groups: SessionGroup[];
   selectedId: string;
@@ -211,6 +261,24 @@ export default function Sidebar({
   const currentCollapsedGroupIds =
     collapsedGroupIds === undefined ? localCollapsedGroupIds : new Set(collapsedGroupIds);
   const currentSessionOrder = sessionOrder ?? localSessionOrder;
+  const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
+  const [sort, setSort] = useState<SidebarSessionSort>("order");
+  const filteredGroups = useMemo(
+    () => filterAndSortSessionGroups(groups, statusFilter, sort, currentSessionOrder),
+    [groups, statusFilter, sort, currentSessionOrder],
+  );
+  const matchingCount = filteredGroups.reduce((count, entry) => count + entry.items.length, 0);
+  const selectedHidden = !ports && selectedSessionIsHidden(selectedId, filteredGroups);
+  const emptyConditions = [
+    query.trim() ? `关键词“${query.trim()}”` : "",
+    statusFilter === "all" ? "" : `状态“${sidebarStatusFilterLabel(statusFilter)}”`,
+  ].filter(Boolean);
+  const emptyMessage =
+    matchingCount > 0
+      ? ""
+      : emptyConditions.length === 0
+        ? "还没有会话"
+        : `没有符合条件的会话（${emptyConditions.join("、")}）。`;
 
   const changeCollapsedGroupIds = (next: ReadonlySet<string>) => {
     if (collapsedGroupIds === undefined) setLocalCollapsedGroupIds(new Set(next));
@@ -257,19 +325,56 @@ export default function Sidebar({
           </button>
         )}
       </div>
-      <div className="sidebar__search-wrap">
-        <Search size={14} className="sidebar__search-icon" aria-hidden="true" />
-        <input
-          className="sidebar__search"
-          type="search"
-          placeholder={ports ? "搜索端口、进程、会话" : "搜索名称、端口、用途"}
-          aria-label={ports ? "搜索端口" : "搜索会话"}
-          value={ports ? portQuery : query}
-          onChange={(event) =>
-            ports ? onPortQueryChange?.(event.target.value) : onQueryChange(event.target.value)
-          }
-        />
+      <div className="sidebar__search-controls">
+        <div className="sidebar__search-wrap">
+          <Search size={14} className="sidebar__search-icon" aria-hidden="true" />
+          <input
+            className="sidebar__search"
+            type="search"
+            placeholder={ports ? "搜索端口、进程、会话" : "搜索名称、端口、用途"}
+            aria-label={ports ? "搜索端口" : "搜索会话"}
+            value={ports ? portQuery : query}
+            onChange={(event) =>
+              ports ? onPortQueryChange?.(event.target.value) : onQueryChange(event.target.value)
+            }
+          />
+        </div>
+        {!ports && (
+          <>
+            <select
+              className="sidebar__filter-select"
+              aria-label="按状态筛选会话"
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value as SidebarStatusFilter)}
+            >
+              {SIDEBAR_STATUS_FILTER_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <select
+              className="sidebar__filter-select sidebar__sort-select"
+              aria-label="会话排序方式"
+              value={sort}
+              onChange={(event) => setSort(event.target.value as SidebarSessionSort)}
+            >
+              <option value="order">默认顺序</option>
+              <option value="name">名称排序</option>
+            </select>
+          </>
+        )}
       </div>
+      {!ports && (
+        <div className="sidebar__filter-summary" aria-live="polite">
+          <span>匹配 {matchingCount} 项</span>
+          {selectedHidden && (
+            <span className="sidebar__selection-hidden">
+              {selectedSessionHiddenNote(selectedId)}
+            </span>
+          )}
+        </div>
+      )}
       {!ports && onManageGroups && (
         <button
           type="button"
@@ -383,19 +488,21 @@ export default function Sidebar({
         </div>
       ) : (
         <div className="sidebar__groups">
-          {groups.map((group) => {
+          {filteredGroups.map((group) => {
+            const expansionQuery =
+              statusFilter === "all" ? query : query.trim() === "" ? "status" : query;
             const expanded = sessionGroupExpanded(
               currentCollapsedGroupIds,
               group.group.id,
-              query,
+              expansionQuery,
               group.items.length,
             );
-            const items =
-              group.group.id === "configured"
-                ? orderedConfiguredSessions(group.items, currentSessionOrder)
-                : group.items;
+            const items = group.items;
             const reorderableIds =
-              group.group.id === "configured" && !query.trim()
+              group.group.id === "configured" &&
+              statusFilter === "all" &&
+              sort === "order" &&
+              !query.trim()
                 ? items
                     .filter((item) => item.config.temporary !== true)
                     .map((item) => item.config.id)
@@ -414,7 +521,7 @@ export default function Sidebar({
                           sessionGroupAfterTitleToggle(
                             currentCollapsedGroupIds,
                             group.group.id,
-                            query,
+                            expansionQuery,
                             group.items.length,
                           ),
                         )
@@ -523,9 +630,7 @@ export default function Sidebar({
               </section>
             );
           })}
-          {groups.length === 0 && (
-            <p className="sidebar__empty">{query.trim() ? "没有匹配的受管会话。" : "还没有会话"}</p>
-          )}
+          {matchingCount === 0 && <p className="sidebar__empty">{emptyMessage}</p>}
         </div>
       )}
       <div className="sidebar__foot">

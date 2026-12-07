@@ -574,6 +574,7 @@ mod tests {
             lifecycle: "managed".to_owned(),
             launch: None,
             retry: None,
+            env: std::collections::BTreeMap::new(),
             logging: crate::config::EffectiveLoggingDto {
                 mode: "off".to_owned(),
                 source: "none".to_owned(),
@@ -725,6 +726,7 @@ mod tests {
             lifecycle: LifecycleOwner::Managed,
             launch: None,
             retry: None,
+            env: std::collections::BTreeMap::new(),
             logging: EffectiveLogging {
                 mode: EffectiveLogMode::Off,
                 source: LogSource::Captured,

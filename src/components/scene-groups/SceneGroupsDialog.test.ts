@@ -29,7 +29,10 @@ vi.mock("../dialog/useDialogFocus", () => ({ useDialogFocus: () => ({ current: n
 type Props = Record<string, unknown> & {
   children?: ReactNode;
   onClick?: () => void;
-  onChange?: (event: { target: { value: string } }) => void;
+  onChange?: (event: {
+    target: { value?: string; checked?: boolean; valueAsNumber?: number };
+    currentTarget?: { valueAsNumber: number };
+  }) => void;
   onSubmit?: (event: { preventDefault: () => void }) => Promise<void>;
 };
 let props: SceneGroupsDialogProps;
@@ -62,6 +65,7 @@ beforeEach(() => {
   hooks.refs = [];
   props = {
     groups: [{ id: "work", name: "工作", sessionIds: ["a", "b"] }],
+    readiness: { enabled: false, timeoutSeconds: 120 },
     sessions: sessionsFromLive(
       ["a", "b", "temp"].map((id) => ({
         id,
@@ -109,9 +113,10 @@ describe("scene group editor", () => {
       nodes().some((node) => node.props.role === "alert" && node.props.children === "无法写入"),
     ).toBe(true);
     expect(props.onClose).not.toHaveBeenCalled();
-    expect(props.onSave).toHaveBeenLastCalledWith([
-      { id: "work", name: "开发", sessionIds: ["b", "a"] },
-    ]);
+    expect(props.onSave).toHaveBeenLastCalledWith(
+      [{ id: "work", name: "开发", sessionIds: ["b", "a"] }],
+      { enabled: false, timeoutSeconds: 120 },
+    );
     await submit();
     expect(props.onClose).toHaveBeenCalledOnce();
     expect(vi.mocked(props.onSave).mock.calls[0]).toEqual(vi.mocked(props.onSave).mock.calls[1]);
@@ -123,7 +128,37 @@ describe("scene group editor", () => {
     expect(labelled("a 的分组").props.value).toBe("");
     expect(props.groups).toHaveLength(1);
     await submit();
-    expect(props.onSave).toHaveBeenCalledWith([]);
+    expect(props.onSave).toHaveBeenCalledWith([], { enabled: false, timeoutSeconds: 120 });
+  });
+
+  it("saves readiness settings with group changes and rejects out-of-range times", async () => {
+    labelled("启动后等待应用就绪").props.onChange!({ target: { value: "on", checked: true } });
+    render();
+    const timeout = labelled("最长等待秒数");
+    timeout.props.onChange!({ target: { value: "30" }, currentTarget: { valueAsNumber: 30 } });
+    render();
+    await submit();
+    expect(props.onSave).toHaveBeenCalledWith(
+      [{ id: "work", name: "工作", sessionIds: ["a", "b"] }],
+      { enabled: true, timeoutSeconds: 30 },
+    );
+
+    hooks.states = [];
+    hooks.refs = [];
+    props = {
+      ...props,
+      readiness: { enabled: false, timeoutSeconds: 120 },
+      onSave: vi.fn(async () => ({ ok: true })),
+    };
+    render();
+    labelled("最长等待秒数").props.onChange!({
+      target: { value: "4" },
+      currentTarget: { valueAsNumber: 4 },
+    });
+    render();
+    await submit();
+    expect(props.onSave).not.toHaveBeenCalled();
+    expect(nodes().some((node) => node.props.role === "alert")).toBe(true);
   });
 
   it("keeps the draft on a rejected promise and blocks repeated submits", async () => {

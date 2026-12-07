@@ -68,6 +68,24 @@ function setup() {
 }
 
 describe("configuration maintenance", () => {
+  it("exports without environment values unless explicitly included for either format", async () => {
+    const { controller, invoke } = setup();
+    await controller.export(false);
+    expect(invoke).toHaveBeenLastCalledWith("export_config", {
+      includeUiPreferences: false,
+      includeEnvironmentValues: false,
+    });
+    await controller.export(true);
+    expect(invoke).toHaveBeenLastCalledWith("export_config", {
+      includeUiPreferences: true,
+      includeEnvironmentValues: false,
+    });
+    await controller.export(true, true);
+    expect(invoke).toHaveBeenLastCalledWith("export_config", {
+      includeUiPreferences: true,
+      includeEnvironmentValues: true,
+    });
+  });
   it("keeps a draft and makes no writes when file selection or export is cancelled", async () => {
     const { controller, invoke } = setup();
     controller.edit("draft");

@@ -4,6 +4,7 @@ import { createDefaultUiPreferences, effectiveHighlightRules } from "../state/hi
 import type {
   HighlightSessionOverrides,
   SceneGroup,
+  SceneRunReadinessPreference,
   UiPreferences,
   WorkspaceLayout,
 } from "../types/ui-preferences";
@@ -146,10 +147,22 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     return operation;
   };
 
-  const saveGroups = (groups: SceneGroup[]): Promise<{ ok: boolean; message?: string }> => {
+  const saveGroups = (
+    groups: SceneGroup[],
+    readiness?: SceneRunReadinessPreference,
+  ): Promise<{ ok: boolean; message?: string }> => {
     const draft = groups.map((group) => ({ ...group, sessionIds: [...group.sessionIds] }));
-    if (!isUiPreferences({ ...snapshot.preferences, groups: draft })) {
-      return Promise.resolve({ ok: false, message: "场景分组格式无效，请检查名称和重复成员。" });
+    const readinessDraft = readiness === undefined ? undefined : { ...readiness };
+    const candidate = {
+      ...snapshot.preferences,
+      groups: draft,
+      ...(readinessDraft === undefined ? {} : { sceneRunReadiness: readinessDraft }),
+    };
+    if (!isUiPreferences(candidate)) {
+      return Promise.resolve({
+        ok: false,
+        message: "场景分组或就绪等待设置格式无效，请检查后重试。",
+      });
     }
     if (!snapshot.loaded || snapshot.loading || snapshot.readError !== null) {
       return Promise.resolve({
@@ -161,7 +174,11 @@ export function createUiPreferencesStore(host: UiPreferencesHost = preferencesHo
     update({ saving: snapshot.saving + 1 });
     const operation = writes.then(async () => {
       try {
-        const raw = await host.save({ ...snapshot.preferences, groups: draft });
+        const raw = await host.save({
+          ...snapshot.preferences,
+          groups: draft,
+          ...(readinessDraft === undefined ? {} : { sceneRunReadiness: readinessDraft }),
+        });
         if (!isUiPreferences(raw)) throw new Error("保存回复格式无效，尚未确认分组已保存。");
         update({ preferences: raw });
         return { ok: true };

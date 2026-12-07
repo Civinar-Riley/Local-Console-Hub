@@ -70,6 +70,7 @@ export interface AddApplicationDialogProps {
  */
 const RENDERED_FIELDS: ReadonlySet<string> = new Set([
   "name",
+  "env",
   "cwd",
   "command",
   "port",
@@ -116,7 +117,9 @@ export function errorPlacement(
   retryEligible = true,
 ): string | null {
   if (error?.field === undefined) return null;
-  const field = FIELD_ALIASES[error.field] ?? error.field;
+  const field = error.field.startsWith("env.")
+    ? "env"
+    : (FIELD_ALIASES[error.field] ?? error.field);
   if (!RENDERED_FIELDS.has(field)) return null;
   if (field === "logging.path" && policy !== "external") return null;
   if ((field === "logging.command" || field === "logging.cwd") && policy !== "cmd") return null;
@@ -330,6 +333,9 @@ export default function AddApplicationDialog({
   const [name, setName] = useState(initial?.name ?? "");
   const [cwd, setCwd] = useState(initial?.cwd ?? "");
   const [command, setCommand] = useState(initial?.command ?? "");
+  const [environment, setEnvironment] = useState(() =>
+    Object.entries(initial?.env ?? {}).map(([name, value]) => ({ name, value })),
+  );
   const [purpose, setPurpose] = useState(initial?.purpose ?? "");
   const [closeImpact, setCloseImpact] = useState(initial?.closeImpact ?? "");
   const [port, setPort] = useState(initial?.port === undefined ? "" : String(initial.port));
@@ -646,6 +652,26 @@ export default function AddApplicationDialog({
       cwd: cwd.trim(),
       command: command.trim(),
     };
+    const names = new Set<string>();
+    for (const variable of environment) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variable.name)) {
+        setError({ field: "env", message: "变量名只能使用字母、数字和下划线，且不能以数字开头。" });
+        return;
+      }
+      const name = variable.name.toUpperCase();
+      if (names.has(name)) {
+        setError({ field: "env", message: "变量名不能重复；Windows 不区分变量名的大小写。" });
+        return;
+      }
+      if (variable.value.includes("\0")) {
+        setError({ field: "env", message: "变量值不能包含空字符。" });
+        return;
+      }
+      names.add(name);
+    }
+    if (environment.length > 0) {
+      form.env = Object.fromEntries(environment.map(({ name, value }) => [name, value]));
+    }
     const optional = [
       ["purpose", purpose],
       ["closeImpact", closeImpact],
@@ -863,6 +889,68 @@ export default function AddApplicationDialog({
               <span className="dialog__field-error">{errorFor("command")}</span>
             )}
           </label>
+
+          <section className="dialog__field" aria-labelledby="application-env-title">
+            <span id="application-env-title" className="dialog__label">
+              环境变量（可选）
+            </span>
+            <span className="dialog__hint">
+              仅覆盖此应用及其子进程的变量，其他变量照常继承。值可留空；删除一行可恢复继承。保存后在下次启动时生效。
+            </span>
+            {environment.map((variable, index) => (
+              <div className="dialog__path" key={index}>
+                <input
+                  id={`application-env-name-${index}`}
+                  className="dialog__input dialog__input--mono"
+                  aria-label={`变量名 ${index + 1}`}
+                  value={variable.name}
+                  disabled={submitting}
+                  onChange={(event) =>
+                    setEnvironment((rows) =>
+                      rows.map((row, i) =>
+                        i === index ? { ...row, name: event.target.value } : row,
+                      ),
+                    )
+                  }
+                  placeholder="HTTP_PROXY"
+                />
+                <input
+                  id={`application-env-value-${index}`}
+                  className="dialog__input dialog__input--mono"
+                  aria-label={`变量值 ${index + 1}`}
+                  value={variable.value}
+                  disabled={submitting}
+                  onChange={(event) =>
+                    setEnvironment((rows) =>
+                      rows.map((row, i) =>
+                        i === index ? { ...row, value: event.target.value } : row,
+                      ),
+                    )
+                  }
+                  placeholder="可留空"
+                />
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  aria-label={`删除变量 ${index + 1}`}
+                  disabled={submitting}
+                  onClick={() => setEnvironment((rows) => rows.filter((_, i) => i !== index))}
+                >
+                  删除
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              aria-label="添加环境变量"
+              disabled={submitting}
+              onClick={() => setEnvironment((rows) => [...rows, { name: "", value: "" }])}
+            >
+              添加变量
+            </button>
+            {errorFor("env") && <span className="dialog__field-error">{errorFor("env")}</span>}
+          </section>
 
           {scan !== null && (
             <LaunchCandidatePicker

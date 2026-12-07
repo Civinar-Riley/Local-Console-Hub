@@ -68,6 +68,16 @@ const backendReport: ConfigReportDto = {
 };
 
 describe("config DTO guards", () => {
+  it("accepts literal environment maps on services and terminals and rejects malformed values", () => {
+    for (const session of backendReport.sessions) {
+      expect(isSessionConfigDto({ ...session, env: { EMPTY: "", MODEL_DIR: " D:/models " } })).toBe(
+        true,
+      );
+      for (const env of [null, [], "NAME=value", { NAME: 1 }, { NAME: null }]) {
+        expect(isSessionConfigDto({ ...session, env })).toBe(false);
+      }
+    }
+  });
   it("accepts the payload the Rust config layer documents", () => {
     expect(isConfigReportDto(backendReport)).toBe(true);
     for (const session of backendReport.sessions) {

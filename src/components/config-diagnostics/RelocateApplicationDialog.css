@@ -1,0 +1,21 @@
+.relocate-application__path {
+  overflow-wrap: anywhere;
+  color: var(--muted-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.relocate-application__confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.relocate-application__confirm input {
+  flex: none;
+  margin-top: 3px;
+  accent-color: var(--accent);
+}

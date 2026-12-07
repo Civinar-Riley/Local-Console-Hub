@@ -62,6 +62,7 @@
 //! the pseudoconsole attribute — no console window is ever created, which is
 //! the point of hosting on a pty in the first place.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -132,6 +133,8 @@ pub struct PtySpec {
     pub args: Vec<String>,
     /// Working directory for the shell.
     pub cwd: PathBuf,
+    /// Per-terminal environment overrides; the Hub environment is unchanged.
+    pub env: BTreeMap<String, String>,
     /// Initial terminal width in cells.
     pub cols: u16,
     /// Initial terminal height in cells.
@@ -145,6 +148,7 @@ impl PtySpec {
             program: program.into(),
             args: Vec::new(),
             cwd: cwd.into(),
+            env: BTreeMap::new(),
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
         }
@@ -153,6 +157,12 @@ impl PtySpec {
     /// Builder-style: replace the argument list.
     pub fn with_args(mut self, args: Vec<String>) -> Self {
         self.args = args;
+        self
+    }
+
+    /// Builder-style: set per-terminal environment overrides.
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
         self
     }
 

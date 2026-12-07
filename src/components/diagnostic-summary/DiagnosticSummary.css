@@ -1,0 +1,59 @@
+.diagnostic-summary {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: var(--shadow-border);
+}
+
+.diagnostic-summary__heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.diagnostic-summary__hint {
+  max-width: 42ch;
+  margin: 5px 0 0;
+  color: var(--muted-fg);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.diagnostic-summary__actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.diagnostic-summary__preview {
+  max-height: 240px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--terminal);
+  color: var(--fg-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diagnostic-summary__status {
+  display: block;
+  min-height: 1.5em;
+  margin-top: 6px;
+  color: var(--muted-fg);
+  font-size: 11px;
+}
+
+@media (max-width: 520px) {
+  .diagnostic-summary__heading {
+    flex-direction: column;
+  }
+}

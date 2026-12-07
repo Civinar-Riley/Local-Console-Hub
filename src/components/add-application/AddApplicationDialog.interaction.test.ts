@@ -172,6 +172,62 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("F11 application environment", () => {
+  it("preserves literal and empty values, then removes overrides on deletion", async () => {
+    mountInitial(savedApplication({ env: { MODEL_DIR: " D:/models ", EMPTY: "" } }));
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        env: { MODEL_DIR: " D:/models ", EMPTY: "" },
+      }),
+    );
+    click("删除变量 1");
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ env: { EMPTY: "" } }),
+    );
+    click("删除变量 1");
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ env: expect.anything() }),
+    );
+  });
+
+  it("adds an empty override and refuses duplicate Windows names before saving", async () => {
+    click("添加环境变量");
+    change("application-env-name-0", "HTTP_PROXY");
+    await submitForm();
+    expect(props.onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ env: { HTTP_PROXY: "" } }),
+    );
+    vi.mocked(props.onSubmit).mockClear();
+    click("添加环境变量");
+    change("application-env-name-1", "http_proxy");
+    await submitForm();
+    expect(props.onSubmit).not.toHaveBeenCalled();
+    expect(nodes().some((n) => String(n.props.children).includes("变量名不能重复"))).toBe(true);
+  });
+
+  it("rejects invalid names and shows backend environment refusals beside the list", async () => {
+    click("添加环境变量");
+    change("application-env-name-0", "1INVALID");
+    await submitForm();
+    expect(props.onSubmit).not.toHaveBeenCalled();
+    change("application-env-name-0", "VALID");
+    vi.mocked(props.onSubmit).mockResolvedValueOnce({
+      ok: false,
+      field: "env.VALID",
+      message: "变量未保存",
+    });
+    await submitForm();
+    expect(
+      nodes().some(
+        (n) => n.props.className === "dialog__field-error" && n.props.children === "变量未保存",
+      ),
+    ).toBe(true);
+  });
+});
+
 describe("F08 launch and log source form", () => {
   it("leaves retry disabled by default and submits enabled limits for managed services", async () => {
     expect(nodes().some((node) => node.props.id === "application-retry-enabled")).toBe(true);

@@ -1,7 +1,12 @@
 import { useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, X } from "lucide-react";
-import type { SceneGroup } from "../../types/ui-preferences";
+import type { SceneGroup, SceneRunReadinessPreference } from "../../types/ui-preferences";
 import type { SessionView } from "../../state/session-view";
+import {
+  isSceneRunReadinessPreference,
+  MAX_SCENE_READY_TIMEOUT_SECONDS,
+  MIN_SCENE_READY_TIMEOUT_SECONDS,
+} from "../../state/scene-readiness";
 import {
   assignSceneGroup,
   copySceneGroups,
@@ -16,15 +21,20 @@ import "./SceneGroupsDialog.css";
 
 export interface SceneGroupsDialogProps {
   groups: SceneGroup[];
+  readiness: SceneRunReadinessPreference;
   sessions: SessionView[];
   saving: boolean;
   error: string | null;
-  onSave: (groups: SceneGroup[]) => Promise<{ ok: boolean; message?: string }>;
+  onSave: (
+    groups: SceneGroup[],
+    readiness: SceneRunReadinessPreference,
+  ) => Promise<{ ok: boolean; message?: string }>;
   onClose: () => void;
 }
 
 export default function SceneGroupsDialog({
   groups,
+  readiness,
   sessions,
   saving,
   error,
@@ -40,6 +50,7 @@ export default function SceneGroupsDialog({
       sessionIds: group.sessionIds.filter((id) => !temporaryIds.has(id)),
     }));
   });
+  const [readinessDraft, setReadinessDraft] = useState(() => ({ ...readiness }));
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const pending = useRef(false);
@@ -78,6 +89,12 @@ export default function SceneGroupsDialog({
       setLocalError(validation);
       return;
     }
+    if (!isSceneRunReadinessPreference(readinessDraft)) {
+      setLocalError(
+        `就绪等待时间必须是 ${MIN_SCENE_READY_TIMEOUT_SECONDS}–${MAX_SCENE_READY_TIMEOUT_SECONDS} 秒。`,
+      );
+      return;
+    }
     pending.current = true;
     setSubmitting(true);
     setLocalError(null);
@@ -88,6 +105,7 @@ export default function SceneGroupsDialog({
           name: group.name.trim(),
           sessionIds: [...group.sessionIds],
         })),
+        { ...readinessDraft },
       );
       if (result.ok) onClose();
       else setLocalError(result.message || "保存失败，请重试。");
@@ -222,6 +240,50 @@ export default function SceneGroupsDialog({
                 )}
               </section>
             ))}
+            <section className="scene-groups__readiness" aria-labelledby="scene-readiness-title">
+              <h3 className="scene-groups__heading" id="scene-readiness-title">
+                启动等待
+              </h3>
+              <label className="scene-groups__readiness-toggle">
+                <input
+                  type="checkbox"
+                  aria-label="启动后等待应用就绪"
+                  checked={readinessDraft.enabled}
+                  onChange={(event) =>
+                    setReadinessDraft((current) => ({
+                      ...current,
+                      enabled: event.target.checked,
+                    }))
+                  }
+                />
+                <span>启动后等待应用就绪，再启动下一个应用</span>
+              </label>
+              <label className="scene-groups__readiness-timeout">
+                <span>最长等待</span>
+                <input
+                  className="dialog__input"
+                  type="number"
+                  aria-label="最长等待秒数"
+                  min={MIN_SCENE_READY_TIMEOUT_SECONDS}
+                  max={MAX_SCENE_READY_TIMEOUT_SECONDS}
+                  step={1}
+                  value={readinessDraft.timeoutSeconds}
+                  aria-describedby="scene-readiness-hint"
+                  onChange={(event) => {
+                    const value = event.currentTarget.valueAsNumber;
+                    setReadinessDraft((current) => ({
+                      ...current,
+                      timeoutSeconds: Number.isFinite(value) ? Math.trunc(value) : 0,
+                    }));
+                  }}
+                />
+                <span>秒</span>
+              </label>
+              <p className="scene-groups__readiness-hint" id="scene-readiness-hint">
+                范围 {MIN_SCENE_READY_TIMEOUT_SECONDS}–{MAX_SCENE_READY_TIMEOUT_SECONDS}{" "}
+                秒；未检查、检查失败或超时会取消后续启动。
+              </p>
+            </section>
             <h3 className="scene-groups__heading">应用归属</h3>
             {savedSessions.length === 0 && (
               <p className="scene-groups__empty">还没有已保存的应用。</p>

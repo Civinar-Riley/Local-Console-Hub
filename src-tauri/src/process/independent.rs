@@ -34,8 +34,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    backend, lock, observe_exit, watch_exit_handle, ExitStatus, OutputMode, ProcessError,
-    ProcessIdentity, ProcessSpec, StopOutcome, StopReport, TREE_GONE_TIMEOUT,
+    apply_environment, backend, lock, observe_exit, watch_exit_handle, ExitStatus, OutputMode,
+    ProcessError, ProcessIdentity, ProcessSpec, StopOutcome, StopReport, TREE_GONE_TIMEOUT,
 };
 use crate::window::{self, TopLevelWindow};
 
@@ -138,6 +138,7 @@ impl IndependentProcess {
 
         let mut command = Command::new(&spec.program);
         command.args(&spec.args).current_dir(&spec.cwd);
+        apply_environment(&mut command, &spec.env);
         // Leave all three streams at their defaults. With no standard handles
         // in a GUI Hub, Rust omits STARTF_USESTDHANDLES and CREATE_NEW_CONSOLE
         // initializes real console input/output. An explicit NUL stdin would

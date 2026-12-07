@@ -176,9 +176,12 @@ export function createConfigMaintenance(host: MaintenanceHost) {
         applyResult(await host.invoke("reload_config"));
         update({ preview: null, selectedIndices: [], message: "已重新读取配置；逐项结果见下方。" });
       }),
-    export: (includeUiPreferences: boolean) =>
+    export: (includeUiPreferences: boolean, includeEnvironmentValues = false) =>
       run(async () => {
-        const raw = await host.invoke("export_config", { includeUiPreferences });
+        const raw = await host.invoke("export_config", {
+          includeUiPreferences,
+          includeEnvironmentValues,
+        });
         if (raw === null) return;
         if (
           typeof raw !== "object" ||
