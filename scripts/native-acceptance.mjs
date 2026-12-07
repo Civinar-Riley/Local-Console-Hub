@@ -1717,6 +1717,7 @@ async function verifyConfigMaintenance() {
     name: ${name}
     type: terminal
     shell: pwsh
+    cwd: '${repository.replaceAll("'", "''")}'
     logging: {mode: off, source: none}
 `;
   const app = await launch(
