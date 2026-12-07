@@ -778,8 +778,9 @@ export default function App() {
       onPreviewAction(SESSION_ACTION_LABELS["new-session"]);
       return;
     }
+    const createIntent = ++selectionIntent.current;
     void registry.createTerminal().then((sessionId) => {
-      if (sessionId === null) return;
+      if (sessionId === null || selectionIntent.current !== createIntent) return;
       showSession(sessionId);
     });
   };

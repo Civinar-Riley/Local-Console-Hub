@@ -19,6 +19,7 @@ import TitleBar from "../components/title-bar/TitleBar";
 import CommandPalette from "../components/command-palette/CommandPalette";
 import DetailsPanel from "../components/details/DetailsPanel";
 import WorkspaceTabs from "../components/workspace/WorkspaceTabs";
+import TerminalHost from "../components/terminal/TerminalHost";
 import { useSessionRegistry } from "./useSessionRegistry";
 import { useUiPreferences } from "./useUiPreferences";
 import App from "./App";
@@ -661,6 +662,83 @@ describe("App F06 workspace selection", () => {
 
     expect(props(Sidebar).selectedId).toBe("two");
   });
+
+  it("selects and requests terminal focus when creation completes without a newer intent", async () => {
+    const creation = deferred<string | null>();
+    registry.createTerminal = vi.fn(() => creation.promise);
+    render();
+    props(WorkspaceTabs).onChange("details");
+    render();
+
+    props(Sidebar).onAdd();
+    registry.sessions.push(session("created"));
+    creation.resolve("created");
+    await flush();
+
+    expect(props(Sidebar).selectedId).toBe("created");
+    expect(props(WorkspaceTabs).active).toBe("terminal");
+    expect(props(TerminalHost).focusRequest).toBe(1);
+    expect(preferences.saveLayout).toHaveBeenLastCalledWith({ selectedSessionId: "created" });
+  });
+
+  it("preserves a later user selection and tab when an earlier creation completes", async () => {
+    const creation = deferred<string | null>();
+    registry.createTerminal = vi.fn(() => creation.promise);
+    render();
+    props(Sidebar).onAdd();
+    props(Sidebar).onSelect("two");
+    render();
+    props(WorkspaceTabs).onChange("details");
+    render();
+
+    registry.sessions.push(session("created"));
+    creation.resolve("created");
+    await flush();
+
+    expect(props(Sidebar).selectedId).toBe("two");
+    expect(props(WorkspaceTabs).active).toBe("details");
+    expect(preferences.saveLayout).toHaveBeenCalledExactlyOnceWith({ selectedSessionId: "two" });
+  });
+
+  it.each(["older-first", "newer-first"])(
+    "gives only the latest creation selection and focus when replies arrive %s",
+    async (order) => {
+      const older = deferred<string | null>();
+      const newer = deferred<string | null>();
+      registry.createTerminal = vi
+        .fn()
+        .mockReturnValueOnce(older.promise)
+        .mockReturnValueOnce(newer.promise);
+      render();
+      props(Sidebar).onSelect("two");
+      render();
+      props(Sidebar).onAdd();
+      props(Sidebar).onAdd();
+
+      if (order === "older-first") {
+        registry.sessions.push(session("older"));
+        older.resolve("older");
+        await flush();
+        expect(props(Sidebar).selectedId).toBe("two");
+        expect(props(TerminalHost).focusRequest).toBe(0);
+      }
+      registry.sessions.push(session("newer"));
+      newer.resolve("newer");
+      await flush();
+      expect(props(Sidebar).selectedId).toBe("newer");
+      expect(props(TerminalHost).focusRequest).toBe(1);
+
+      if (order === "newer-first") {
+        registry.sessions.push(session("older"));
+        older.resolve("older");
+        await flush();
+      }
+      expect(props(Sidebar).selectedId).toBe("newer");
+      expect(props(TerminalHost).focusRequest).toBe(1);
+      expect(preferences.saveLayout).toHaveBeenCalledTimes(2);
+      expect(preferences.saveLayout).toHaveBeenLastCalledWith({ selectedSessionId: "newer" });
+    },
+  );
 
   it("lets a user click replace an explicit hash selection", () => {
     vi.stubGlobal("window", { location: { hash: "#session=one" } });

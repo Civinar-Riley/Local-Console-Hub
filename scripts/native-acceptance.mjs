@@ -362,13 +362,45 @@ function applicationRequest(id) {
     });
   });
 }
+async function waitForSelectedSession(page, name, previousInput) {
+  let actual;
+  try {
+    await until(
+      async () => {
+        actual = await page.evaluate((previousInput) => {
+          const input = document.querySelector(".xterm-helper-textarea");
+          return {
+            title: document.querySelector("h1")?.textContent?.trim() ?? null,
+            selectedRows: Array.from(
+              document.querySelectorAll('.session-row[aria-current="true"] .session-row__name'),
+              (row) => row.textContent?.trim(),
+            ),
+            inputReady:
+              input !== null &&
+              input !== previousInput &&
+              input === document.activeElement &&
+              Boolean(input.closest(".xterm")?.querySelector(".xterm-cursor-blink")),
+          };
+        }, previousInput ?? null);
+        return actual;
+      },
+      (state) =>
+        state.title === name &&
+        state.selectedRows.length === 1 &&
+        state.selectedRows[0] === name &&
+        (previousInput === undefined || state.inputReady),
+      "Wrong selected session",
+    );
+  } catch (error) {
+    throw new Error(
+      `${error.message}; expected=${JSON.stringify(name)}; actual=${JSON.stringify(actual)}`,
+      { cause: error },
+    );
+  }
+}
 async function select(page, name) {
   await page.locator(".session-row").filter({ hasText: name }).click();
-  await until(
-    () => page.locator("h1").innerText(),
-    (text) => text === name,
-    "Wrong selected session",
-  );
+  await waitForSelectedSession(page, name);
 }
 async function start(page) {
   await page.locator(".session-header").getByRole("button", { name: "启动", exact: true }).click();
@@ -529,13 +561,24 @@ async function verifyV02Regressions() {
         }
         async function createOne() {
           const before = await ipc(page, "list_session_configs");
-          await page.getByRole("button", { name: "新建 PowerShell", exact: true }).last().click();
-          const rows = await until(
-            () => ipc(page, "list_session_configs"),
-            (rows) => rows.length === before.length + 1,
-            "New terminal did not appear",
+          // Names can be reused while the old view is still being removed.
+          // Require the new emulator's focused, input-ready textarea as well.
+          const previousInput = await page.evaluateHandle(() =>
+            document.querySelector(".xterm-helper-textarea"),
           );
-          return rows.find((row) => !before.some((entry) => entry.id === row.id));
+          try {
+            await page.getByRole("button", { name: "新建 PowerShell", exact: true }).last().click();
+            const rows = await until(
+              () => ipc(page, "list_session_configs"),
+              (rows) => rows.length === before.length + 1,
+              "New terminal did not appear",
+            );
+            const created = rows.find((row) => !before.some((entry) => entry.id === row.id));
+            await waitForSelectedSession(page, created.name, previousInput);
+            return created;
+          } finally {
+            await previousInput.dispose();
+          }
         }
         const first = terminals.find((row) => row.name === "PowerShell 1");
         const second = terminals.find((row) => row.name === "PowerShell 2");
