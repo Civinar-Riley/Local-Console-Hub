@@ -135,8 +135,9 @@ Local-Console-Hub/
 │   ├── brand/              # 品牌标识
 │   └── ui/                 # UI 设计图（README 界面预览所用）
 ├── fixtures/               # 测试夹具
-├── design/                 # 设计稿
+├── design/                 # 历史原型，当前界面以 assets/ui/ 与 UI_STYLE_GUIDE 为准
 ├── docs/                   # 产品、开发与验收文档；发布说明见 RELEASE_NOTES_*.md
+│   └── reviews/            # 历史修复报告与问题草稿
 ├── .github/                # 仓库自动化配置
 └── package.json 等         # 前端构建与工程配置
 ```
@@ -150,6 +151,7 @@ Local-Console-Hub/
 | [路线图](docs/ROADMAP.md) / [尚未纳入的部分](docs/NEXT_VERSION.md) | 计划与未纳入范围 |
 | [开发规范](docs/DEVELOPMENT.md) / [设计决策](docs/DECISIONS.md) | 工程约定与决策记录 |
 | [验收记录](docs/VERIFICATION.md) / [发布与安装记录](docs/RELEASE.md) | 验收与发布过程 |
+| [历史修复报告](docs/reviews/) | 已合并修复的报告与原始问题草稿 |
 
 ## ❓ 常见问题
 
