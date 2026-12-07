@@ -449,9 +449,9 @@ mod tests {
         let expected = program.canonicalize().unwrap();
         let input: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut buffer = vec![0u16; 32_768];
-        let size = unsafe {
-            GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
-        } as usize;
+        let size =
+            unsafe { GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+                as usize;
         assert!(
             size > 0 && size < buffer.len(),
             "read the existing image's short path"

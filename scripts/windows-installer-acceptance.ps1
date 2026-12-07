@@ -25,7 +25,7 @@ $report = [ordered]@{
     started_at = [DateTime]::UtcNow.ToString('o')
     source_run_id = $SourceRunId
     source_commit = $SourceCommit
-    version = '0.5.1'
+    version = '0.5.2'
     status = 'failed'
     results = $script:results
     boundaries = @('No real services or terminals started.',
@@ -224,9 +224,9 @@ try {
         Assert-Check (-not (Test-Path -LiteralPath $path)) 'no existing installation or user data' $path
     }
     $InstallerDirectory = (Resolve-Path -LiteralPath $InstallerDirectory).Path
-    $nsis = @(Get-ChildItem -LiteralPath $InstallerDirectory -Recurse -File -Filter '*_0.5.1_x64-setup.exe')
-    $msi = @(Get-ChildItem -LiteralPath $InstallerDirectory -Recurse -File -Filter '*_0.5.1_x64_en-US.msi')
-    Assert-Check ($nsis.Count -eq 1 -and $msi.Count -eq 1) 'one installer of each type for 0.5.1 x64' @{
+    $nsis = @(Get-ChildItem -LiteralPath $InstallerDirectory -Recurse -File -Filter '*_0.5.2_x64-setup.exe')
+    $msi = @(Get-ChildItem -LiteralPath $InstallerDirectory -Recurse -File -Filter '*_0.5.2_x64_en-US.msi')
+    Assert-Check ($nsis.Count -eq 1 -and $msi.Count -eq 1) 'one installer of each type for 0.5.2 x64' @{
         nsis = @($nsis | ForEach-Object FullName); msi = @($msi | ForEach-Object FullName)
     }
 

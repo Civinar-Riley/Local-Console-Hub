@@ -4646,7 +4646,10 @@ fn watch_launcher(
                 core.read_health(&session_id, &handle, &run, port, generation);
                 let now = Instant::now();
                 next_probe = now
-                    + health::poll_interval(now.duration_since(watching_since), core.health_interval);
+                    + health::poll_interval(
+                        now.duration_since(watching_since),
+                        core.health_interval,
+                    );
             }
         }
         std::thread::sleep(WATCH_TICK);
