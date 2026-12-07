@@ -1604,20 +1604,20 @@ async function verifyExistingFlows() {
         await dialog.getByLabel(/名称/).fill(scan.name);
         await dialog.getByLabel(/工作目录/).fill(scan.cwd);
         await dialog.getByLabel(/启动命令/).fill(scan.candidates[0].command);
-        await dialog.getByLabel(/^端口(?:\s|$)/).fill(String(scan.candidates[0].port));
-        assert.equal(await dialog.getByLabel(/^端口(?:\s|$)/).inputValue(), "8189");
+        await dialog.getByLabel(/^端口/).fill(String(scan.candidates[0].port));
+        assert.equal(await dialog.getByLabel(/^端口/).inputValue(), "8189");
         assert.equal(
           await dialog.getByLabel("网页地址", { exact: true }).inputValue(),
           "127.0.0.1:8189",
         );
-        await dialog.getByLabel(/^端口(?:\s|$)/).fill("8190");
+        await dialog.getByLabel(/^端口/).fill("8190");
         await until(
           () => dialog.getByLabel("网页地址", { exact: true }).inputValue(),
           (value) => value.endsWith(":8190"),
           "URL did not follow changed port",
         );
         await dialog.getByLabel("网页地址", { exact: true }).fill("https://example.com/my-app");
-        await dialog.getByLabel(/^端口(?:\s|$)/).fill("8191");
+        await dialog.getByLabel(/^端口/).fill("8191");
         assert.equal(
           await dialog.getByLabel("网页地址", { exact: true }).inputValue(),
           "example.com/my-app",
