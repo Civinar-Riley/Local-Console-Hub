@@ -139,6 +139,14 @@ fn covering_upgrades_keep_the_original_windows_install_identity() {
 }
 
 #[test]
+fn ordinary_builds_initialize_the_updater_without_signing_secrets() {
+    let config: tauri_plugin_updater::Config =
+        serde_json::from_value(manifest("tauri.conf.json")["plugins"]["updater"].clone())
+            .expect("the updater plugin configuration must deserialize at application startup");
+    assert!(config.pubkey.is_empty());
+}
+
+#[test]
 fn ordinary_installers_do_not_require_update_signing_secrets() {
     assert_ne!(
         manifest("tauri.conf.json")["bundle"]["createUpdaterArtifacts"],

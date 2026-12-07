@@ -470,7 +470,15 @@ pub(crate) fn same_image_path(left: &std::path::Path, right: &std::path::Path) -
             .trim_start_matches("//?/")
             .to_ascii_lowercase()
     }
-    normalized(left) == normalized(right)
+    if normalized(left) == normalized(right) {
+        return true;
+    }
+    // canonicalize expands Windows short names, while
+    // QueryFullProcessImageNameW can retain the spelling used at launch.
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => normalized(&left) == normalized(&right),
+        _ => false,
+    }
 }
 
 /// Every process whose executable file name is one of `names` (#67).

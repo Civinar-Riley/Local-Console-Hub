@@ -436,6 +436,60 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn service_match_resolves_existing_image_short_names_and_directory_aliases() {
+        use crate::app::external::native_tests::Fixture;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let fixture = Fixture::new("service-image-path");
+        let config = fixture.config();
+        let (program, args) = split_command(config.command.as_deref().unwrap()).unwrap();
+        // prepare() canonicalizes the target; Windows can report the process
+        // image using the launch path's short directory names instead.
+        let expected = program.canonicalize().unwrap();
+        let input: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buffer = vec![0u16; 32_768];
+        let size = unsafe {
+            GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+        } as usize;
+        assert!(
+            size > 0 && size < buffer.len(),
+            "read the existing image's short path"
+        );
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size]));
+        // Even on volumes without short names, this existing directory alias
+        // must resolve to the same image rather than fail a spelling comparison.
+        let dotted = program
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(program.file_name().unwrap());
+        for image in [&program, &short, &dotted] {
+            let candidate = reading(10, 101, image.to_str().unwrap(), "-n 120 127.0.0.1");
+            for outside in [false, true] {
+                assert!(
+                    matching_identity(&expected, &args, Some(100), &candidate, outside).is_ok(),
+                    "target {} must match image {} (outside={outside})",
+                    expected.display(),
+                    image.display(),
+                );
+            }
+        }
+
+        let other = Fixture::new("other-service-image");
+        let other_config = other.config();
+        let (other_program, _) = split_command(other_config.command.as_deref().unwrap()).unwrap();
+        for image in [other_program, program.with_file_name("missing.exe")] {
+            let candidate = reading(10, 101, image.to_str().unwrap(), "-n 120 127.0.0.1");
+            assert_eq!(
+                matching_identity(&expected, &args, Some(100), &candidate, false),
+                Err("程序路径与指定服务不一致".to_owned()),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn failed_pid_file_stop_keeps_identity_until_a_verified_exit_barrier() {
         use crate::app::external::native_tests::{Fixture, KillOnDrop};
         use crate::config::{LaunchConfig, ServiceTarget};

@@ -33,6 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          cache-on-failure: true
 
       - name: Install frontend dependencies
         run: npm ci
@@ -90,3 +91,39 @@ jobs:
         run: |
           Write-Error 'The Windows backend suite did not pass. See the backend test log artifact.'
           exit 1
+
+  installation-validation:
+    name: Clean Windows install and uninstall
+    needs: windows-validation
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download this run's Windows installers
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-validation-installers
+          path: ${{ runner.temp }}/validation-installers
+
+      - name: Install, launch, reinstall and uninstall without real services
+        run: |
+          ./scripts/windows-installer-acceptance.ps1 `
+            -InstallerDirectory '${{ runner.temp }}/validation-installers' `
+            -ReportDirectory '${{ runner.temp }}/installation-evidence' `
+            -SourceRunId '${{ github.run_id }}' `
+            -SourceCommit '${{ github.sha }}'
+          exit $LASTEXITCODE
+
+      - name: Retain installation evidence and MSI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installation-evidence
+          path: ${{ runner.temp }}/installation-evidence
+          if-no-files-found: warn
+          retention-days: 7
