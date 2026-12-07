@@ -5,9 +5,14 @@ dist/
 src-tauri/target/
 src-tauri/gen/schemas/
 
+# Windows Store icons generated alongside the MSI / NSIS bundle icons
+src-tauri/icons/Square*Logo.png
+src-tauri/icons/StoreLogo.png
+
 # Local agent settings, disposable verification workspaces and release copies
 .claude/settings.local.json
 .claude/worktrees/
+.zcode/tmp/
 .scratch/
 releases/
 
